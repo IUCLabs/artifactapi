@@ -1,7 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Link } from 'react-router-dom';
 import { api } from '../api/client';
-import type { OverviewStats, RemoteStatRow, FileStatRow, BandwidthStatRow, HealthStatus } from '../api/types';
+import { useApiStatus } from '../api/status';
+import type { OverviewStats, RemoteStatRow, FileStatRow, BandwidthStatRow } from '../api/types';
 import { StatsCard } from '../components/StatsCard';
 import { Badge } from '../components/Badge';
 import { DataTable } from '../components/DataTable';
@@ -13,7 +14,7 @@ export function Dashboard() {
   const [topRemotes, setTopRemotes] = useState<RemoteStatRow[]>([]);
   const [topFilesByHits, setTopFilesByHits] = useState<FileStatRow[]>([]);
   const [topFilesByBW, setTopFilesByBW] = useState<BandwidthStatRow[]>([]);
-  const [health, setHealth] = useState<HealthStatus | null>(null);
+  const { reachability, health, healthOk } = useApiStatus();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -22,14 +23,12 @@ export function Dashboard() {
       api.topRemotes(),
       api.topFilesByHits(),
       api.topFilesByBandwidth(),
-      api.health(),
     ])
-      .then(([s, tr, tfh, tfb, h]) => {
+      .then(([s, tr, tfh, tfb]) => {
         setStats(s);
         setTopRemotes(tr || []);
         setTopFilesByHits(tfh || []);
         setTopFilesByBW(tfb || []);
-        setHealth(h);
       })
       .catch(e => setError(e.message));
   }, []);
@@ -57,25 +56,34 @@ export function Dashboard() {
         />
       </div>
 
-      {health && (
-        <div className="health-row">
-          <span className="health-label">Services</span>
-          <Badge variant={health.postgres === 'ok' ? 'green' : 'red'}>
-            postgres: {health.postgres}
-          </Badge>
-          <Badge variant={health.redis === 'ok' ? 'green' : 'red'}>
-            redis: {health.redis}
-          </Badge>
-          <Badge variant={health.s3 === 'ok' ? 'green' : health.s3 === 'unknown' ? 'yellow' : 'red'}>
-            s3: {health.s3}
-          </Badge>
-          {health.vault && (
-            <Badge variant={health.vault === 'ok' ? 'green' : 'red'}>
-              vault: {health.vault}
+      <div className="health-row">
+        <span className="health-label">Services</span>
+        {healthOk ? (
+          <Badge variant="green">api: ok</Badge>
+        ) : reachability === 'down' ? (
+          <Badge variant="red">api: down</Badge>
+        ) : (
+          <Badge variant="yellow">api: unknown</Badge>
+        )}
+        {health && (
+          <>
+            <Badge variant={health.postgres === 'ok' ? 'green' : 'red'}>
+              postgres: {health.postgres}
             </Badge>
-          )}
-        </div>
-      )}
+            <Badge variant={health.redis === 'ok' ? 'green' : 'red'}>
+              redis: {health.redis}
+            </Badge>
+            <Badge variant={health.s3 === 'ok' ? 'green' : health.s3 === 'unknown' ? 'yellow' : 'red'}>
+              s3: {health.s3}
+            </Badge>
+            {health.vault && (
+              <Badge variant={health.vault === 'ok' ? 'green' : 'red'}>
+                vault: {health.vault}
+              </Badge>
+            )}
+          </>
+        )}
+      </div>
 
       <h2 className="section-title">Top Remotes by Size</h2>
       <DataTable

@@ -12,6 +12,8 @@ import { Probe } from './pages/Probe';
 import { GitHubApps, GitHubAppManifestCallback, GitHubAppManifestInstalled } from './pages/GitHubApps';
 import './App.css';
 
+const uiVersion = import.meta.env.VITE_APP_VERSION || 'dev';
+
 export function App() {
   const [version, setVersion] = useState('');
 
@@ -35,7 +37,9 @@ export function App() {
           <NavLink to="/probe">Test Remote</NavLink>
         </div>
         <div className="sidebar-footer">
-          <span className="version">{version}</span>
+          <span className="version">
+            {[version && `api ${version}`, `ui ${uiVersion}`].filter(Boolean).join(' · ')}
+          </span>
         </div>
       </nav>
       <main className="content">

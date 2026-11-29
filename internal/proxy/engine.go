@@ -21,6 +21,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/cache"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider"
+	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
 	"github.com/IUCLabs/artifactapi/internal/storage"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -231,13 +232,14 @@ func (e *Engine) Evict(ctx context.Context, remoteName, path string) error {
 	if wildcard && !strings.HasSuffix(prefix, "/") {
 		return &ProxyError{Status: http.StatusBadRequest, Message: "wildcard evict must be <dir>/*"}
 	}
-	if _, err := e.db.GetRemote(ctx, remoteName); errors.Is(err, pgx.ErrNoRows) {
+	remote, err := e.db.GetRemote(ctx, remoteName)
+	if errors.Is(err, pgx.ErrNoRows) {
 		return &ProxyError{Status: http.StatusNotFound, Message: fmt.Sprintf("remote %q not found", remoteName)}
 	} else if err != nil {
 		return fmt.Errorf("get remote: %w", err)
 	}
 	if !wildcard {
-		release, err := e.Lock(ctx, remoteName, path, e.evictLockWait, fetchLockTTL)
+		release, err := e.Lock(ctx, fetchLockName(*remote, path), path, e.evictLockWait, fetchLockTTL)
 		if err != nil {
 			return err
 		}
@@ -260,6 +262,15 @@ func (e *Engine) Evict(ctx context.Context, remoteName, path string) error {
 	// prefix can re-cache its path after the evict. Per-path locks over a
 	// directory would close it if that ever matters.
 	return e.evictPrefix(ctx, remoteName, prefix)
+}
+
+// fetchLockName is the lock identity Fetch holds for path: sumdb paths of a
+// goproxy remote fetch through the derived sumdb remote.
+func fetchLockName(remote models.Remote, path string) string {
+	if remote.PackageType == models.PackageGoProxy && goproxy.ParseSumDB(path) != goproxy.SumDBNone {
+		return goproxy.SumDBRemote(remote).BreakerName()
+	}
+	return remote.BreakerName()
 }
 
 // evictPrefix drops every cached path starting with prefix, including the

@@ -270,6 +270,12 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 
 	virt, err := h.db.GetVirtual(r.Context(), virtualName)
 	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) && goproxy.ParseSumDB(path) != goproxy.SumDBNone {
+			// A 404 here would make the go command silently bypass the proxy for sum.golang.org.
+			slog.Error("sumdb virtual lookup failed", "virtual", virtualName, "error", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		http.Error(w, fmt.Sprintf("virtual %q not found", virtualName), http.StatusNotFound)
 		return
 	}

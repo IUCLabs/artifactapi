@@ -309,3 +309,33 @@ func TestGoSumDBRemoteLookupError(t *testing.T) {
 		t.Error("upstream reached despite remote lookup failure")
 	}
 }
+
+func TestGoSumDBVirtualLookupError(t *testing.T) {
+	h, _, _, _ := sumdbTestServer(t)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := []struct {
+		name, virtual, path string
+		ctx                 context.Context
+		want                int
+	}{
+		{"sumdb db error", "v", "sumdb/sum.golang.org/supported", cancelled, http.StatusBadGateway},
+		{"module db error", "v", "github.com/google/uuid/@v/list", cancelled, http.StatusNotFound},
+		{"sumdb unknown virtual", "no-such-virtual", "sumdb/sum.golang.org/supported", context.Background(), http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(tc.name+" "+method, func(t *testing.T) {
+				rctx := chi.NewRouteContext()
+				rctx.URLParams.Add("virtualName", tc.virtual)
+				rctx.URLParams.Add("*", tc.path)
+				req := httptest.NewRequestWithContext(context.WithValue(tc.ctx, chi.RouteCtxKey, rctx), method, "/"+tc.path, nil)
+				rec := httptest.NewRecorder()
+				h.handleVirtual(rec, req)
+				if rec.Code != tc.want {
+					t.Errorf("%s %s = %d, want %d", method, tc.path, rec.Code, tc.want)
+				}
+			})
+		}
+	}
+}

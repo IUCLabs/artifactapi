@@ -67,6 +67,7 @@ func TestMain(m *testing.M) {
 		S3HealthDownThreshold: 3,
 		S3HealthInterval:      3 * time.Second,
 		S3HealthTimeout:       1500 * time.Millisecond,
+		VaultHealthInterval:   time.Minute,
 	}
 
 	var srv *Server

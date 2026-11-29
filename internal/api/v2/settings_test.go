@@ -293,3 +293,55 @@ func TestSettingsResponsesCarryOverrides(t *testing.T) {
 		t.Fatalf("get overrides: %v", o)
 	}
 }
+
+func TestSettingsVaultHealth(t *testing.T) {
+	store := &fakeSettings{}
+	probe, interval := false, 60_000
+	defaults := settingsDefaults.Overlay(models.Settings{VaultHealthTransitProbe: &probe, VaultHealthIntervalMs: &interval})
+	type vaultBody struct {
+		Probe     bool `json:"vault_health_transit_probe"`
+		Interval  int  `json:"vault_health_interval_ms"`
+		Overrides struct {
+			Probe    *bool `json:"vault_health_transit_probe"`
+			Interval *int  `json:"vault_health_interval_ms"`
+		} `json:"overrides"`
+	}
+	call := func(method, body string) (int, vaultBody) {
+		t.Helper()
+		req := httptest.NewRequest(method, "/", strings.NewReader(body))
+		w := httptest.NewRecorder()
+		NewSettingsHandler(store, defaults).Routes().ServeHTTP(w, req)
+		var out vaultBody
+		if w.Code == http.StatusOK {
+			if err := json.Unmarshal(w.Body.Bytes(), &out); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return w.Code, out
+	}
+
+	code, got := call("GET", "")
+	if code != 200 || got.Probe || got.Interval != 60_000 || got.Overrides.Probe != nil || got.Overrides.Interval != nil {
+		t.Fatalf("env defaults: %d %+v", code, got)
+	}
+	code, got = call("PATCH", `{"vault_health_transit_probe":true,"vault_health_interval_ms":5000}`)
+	if code != 200 || !got.Probe || got.Interval != 5000 || got.Overrides.Probe == nil || !*got.Overrides.Probe {
+		t.Fatalf("patch overrides: %d %+v", code, got)
+	}
+	if store.s.VaultHealthTransitProbe == nil || store.s.VaultHealthIntervalMs == nil || *store.s.VaultHealthIntervalMs != 5000 {
+		t.Fatalf("stored: %+v", store.s)
+	}
+	for _, body := range []string{
+		`{"vault_health_interval_ms":999}`,
+		`{"vault_health_interval_ms":3600001}`,
+		`{"vault_health_transit_probe":"yes"}`,
+	} {
+		if code, _ := call("PATCH", body); code != 400 {
+			t.Errorf("%s: %d, want 400", body, code)
+		}
+	}
+	code, got = call("PATCH", `{"vault_health_transit_probe":null}`)
+	if code != 200 || got.Probe || got.Interval != 5000 || got.Overrides.Probe != nil {
+		t.Fatalf("null reverts to env default: %d %+v", code, got)
+	}
+}

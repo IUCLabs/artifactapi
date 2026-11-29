@@ -14,6 +14,7 @@ func TestLoadDefaults(t *testing.T) {
 		"REDIS_URL", "MINIO_ENDPOINT", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY",
 		"MINIO_BUCKET", "MINIO_SECURE", "MINIO_REGION",
 		"S3_HEALTH_UP_THRESHOLD", "S3_HEALTH_DOWN_THRESHOLD", "S3_HEALTH_INTERVAL", "S3_HEALTH_TIMEOUT",
+		"VAULT_HEALTH_TRANSIT_PROBE", "VAULT_HEALTH_INTERVAL",
 	} {
 		old, ok := os.LookupEnv(k)
 		_ = os.Unsetenv(k)
@@ -31,6 +32,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.S3HealthUpThreshold != 3 || cfg.S3HealthDownThreshold != 3 || cfg.S3HealthInterval != 3*time.Second || cfg.S3HealthTimeout != 1500*time.Millisecond {
 		t.Errorf("unexpected health probe defaults: %+v", cfg)
+	}
+	if cfg.VaultHealthTransitProbe || cfg.VaultHealthInterval != time.Minute {
+		t.Errorf("unexpected vault health defaults: probe=%v interval=%v", cfg.VaultHealthTransitProbe, cfg.VaultHealthInterval)
 	}
 	if cfg.RedisURL != "redis://localhost:6379" || cfg.S3Bucket != "artifacts" || cfg.S3Secure {
 		t.Errorf("unexpected defaults: %+v", cfg)
@@ -169,5 +173,36 @@ func TestLoadGitHubAppKeyEncryption(t *testing.T) {
 	t.Setenv("GITHUB_APP_KEY_ENCRYPTION_KEY", "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA=")
 	if cfg, err = Load(); err != nil || len(cfg.GitHubAppKeyEncryption.StaticKey) != 32 {
 		t.Fatalf("static: %v", err)
+	}
+}
+
+func TestLoadVaultHealth(t *testing.T) {
+	t.Setenv("VAULT_HEALTH_TRANSIT_PROBE", "true")
+	t.Setenv("VAULT_HEALTH_INTERVAL", "90s")
+	cfg, err := Load()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !cfg.VaultHealthTransitProbe || cfg.VaultHealthInterval != 90*time.Second {
+		t.Fatalf("probe=%v interval=%v", cfg.VaultHealthTransitProbe, cfg.VaultHealthInterval)
+	}
+}
+
+func TestLoadInvalidVaultHealth(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"probe not bool":   {"VAULT_HEALTH_TRANSIT_PROBE": "maybe"},
+		"interval no unit": {"VAULT_HEALTH_INTERVAL": "60"},
+		"interval too low": {"VAULT_HEALTH_INTERVAL": "999ms"},
+		"interval > 1h":    {"VAULT_HEALTH_INTERVAL": "1h1ms"},
+		"sub-ms interval":  {"VAULT_HEALTH_INTERVAL": "1500500us"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			if _, err := Load(); err == nil {
+				t.Errorf("%v must be rejected", env)
+			}
+		})
 	}
 }

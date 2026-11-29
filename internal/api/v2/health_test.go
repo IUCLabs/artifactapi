@@ -133,8 +133,26 @@ func TestHealthVault(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	sysHealth := keycrypt.HealthOptions{Interval: time.Minute}
+	transitProbe := keycrypt.HealthOptions{TransitProbe: true, Interval: time.Minute}
+	t.Run("sys health ok", func(t *testing.T) {
+		h := NewHealthHandler(db, rc, nil).WithVault(keycrypt.NewHealth(keys, sysHealth, time.Second))
+		body := healthJSON(t, h)
+		if body["vault"] != "ok" || body["status"] != "ok" {
+			t.Errorf("vault=%q status=%q, want ok/ok", body["vault"], body["status"])
+		}
+	})
+	t.Run("sealed", func(t *testing.T) {
+		v.Set(func(v *keycrypttest.Vault) { v.SysHealthCode = http.StatusServiceUnavailable })
+		t.Cleanup(func() { v.Set(func(v *keycrypttest.Vault) { v.SysHealthCode = 0 }) })
+		h := NewHealthHandler(db, rc, nil).WithVault(keycrypt.NewHealth(keys, sysHealth, time.Second))
+		body := healthJSON(t, h)
+		if body["vault"] != "error" || body["status"] != "degraded" {
+			t.Errorf("vault=%q status=%q, want error/degraded", body["vault"], body["status"])
+		}
+	})
 	t.Run("transit ok", func(t *testing.T) {
-		h := NewHealthHandler(db, rc, nil).WithVault(keycrypt.NewHealth(keys, time.Minute, time.Second))
+		h := NewHealthHandler(db, rc, nil).WithVault(keycrypt.NewHealth(keys, transitProbe, time.Second))
 		body := healthJSON(t, h)
 		if body["vault"] != "ok" || body["status"] != "ok" {
 			t.Errorf("vault=%q status=%q, want ok/ok", body["vault"], body["status"])
@@ -143,7 +161,7 @@ func TestHealthVault(t *testing.T) {
 	t.Run("probe fails", func(t *testing.T) {
 		v.Set(func(v *keycrypttest.Vault) { v.FailEncrypt = true })
 		t.Cleanup(func() { v.Set(func(v *keycrypttest.Vault) { v.FailEncrypt = false }) })
-		h := NewHealthHandler(db, rc, nil).WithVault(keycrypt.NewHealth(keys, time.Minute, time.Second))
+		h := NewHealthHandler(db, rc, nil).WithVault(keycrypt.NewHealth(keys, transitProbe, time.Second))
 		body := healthJSON(t, h)
 		if body["vault"] != "error" || body["status"] != "degraded" {
 			t.Errorf("vault=%q status=%q, want error/degraded", body["vault"], body["status"])

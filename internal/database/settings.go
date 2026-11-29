@@ -11,7 +11,8 @@ import (
 )
 
 const selectSettings = `
-	SELECT s3_health_up_threshold, s3_health_down_threshold, s3_health_interval_ms, s3_health_timeout_ms
+	SELECT s3_health_up_threshold, s3_health_down_threshold, s3_health_interval_ms, s3_health_timeout_ms,
+		vault_health_transit_probe, vault_health_interval_ms
 	FROM settings WHERE id`
 
 type querier interface {
@@ -21,7 +22,8 @@ type querier interface {
 
 func scanSettings(row pgx.Row) (models.Settings, error) {
 	var s models.Settings
-	err := row.Scan(&s.S3HealthUpThreshold, &s.S3HealthDownThreshold, &s.S3HealthIntervalMs, &s.S3HealthTimeoutMs)
+	err := row.Scan(&s.S3HealthUpThreshold, &s.S3HealthDownThreshold, &s.S3HealthIntervalMs, &s.S3HealthTimeoutMs,
+		&s.VaultHealthTransitProbe, &s.VaultHealthIntervalMs)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return models.Settings{}, nil
 	}
@@ -59,12 +61,15 @@ func (db *DB) UpdateSettings(ctx context.Context, fn func(models.Settings) (mode
 
 func putSettings(ctx context.Context, q querier, s models.Settings) error {
 	_, err := q.Exec(ctx, `
-		INSERT INTO settings (id, s3_health_up_threshold, s3_health_down_threshold, s3_health_interval_ms, s3_health_timeout_ms)
-		VALUES (TRUE, $1, $2, $3, $4)
+		INSERT INTO settings (id, s3_health_up_threshold, s3_health_down_threshold, s3_health_interval_ms, s3_health_timeout_ms,
+			vault_health_transit_probe, vault_health_interval_ms)
+		VALUES (TRUE, $1, $2, $3, $4, $5, $6)
 		ON CONFLICT (id) DO UPDATE SET
 			s3_health_up_threshold=$1, s3_health_down_threshold=$2,
-			s3_health_interval_ms=$3, s3_health_timeout_ms=$4, updated_at=NOW()
-	`, s.S3HealthUpThreshold, s.S3HealthDownThreshold, s.S3HealthIntervalMs, s.S3HealthTimeoutMs)
+			s3_health_interval_ms=$3, s3_health_timeout_ms=$4,
+			vault_health_transit_probe=$5, vault_health_interval_ms=$6, updated_at=NOW()
+	`, s.S3HealthUpThreshold, s.S3HealthDownThreshold, s.S3HealthIntervalMs, s.S3HealthTimeoutMs,
+		s.VaultHealthTransitProbe, s.VaultHealthIntervalMs)
 	return err
 }
 

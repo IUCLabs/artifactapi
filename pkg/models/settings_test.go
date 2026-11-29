@@ -83,3 +83,27 @@ func TestSettingsPatch(t *testing.T) {
 		}
 	}
 }
+
+func TestSettingsVaultHealth(t *testing.T) {
+	for _, ms := range []int{1000, 3_600_000} {
+		if err := (Settings{VaultHealthIntervalMs: intp(ms)}).Validate(); err != nil {
+			t.Errorf("vault_health_interval_ms %d: %v", ms, err)
+		}
+	}
+	for _, ms := range []int{999, 0, 3_600_001} {
+		err := (Settings{VaultHealthIntervalMs: intp(ms)}).Validate()
+		if err == nil || !strings.Contains(err.Error(), "vault_health_interval_ms") {
+			t.Errorf("vault_health_interval_ms %d: err = %v, want one naming the field", ms, err)
+		}
+	}
+	got, err := Settings{}.Patch(map[string]json.RawMessage{"vault_health_transit_probe": json.RawMessage("true")})
+	if err != nil || got.VaultHealthTransitProbe == nil || !*got.VaultHealthTransitProbe {
+		t.Fatalf("patch bool: %+v, %v", got, err)
+	}
+	if got.Overlay(Settings{}).VaultHealthTransitProbe == nil {
+		t.Error("overlay dropped the bool field")
+	}
+	if _, err := got.Patch(map[string]json.RawMessage{"vault_health_transit_probe": json.RawMessage("1")}); err == nil {
+		t.Error("non-bool transit probe accepted")
+	}
+}

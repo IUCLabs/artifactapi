@@ -3,6 +3,14 @@
 package e2e
 
 import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -39,6 +47,8 @@ func TestClients(t *testing.T) {
 		{"apk", testAPK},
 		{"pip", testPip},
 		{"uv", testUV},
+		{"pip-virtual", testPipVirtual},
+		{"uv-virtual", testUVVirtual},
 		{"npm", testNPM},
 		{"docker", testDocker},
 		{"go", testGo},
@@ -116,6 +126,90 @@ func testUV(t *testing.T) {
 uv pip install --system --no-cache --index-url "$AA/api/v1/remote/cl-uv/simple/" --allow-insecure-host "${AA_HOST%:*}" idna==3.10
 python -c 'import idna; print(idna.__version__)'
 `}, cached{r, re(`/idna-3\.10-py3-none-any\.whl$`)})
+}
+
+func testPipVirtual(t *testing.T) {
+	r, virt := withPyPIVirtual(t, "cl-vpip")
+	missThenHit(t, clientRun{image: imgPython, env: map[string]string{"VIRT": virt}, script: `
+pip install --no-cache-dir --retries 5 --index-url "$AA/api/v1/virtual/$VIRT/simple/" --trusted-host "${AA_HOST%:*}" requests==2.32.3 aa-internal-pkg==0.1.0
+python -c 'import requests, aa_internal_pkg; print(requests.__version__, aa_internal_pkg.VERSION)'
+`}, cached{r, re(`/requests-2\.32\.3-py3-none-any\.whl$`)})
+}
+
+func testUVVirtual(t *testing.T) {
+	r, virt := withPyPIVirtual(t, "cl-vuv")
+	missThenHit(t, clientRun{image: imgUV, env: map[string]string{"VIRT": virt}, script: `
+uv pip install --system --no-cache --index-url "$AA/api/v1/virtual/$VIRT/simple/" --allow-insecure-host "${AA_HOST%:*}" requests==2.32.3 aa-internal-pkg==0.1.0
+python -c 'import requests, aa_internal_pkg; print(requests.__version__, aa_internal_pkg.VERSION)'
+`}, cached{r, re(`/requests-2\.32\.3-py3-none-any\.whl$`)})
+}
+
+// withPyPIVirtual creates a pypi virtual over a local member holding only
+// aa-internal-pkg and a pypi.org remote, returning the remote and virtual names.
+func withPyPIVirtual(t *testing.T, prefix string) (string, string) {
+	t.Helper()
+	remote := withRemote(t, prefix+"-remote", models.PackagePyPI, "https://files.pythonhosted.org")
+	local := prefix + "-local"
+	createRemote(t, fmt.Sprintf(`{"name":%q,"package_type":"pypi","repo_type":"local"}`, local))
+	t.Cleanup(func() { deleteRemote(t, local) })
+
+	const whl = "aa_internal_pkg-0.1.0-py3-none-any.whl"
+	req, _ := http.NewRequest(http.MethodPut, apiURL("/api/v2/remotes/"+local+"/files/"+whl), bytes.NewReader(internalWheel(t)))
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload %s: %v", whl, err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload %s: status %d: %s", whl, resp.StatusCode, b)
+	}
+
+	virt := prefix + "-virt"
+	resp, err = http.Post(apiURL("/api/v2/virtuals"), "application/json",
+		strings.NewReader(fmt.Sprintf(`{"name":%q,"package_type":"pypi","members":[%q,%q]}`, virt, local, remote)))
+	if err != nil {
+		t.Fatalf("create virtual: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create virtual: status %d: %s", resp.StatusCode, b)
+	}
+	t.Cleanup(func() { deleteRequest(t, apiURL("/api/v2/virtuals/"+virt)) })
+	return remote, virt
+}
+
+// internalWheel builds a minimal pure-Python wheel for aa-internal-pkg 0.1.0.
+func internalWheel(t *testing.T) []byte {
+	t.Helper()
+	files := [][2]string{
+		{"aa_internal_pkg/__init__.py", "VERSION = \"0.1.0\"\n"},
+		{"aa_internal_pkg-0.1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: aa-internal-pkg\nVersion: 0.1.0\n"},
+		{"aa_internal_pkg-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: e2e\nRoot-Is-Purelib: true\nTag: py3-none-any\n"},
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	var record strings.Builder
+	for _, f := range files {
+		w, err := zw.Create(f[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(w, f[1])
+		sum := sha256.Sum256([]byte(f[1]))
+		fmt.Fprintf(&record, "%s,sha256=%s,%d\n", f[0], base64.RawURLEncoding.EncodeToString(sum[:]), len(f[1]))
+	}
+	record.WriteString("aa_internal_pkg-0.1.0.dist-info/RECORD,,\n")
+	w, err := zw.Create("aa_internal_pkg-0.1.0.dist-info/RECORD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(w, record.String())
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
 }
 
 func testNPM(t *testing.T) {

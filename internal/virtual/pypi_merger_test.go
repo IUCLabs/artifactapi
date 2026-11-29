@@ -5,6 +5,7 @@ import (
 	"testing"
 
 	"github.com/IUCLabs/artifactapi/internal/virtual"
+	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
 func TestPyPIMerger_BasicMerge(t *testing.T) {
@@ -42,8 +43,11 @@ func TestPyPIMerger_BasicMerge(t *testing.T) {
 	if !strings.Contains(body, "django") {
 		t.Error("expected django")
 	}
-	if !strings.Contains(body, "proxy.example.com/api/v1/remote/pypi-a") {
-		t.Error("expected proxy URL for pypi-a")
+	if !strings.Contains(body, `<a href="requests/">requests</a>`) {
+		t.Errorf("expected relative project link, got:\n%s", body)
+	}
+	if strings.Contains(body, "/api/v1/remote/") {
+		t.Errorf("project links must resolve through the virtual, got:\n%s", body)
 	}
 }
 
@@ -94,5 +98,84 @@ func TestPyPIMerger_Sorted(t *testing.T) {
 
 	if alphaIdx > middleIdx || middleIdx > zebraIdx {
 		t.Error("expected sorted output")
+	}
+}
+
+func TestPyPIMerger_FileLinks(t *testing.T) {
+	m := &virtual.PyPIMerger{}
+
+	remote := virtual.MemberIndex{
+		RemoteName: "pypi",
+		RepoType:   models.RepoTypeRemote,
+		BaseURL:    "https://files.pythonhosted.org",
+		Body: []byte(`<!DOCTYPE html><html><body><h1>Links for requests</h1>
+<a href="https://files.pythonhosted.org/packages/f9/9b/requests-2.32.3-py3-none-any.whl#sha256=70761c" data-requires-python="&gt;=3.8" data-dist-info-metadata="sha256=aa11" data-core-metadata="sha256=aa11">requests-2.32.3-py3-none-any.whl</a><br />
+<a href="https://files.pythonhosted.org/packages/63/70/requests-2.32.3.tar.gz#sha256=55365" data-requires-python="&gt;=3.8" >requests-2.32.3.tar.gz</a><br />
+</body></html>`),
+	}
+	local := virtual.MemberIndex{
+		RemoteName: "pypi-internal",
+		RepoType:   models.RepoTypeLocal,
+		Body: []byte(`<!DOCTYPE html>
+<html><body>
+<a href="requests/requests-9.0.0-py3-none-any.whl#sha256=beef">requests-9.0.0-py3-none-any.whl</a>
+</body></html>`),
+	}
+
+	out, err := m.MergeIndexes([]virtual.MemberIndex{remote, local}, "https://aa.example.com/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(out)
+	for _, want := range []string{
+		`<a href="https://aa.example.com/api/v1/remote/pypi/packages/f9/9b/requests-2.32.3-py3-none-any.whl#sha256=70761c" data-requires-python="&gt;=3.8" data-dist-info-metadata="sha256=aa11" data-core-metadata="sha256=aa11">requests-2.32.3-py3-none-any.whl</a>`,
+		`<a href="https://aa.example.com/api/v1/remote/pypi/packages/63/70/requests-2.32.3.tar.gz#sha256=55365" data-requires-python="&gt;=3.8">requests-2.32.3.tar.gz</a>`,
+		`<a href="https://aa.example.com/api/v1/local/pypi-internal/requests/requests-9.0.0-py3-none-any.whl#sha256=beef">requests-9.0.0-py3-none-any.whl</a>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s\nin:\n%s", want, body)
+		}
+	}
+	if strings.Contains(body, "/https://") || strings.Contains(body, "files.pythonhosted.org") {
+		t.Errorf("upstream file host leaked into merged index:\n%s", body)
+	}
+}
+
+func TestPyPIMerger_JSONMember(t *testing.T) {
+	m := &virtual.PyPIMerger{}
+
+	remote := virtual.MemberIndex{
+		RemoteName: "pypi",
+		RepoType:   models.RepoTypeRemote,
+		Body: []byte(`{"meta":{"api-version":"1.1"},"name":"idna","files":[
+{"filename":"idna-3.10-py3-none-any.whl","url":"https://files.pythonhosted.org/packages/76/idna-3.10-py3-none-any.whl","hashes":{"sha256":"9461"},"requires-python":">=3.6","core-metadata":{"sha256":"cc22"},"yanked":false},
+{"filename":"idna-3.0.tar.gz","url":"https://files.pythonhosted.org/packages/00/idna-3.0.tar.gz","hashes":{"sha256":"0001"},"yanked":"broken"}]}`),
+	}
+
+	out, err := m.MergeIndexes([]virtual.MemberIndex{remote}, "https://aa.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := string(out)
+	for _, want := range []string{
+		`<a href="https://aa.example.com/api/v1/remote/pypi/packages/76/idna-3.10-py3-none-any.whl#sha256=9461" data-requires-python="&gt;=3.6" data-dist-info-metadata="sha256=cc22" data-core-metadata="sha256=cc22">idna-3.10-py3-none-any.whl</a>`,
+		`<a href="https://aa.example.com/api/v1/remote/pypi/packages/00/idna-3.0.tar.gz#sha256=0001" data-yanked="broken">idna-3.0.tar.gz</a>`,
+	} {
+		if !strings.Contains(body, want) {
+			t.Errorf("missing %s\nin:\n%s", want, body)
+		}
+	}
+
+	root := virtual.MemberIndex{
+		RemoteName: "pypi",
+		RepoType:   models.RepoTypeRemote,
+		Body:       []byte(`{"meta":{"api-version":"1.0"},"projects":[{"name":"Foo_Bar"}]}`),
+	}
+	out, err = m.MergeIndexes([]virtual.MemberIndex{root}, "https://aa.example.com")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `<a href="foo-bar/">Foo_Bar</a>`; !strings.Contains(string(out), want) {
+		t.Errorf("missing %s in:\n%s", want, out)
 	}
 }

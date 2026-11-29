@@ -14,12 +14,14 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5"
 
 	"github.com/IUCLabs/artifactapi/internal/api/requrl"
 	v2 "github.com/IUCLabs/artifactapi/internal/api/v2"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/ansible"
+	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
 	"github.com/IUCLabs/artifactapi/internal/proxy"
 	"github.com/IUCLabs/artifactapi/internal/storage"
 	"github.com/IUCLabs/artifactapi/internal/virtual"
@@ -88,6 +90,12 @@ func (h *ProxyHandler) remoteFor(w http.ResponseWriter, r *http.Request) (*model
 	remoteName := chi.URLParam(r, "remoteName")
 	remote, err := h.db.GetRemote(r.Context(), remoteName)
 	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) && goproxy.ParseSumDB(chi.URLParam(r, "*")) != goproxy.SumDBNone {
+			// A 404 here would make the go command silently bypass the proxy for sum.golang.org.
+			slog.Error("sumdb remote lookup failed", "remote", remoteName, "error", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return nil, nil, false
+		}
 		http.Error(w, fmt.Sprintf("remote %q not found", remoteName), http.StatusNotFound)
 		return nil, nil, false
 	}
@@ -112,6 +120,9 @@ func (h *ProxyHandler) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := chi.URLParam(r, "*")
+	if remote.PackageType == models.PackageGoProxy && h.serveGoSumDB(w, r, *remote, path) {
+		return
+	}
 	if h.serveRemote(w, r, remote, prov, path) {
 		return
 	}
@@ -222,6 +233,9 @@ func (h *ProxyHandler) handleProxyHead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := chi.URLParam(r, "*")
+	if remote.PackageType == models.PackageGoProxy && h.serveGoSumDB(w, r, *remote, path) {
+		return
+	}
 	if h.serveRemote(w, r, remote, prov, path) {
 		return
 	}
@@ -256,6 +270,12 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 
 	virt, err := h.db.GetVirtual(r.Context(), virtualName)
 	if err != nil {
+		if !errors.Is(err, pgx.ErrNoRows) && goproxy.ParseSumDB(path) != goproxy.SumDBNone {
+			// A 404 here would make the go command silently bypass the proxy for sum.golang.org.
+			slog.Error("sumdb virtual lookup failed", "virtual", virtualName, "error", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		}
 		http.Error(w, fmt.Sprintf("virtual %q not found", virtualName), http.StatusNotFound)
 		return
 	}
@@ -278,7 +298,9 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if virt.PackageType == models.PackageGoProxy {
-		h.serveVirtualGoProxy(w, r, *virt, path)
+		if !h.serveVirtualGoSumDB(w, r, *virt, path) {
+			h.serveVirtualGoProxy(w, r, *virt, path)
+		}
 		return
 	}
 	if virt.PackageType == models.PackageNPM {

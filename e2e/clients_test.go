@@ -53,6 +53,7 @@ func TestClients(t *testing.T) {
 		{"npm-virtual", testNPMVirtual},
 		{"docker", testDocker},
 		{"go", testGo},
+		{"go-virtual", testGoVirtual},
 		{"helm", testHelm},
 		{"cargo", testCargo},
 		{"gem", testGem},
@@ -304,10 +305,24 @@ docker image rm -f "$REF"
 
 func testGo(t *testing.T) {
 	r := withRemote(t, "cl-go", models.PackageGoProxy, "https://proxy.golang.org")
+	// sum.golang.org is unreachable from the client, so checksums verify only via the proxy's sumdb.
 	missThenHit(t, clientRun{image: imgGo, script: `
+echo "127.0.0.1 sum.golang.org" >> /etc/hosts
 export GOPROXY="$AA/api/v1/remote/cl-go" GOFLAGS=-modcacherw GOMODCACHE=/tmp/modcache
 go mod download -x github.com/google/uuid@v1.6.0
 `}, cached{r, re(`^github\.com/google/uuid/@v/v1\.6\.0\.zip$`)})
+	matching(t, cached{r, re(`^sumdb/sum\.golang\.org/tile/`)})
+}
+
+func testGoVirtual(t *testing.T) {
+	r := withRemote(t, "cl-go-vm", models.PackageGoProxy, "https://proxy.golang.org")
+	withVirtualMembers(t, "cl-go-virt", models.PackageGoProxy, r)
+	missThenHit(t, clientRun{image: imgGo, script: `
+echo "127.0.0.1 sum.golang.org" >> /etc/hosts
+export GOPROXY="$AA/api/v1/virtual/cl-go-virt" GOFLAGS=-modcacherw GOMODCACHE=/tmp/modcache
+go mod download -x github.com/google/uuid@v1.6.0
+`}, cached{r, re(`^github\.com/google/uuid/@v/v1\.6\.0\.zip$`)})
+	matching(t, cached{r, re(`^sumdb/sum\.golang\.org/tile/`)})
 }
 
 func testHelm(t *testing.T) {

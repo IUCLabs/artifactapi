@@ -285,4 +285,10 @@ func withVirtual(t *testing.T, body, name string) {
 	t.Cleanup(func() { deleteRequest(t, apiURL("/api/v2/virtuals/"+name)) })
 }
 
+func withVirtualMembers(t *testing.T, name string, pkgType models.PackageType, members ...string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"name": name, "package_type": pkgType, "members": members})
+	withVirtual(t, string(body), name)
+}
+
 func re(s string) *regexp.Regexp { return regexp.MustCompile(s) }

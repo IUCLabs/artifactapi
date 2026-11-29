@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -30,7 +31,13 @@ type clientKey struct {
 var (
 	clientCacheMu sync.Mutex
 	clientCache   = map[clientKey]*http.Client{}
+	remoteClients sync.Map
 )
+
+type remoteClientKey struct {
+	clientKey
+	remote string
+}
 
 // upstreamClientFor returns an HTTP client configured with the given timeouts,
 // reusing a cached client (and its connection pool) for identical timeout sets.
@@ -73,11 +80,18 @@ func upstreamClientFor(dial, tls, respHeader time.Duration) *http.Client {
 }
 
 // clientForRemote returns the upstream client for a remote, applying its
-// per-remote timeout overrides (in seconds) on top of the defaults.
+// per-remote timeout overrides (in seconds) on top of the defaults. Its
+// transport records upstream metrics under the remote's name.
 func clientForRemote(remote models.Remote) *http.Client {
-	return upstreamClientFor(
-		time.Duration(remote.UpstreamDialTimeout)*time.Second,
-		time.Duration(remote.UpstreamTLSTimeout)*time.Second,
-		time.Duration(remote.UpstreamResponseHeaderTimeout)*time.Second,
-	)
+	key := remoteClientKey{clientKey{
+		dial:       time.Duration(remote.UpstreamDialTimeout) * time.Second,
+		tls:        time.Duration(remote.UpstreamTLSTimeout) * time.Second,
+		respHeader: time.Duration(remote.UpstreamResponseHeaderTimeout) * time.Second,
+	}, remote.Name}
+	if c, ok := remoteClients.Load(key); ok {
+		return c.(*http.Client)
+	}
+	base := upstreamClientFor(key.dial, key.tls, key.respHeader)
+	c, _ := remoteClients.LoadOrStore(key, &http.Client{Transport: &metrics.Transport{Base: base.Transport, Remote: remote.Name}})
+	return c.(*http.Client)
 }

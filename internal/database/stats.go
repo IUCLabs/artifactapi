@@ -150,3 +150,32 @@ func (db *DB) GetTopFilesByBandwidth(ctx context.Context, limit int) ([]Bandwidt
 	}
 	return result, rows.Err()
 }
+
+type RemoteStorageRow struct {
+	Name        string
+	ObjectCount int64
+	TotalBytes  int64
+}
+
+// GetRemoteStorage returns each remote's cached artifact count and bytes.
+func (db *DB) GetRemoteStorage(ctx context.Context) ([]RemoteStorageRow, error) {
+	rows, err := db.Pool.Query(ctx, `
+		SELECT a.remote_name, COUNT(*), COALESCE(SUM(b.size_bytes), 0)
+		FROM artifacts a JOIN blobs b ON a.content_hash = b.content_hash
+		GROUP BY a.remote_name
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []RemoteStorageRow
+	for rows.Next() {
+		var r RemoteStorageRow
+		if err := rows.Scan(&r.Name, &r.ObjectCount, &r.TotalBytes); err != nil {
+			return nil, err
+		}
+		result = append(result, r)
+	}
+	return result, rows.Err()
+}

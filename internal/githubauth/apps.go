@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -151,8 +152,10 @@ func (a *Apps) build(app *models.GitHubApp) (*appCredential, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newAppCredentialFromKey(strconv.FormatInt(app.AppID, 10), strconv.FormatInt(app.InstallationID, 10),
-		key, apiBase, a.client), nil
+	c := newAppCredentialFromKey(strconv.FormatInt(app.AppID, 10), strconv.FormatInt(app.InstallationID, 10),
+		key, apiBase, a.client)
+	c.name = app.Name
+	return c, nil
 }
 
 // Prime seeds the cache with already-decrypted apps (as loaded at startup).
@@ -229,6 +232,20 @@ func AppToken(ctx context.Context, reg *Apps, name string) (string, error) {
 	return c.Token(ctx)
 }
 
+// CredentialLabel names, for metrics, the credential RemoteToken picks for
+// remote: "app/<name>", "basic", "server" or "anonymous".
+func CredentialLabel(remote models.Remote, server Credential) string {
+	switch {
+	case remote.GitHubApp != "":
+		return "app/" + remote.GitHubApp
+	case remote.Password != "", remote.Username != "":
+		return "basic"
+	case server != nil:
+		return "server"
+	}
+	return "anonymous"
+}
+
 // RemoteToken resolves the bearer token for a remote's GitHub requests:
 // github_app, then the remote's password, then its username, then server,
 // else anonymous ("").
@@ -244,4 +261,16 @@ func RemoteToken(ctx context.Context, reg *Apps, remote models.Remote, server Cr
 		return server.Token(ctx)
 	}
 	return "", nil
+}
+
+// Do sends a GitHub request for remote, recording the rate limit seen under
+// its credential label and the round trip as an upstream request.
+func Do(client httpDoer, req *http.Request, remote models.Remote, server Credential) (*http.Response, error) {
+	start := time.Now()
+	resp, err := client.Do(req)
+	metrics.ObserveUpstream(remote.Name, start, resp, err)
+	if err == nil {
+		metrics.ObserveGitHubRateLimit(CredentialLabel(remote, server), resp.Header)
+	}
+	return resp, err
 }

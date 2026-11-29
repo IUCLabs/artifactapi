@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/time/rate"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -228,7 +229,9 @@ func (s *Syncer) process(ctx context.Context, job syncJob) {
 	scanCtx, cancel := context.WithTimeout(ctx, s.prov.scanTimeout)
 	defer cancel()
 
+	scanStart := time.Now()
 	newEtag, changed, scanErr := s.prov.scanWithState(scanCtx, job.remote, s.store, etag)
+	metrics.ObserveSync("github_rpm", job.remote.Name, scanStart, changed, scanErr)
 	if scanErr != nil {
 		slog.Error("github_rpm syncer: scan failed", "remote", job.remote.Name, "error", scanErr)
 	}

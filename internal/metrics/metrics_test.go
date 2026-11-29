@@ -1,0 +1,217 @@
+package metrics
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"syscall"
+	"testing"
+	"time"
+
+	"github.com/go-chi/chi/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	"github.com/prometheus/common/expfmt"
+)
+
+func TestMiddlewareLabelsByRoutePattern(t *testing.T) {
+	r := chi.NewRouter()
+	r.Use(Middleware)
+	sub := chi.NewRouter()
+	sub.Get("/remote/{remoteName}/*", func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte("hello"))
+	})
+	sub.Put("/remote/{remoteName}/*", func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusConflict)
+	})
+	r.Mount("/api/v1", sub)
+
+	for _, p := range []string{"/api/v1/remote/one/a/b.rpm", "/api/v1/remote/two/c.rpm"} {
+		r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, p, nil))
+	}
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodPut, "/api/v1/remote/one/x", nil))
+	r.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest("PROPFIND", "/nope/secret-path", nil))
+
+	const route = "/api/v1/remote/{remoteName}/*"
+	if got := testutil.ToFloat64(HTTPRequests.WithLabelValues(route, "GET", "2xx")); got != 2 {
+		t.Errorf("GET 2xx = %v, want 2", got)
+	}
+	if got := testutil.ToFloat64(HTTPRequests.WithLabelValues(route, "PUT", "4xx")); got != 1 {
+		t.Errorf("PUT 4xx = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(HTTPRequests.WithLabelValues("unmatched", "other", "4xx")); got != 1 {
+		t.Errorf("unmatched = %v, want 1", got)
+	}
+	if got := testutil.ToFloat64(HTTPResponseBytes.WithLabelValues(route)); got != 10 {
+		t.Errorf("bytes = %v, want 10", got)
+	}
+	if got := testutil.ToFloat64(HTTPInFlight); got != 0 {
+		t.Errorf("in flight = %v, want 0", got)
+	}
+
+	out, err := testutil.CollectAndFormat(HTTPRequests, expfmt.TypeTextPlain)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, leak := range []string{"b.rpm", "one", "secret-path"} {
+		if strings.Contains(string(out), leak) {
+			t.Errorf("raw path fragment %q leaked into labels:\n%s", leak, out)
+		}
+	}
+}
+
+func TestServeExposesMetrics(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, ln) }()
+
+	AuthAccepted.Inc()
+	resp, err := http.Get("http://" + ln.Addr().String() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	body, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("status %d", resp.StatusCode)
+	}
+	for _, want := range []string{"artifactapi_auth_tokens_accepted_total", "go_goroutines", "process_cpu_seconds_total"} {
+		if !strings.Contains(string(body), want) {
+			t.Errorf("missing %s", want)
+		}
+	}
+
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("serve: %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("server did not shut down")
+	}
+}
+
+func TestUpstreamCode(t *testing.T) {
+	for code, want := range map[int]string{200: "2xx", 304: "3xx", 401: "401", 403: "403", 404: "404", 429: "429", 410: "4xx", 502: "5xx", 0: "unknown"} {
+		if got := UpstreamCode(code); got != want {
+			t.Errorf("UpstreamCode(%d) = %s, want %s", code, got, want)
+		}
+	}
+}
+
+type timeoutErr struct{}
+
+func (timeoutErr) Error() string   { return "i/o timeout" }
+func (timeoutErr) Timeout() bool   { return true }
+func (timeoutErr) Temporary() bool { return true }
+
+func TestErrorKind(t *testing.T) {
+	op := func(err error) error { return &net.OpError{Op: "dial", Net: "tcp", Err: err} }
+	cases := map[string]error{
+		"canceled":           fmt.Errorf("get: %w", context.Canceled),
+		"timeout":            op(timeoutErr{}),
+		"dns":                &net.DNSError{Err: "no such host", Name: "x"},
+		"connection_refused": op(syscall.ECONNREFUSED),
+		"connection_reset":   op(syscall.ECONNRESET),
+		"tls":                errors.New("tls: handshake failure"),
+		"connection":         op(errors.New("network unreachable")),
+		"other":              errors.New("boom"),
+	}
+	for want, err := range cases {
+		if got := ErrorKind(err); got != want {
+			t.Errorf("ErrorKind(%v) = %s, want %s", err, got, want)
+		}
+	}
+}
+
+func TestTransportObservesUpstream(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusTooManyRequests)
+	}))
+	defer srv.Close()
+	c := &http.Client{Transport: &Transport{Base: http.DefaultTransport, Remote: "tr-remote"}}
+	resp, err := c.Get(srv.URL + "/some/file")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	if got := testutil.ToFloat64(UpstreamRequests.WithLabelValues("tr-remote", "429")); got != 1 {
+		t.Errorf("429 = %v, want 1", got)
+	}
+	if got := testutil.CollectAndCount(UpstreamDuration, "artifactapi_upstream_request_duration_seconds"); got < 1 {
+		t.Error("no duration observed")
+	}
+}
+
+func TestObserveGitHubRateLimit(t *testing.T) {
+	ObserveGitHubRateLimit("anonymous", http.Header{"X-Ratelimit-Remaining": {"42"}})
+	ObserveGitHubRateLimit("anonymous", http.Header{})
+	if got := testutil.ToFloat64(GitHubRateLimitRemaining.WithLabelValues("anonymous")); got != 42 {
+		t.Errorf("remaining = %v, want 42", got)
+	}
+}
+
+func TestObserveSync(t *testing.T) {
+	ObserveSync("github_rpm", "sync-r", time.Now(), true, nil)
+	ObserveSync("github_rpm", "sync-r", time.Now(), false, nil)
+	ObserveSync("github_rpm", "sync-r", time.Now(), false, errors.New("x"))
+	for result, want := range map[string]float64{"changed": 1, "unchanged": 1, "error": 1} {
+		if got := testutil.ToFloat64(SyncScans.WithLabelValues("github_rpm", "sync-r", result)); got != want {
+			t.Errorf("%s = %v, want %v", result, got, want)
+		}
+	}
+	if got := testutil.ToFloat64(SyncLastSuccess.WithLabelValues("github_rpm", "sync-r")); got == 0 {
+		t.Error("last success not set")
+	}
+}
+
+func TestSetStorageDropsRemovedRemotes(t *testing.T) {
+	SetStorage([]RemoteStorage{{Remote: "a", Objects: 3, Bytes: 30}, {Remote: "b", Objects: 1, Bytes: 10}})
+	SetStorage([]RemoteStorage{{Remote: "a", Objects: 4, Bytes: 40}})
+	if got := testutil.ToFloat64(StoredBytes.WithLabelValues("a")); got != 40 {
+		t.Errorf("a bytes = %v, want 40", got)
+	}
+	if got := testutil.CollectAndCount(StoredObjects); got != 1 {
+		t.Errorf("series = %d, want 1", got)
+	}
+}
+
+func TestRunStorageRefreshLoadsImmediately(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	loaded := make(chan struct{}, 1)
+	go RunStorageRefresh(ctx, time.Hour, func(context.Context) ([]RemoteStorage, error) {
+		defer func() { loaded <- struct{}{} }()
+		return []RemoteStorage{{Remote: "refresh", Objects: 7}}, nil
+	})
+	<-loaded
+	cancel()
+	if got := testutil.ToFloat64(StoredObjects.WithLabelValues("refresh")); got != 7 {
+		t.Errorf("objects = %v, want 7", got)
+	}
+}
+
+func TestPoolCollector(t *testing.T) {
+	pool, err := pgxpool.New(context.Background(), "postgres://u@127.0.0.1:1/db?pool_max_conns=4")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	c := NewPoolCollector(pool.Stat)
+	if got := testutil.CollectAndCount(c); got != 9 {
+		t.Errorf("collected %d metrics, want 9", got)
+	}
+	want := "# HELP artifactapi_db_pool_max_connections Maximum pool size.\n# TYPE artifactapi_db_pool_max_connections gauge\nartifactapi_db_pool_max_connections 4\n"
+	if err := testutil.CollectAndCompare(c, strings.NewReader(want), "artifactapi_db_pool_max_connections"); err != nil {
+		t.Error(err)
+	}
+}

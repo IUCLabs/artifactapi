@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/storage"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -441,6 +442,7 @@ func (h *ProxyHandler) dockerCommitBlob(w http.ResponseWriter, r *http.Request, 
 		dockerError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 		return
 	}
+	metrics.DockerBlobUploads.WithLabelValues(remote.Name).Inc()
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/%s/blobs/%s", remote.Name, image, digest))
 	w.Header().Set("Docker-Content-Digest", digest)
 	w.Header().Set("Docker-Distribution-Api-Version", dockerAPIVersionHeader)
@@ -484,6 +486,7 @@ func (h *ProxyHandler) dockerPutManifest(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
+	metrics.DockerManifestPushes.WithLabelValues(remote.Name).Inc()
 	slog.Info("local docker manifest pushed", "repo", remote.Name, "image", req.image, "ref", req.ref, "digest", digest)
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/%s/manifests/%s", remote.Name, req.image, req.ref))
 	w.Header().Set("Docker-Content-Digest", digest)

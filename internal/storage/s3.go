@@ -9,6 +9,8 @@ import (
 
 	"github.com/minio/minio-go/v7"
 	"github.com/minio/minio-go/v7/pkg/credentials"
+
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 )
 
 type S3 struct {
@@ -65,11 +67,21 @@ func (s *S3) ensureBucket(ctx context.Context) error {
 	return nil
 }
 
-func (s *S3) Upload(ctx context.Context, key string, reader io.Reader, size int64, contentType string) error {
-	_, err := s.client.PutObject(ctx, s.bucket, key, reader, size, minio.PutObjectOptions{
+func (s *S3) Upload(ctx context.Context, key string, reader io.Reader, size int64, contentType string) (err error) {
+	defer observe("put", time.Now(), &err)
+	_, err = s.client.PutObject(ctx, s.bucket, key, reader, size, minio.PutObjectOptions{
 		ContentType: contentType,
 	})
 	return err
+}
+
+// observe records an object store call; a missing key is a normal miss, not an error.
+func observe(op string, start time.Time, err *error) {
+	e := *err
+	if e != nil && IsNoSuchKey(e) {
+		e = nil
+	}
+	metrics.ObserveOp(metrics.S3Duration, metrics.S3Errors, op, start, e)
 }
 
 // RequestPath returns a view of s whose Exists, Stat and Download head make one attempt under
@@ -104,7 +116,8 @@ func (s *S3) Probe(ctx context.Context) error {
 }
 
 // Download bounds only the time to the object's metadata; the body streams without a deadline.
-func (s *S3) Download(ctx context.Context, key string) (io.ReadCloser, *minio.ObjectInfo, error) {
+func (s *S3) Download(ctx context.Context, key string) (_ io.ReadCloser, _ *minio.ObjectInfo, err error) {
+	defer observe("get", time.Now(), &err)
 	cctx, cancel := context.WithCancel(ctx)
 	stop := func() bool { return true }
 	if s.metaTimeout > 0 {
@@ -154,11 +167,13 @@ func IsNoSuchKey(err error) bool {
 	return minio.ToErrorResponse(err).Code == "NoSuchKey"
 }
 
-func (s *S3) Delete(ctx context.Context, key string) error {
+func (s *S3) Delete(ctx context.Context, key string) (err error) {
+	defer observe("delete", time.Now(), &err)
 	return s.client.RemoveObject(ctx, s.bucket, key, minio.RemoveObjectOptions{})
 }
 
-func (s *S3) Stat(ctx context.Context, key string) (*minio.ObjectInfo, error) {
+func (s *S3) Stat(ctx context.Context, key string) (_ *minio.ObjectInfo, err error) {
+	defer observe("head", time.Now(), &err)
 	if s.metaTimeout > 0 {
 		var cancel context.CancelFunc
 		ctx, cancel = context.WithTimeout(ctx, s.metaTimeout)
@@ -173,7 +188,8 @@ func (s *S3) Stat(ctx context.Context, key string) (*minio.ObjectInfo, error) {
 
 // DeletePrefix removes every object whose key starts with prefix. It lists
 // first so a failed list returns its error instead of deleting nothing.
-func (s *S3) DeletePrefix(ctx context.Context, prefix string) error {
+func (s *S3) DeletePrefix(ctx context.Context, prefix string) (err error) {
+	defer observe("delete", time.Now(), &err)
 	var objs []minio.ObjectInfo
 	for obj := range s.client.ListObjects(ctx, s.bucket, minio.ListObjectsOptions{Prefix: prefix, Recursive: true}) {
 		if obj.Err != nil {
@@ -186,7 +202,6 @@ func (s *S3) DeletePrefix(ctx context.Context, prefix string) error {
 		ch <- obj
 	}
 	close(ch)
-	var err error
 	for res := range s.client.RemoveObjects(ctx, s.bucket, ch, minio.RemoveObjectsOptions{}) {
 		if res.Err != nil && err == nil {
 			err = res.Err

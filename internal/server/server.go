@@ -23,6 +23,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/gc"
 	"github.com/IUCLabs/artifactapi/internal/githubauth"
 	"github.com/IUCLabs/artifactapi/internal/keycrypt"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	_ "github.com/IUCLabs/artifactapi/internal/provider/all"
 	"github.com/IUCLabs/artifactapi/internal/provider/alpine"
 	"github.com/IUCLabs/artifactapi/internal/provider/deb"
@@ -180,6 +181,7 @@ func (s *Server) routes() chi.Router {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
+	r.Use(metrics.Middleware)
 	// The ingress appends the peer it saw to X-Forwarded-For; entries left of it are client-supplied.
 	r.Use(middleware.ClientIPFromXFFTrustedProxies(1))
 	r.Use(NewStructuredLogger())
@@ -289,11 +291,9 @@ func (s *Server) newHTTPServer() *http.Server {
 }
 
 func (s *Server) Run(ctx context.Context) error {
-	go s.gc.Run(ctx)
-	go s.syncer.Run(ctx)
-	go s.debSyncer.Run(ctx)
-	go s.alpineSyncer.Run(ctx)
-	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
+	if err := s.startBackground(ctx); err != nil {
+		return err
+	}
 
 	httpServer := s.newHTTPServer()
 
@@ -313,11 +313,9 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
-	go s.gc.Run(ctx)
-	go s.syncer.Run(ctx)
-	go s.debSyncer.Run(ctx)
-	go s.alpineSyncer.Run(ctx)
-	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
+	if err := s.startBackground(ctx); err != nil {
+		return err
+	}
 
 	httpServer := s.newHTTPServer()
 
@@ -333,6 +331,45 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 		return err
 	}
 	return nil
+}
+
+func (s *Server) startBackground(ctx context.Context) error {
+	if s.cfg.MetricsAddr != "" {
+		ln, err := net.Listen("tcp", s.cfg.MetricsAddr)
+		if err != nil {
+			return fmt.Errorf("metrics listener: %w", err)
+		}
+		slog.Info("starting metrics server", "addr", ln.Addr().String())
+		go func() {
+			if err := metrics.Serve(ctx, ln); err != nil {
+				slog.Error("metrics server failed", "error", err)
+			}
+		}()
+	}
+	if err := metrics.Registry.Register(metrics.NewPoolCollector(s.db.Pool.Stat)); err != nil {
+		slog.Debug("db pool collector already registered", "error", err)
+	}
+	go metrics.RunStorageRefresh(ctx, storageMetricsInterval, s.remoteStorage)
+	go s.gc.Run(ctx)
+	go s.syncer.Run(ctx)
+	go s.debSyncer.Run(ctx)
+	go s.alpineSyncer.Run(ctx)
+	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
+	return nil
+}
+
+const storageMetricsInterval = 5 * time.Minute
+
+func (s *Server) remoteStorage(ctx context.Context) ([]metrics.RemoteStorage, error) {
+	rows, err := s.db.GetRemoteStorage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]metrics.RemoteStorage, len(rows))
+	for i, r := range rows {
+		out[i] = metrics.RemoteStorage{Remote: r.Name, Objects: r.ObjectCount, Bytes: r.TotalBytes}
+	}
+	return out, nil
 }
 
 func (s *Server) probeConfig() proxy.ProbeConfig {

@@ -13,6 +13,8 @@ import (
 
 type Config struct {
 	ListenAddr string
+	// MetricsAddr serves /metrics on its own listener; empty disables it.
+	MetricsAddr string
 
 	DBHost string
 	DBPort int
@@ -162,7 +164,8 @@ func Load() (*Config, error) {
 	}
 
 	cfg := &Config{
-		ListenAddr: getenv("LISTEN_ADDR", ":8000"),
+		ListenAddr:  getenv("LISTEN_ADDR", ":8000"),
+		MetricsAddr: getenv("METRICS_ADDR", ":9090"),
 
 		DBHost: getenv("DBHOST", "localhost"),
 		DBPort: dbPort,

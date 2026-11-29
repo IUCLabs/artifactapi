@@ -18,6 +18,8 @@ import (
 	"time"
 
 	"golang.org/x/sync/singleflight"
+
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 )
 
 // Transit encrypts with a derived Vault transit key, using the app name as
@@ -166,6 +168,13 @@ func (t *Transit) Decrypt(ctx context.Context, name, stored string) ([]byte, err
 }
 
 func (t *Transit) call(ctx context.Context, op string, body []byte) ([]byte, error) {
+	start := time.Now()
+	resp, err := t.doCall(ctx, op, body)
+	metrics.ObserveOp(metrics.VaultDuration, metrics.VaultErrors, op, start, err)
+	return resp, err
+}
+
+func (t *Transit) doCall(ctx context.Context, op string, body []byte) ([]byte, error) {
 	path := "/v1/" + strings.Trim(t.cfg.TransitMount, "/") + "/" + op + "/" + url.PathEscape(t.cfg.TransitKey)
 	for attempt := 0; ; attempt++ {
 		token, err := t.ensureToken(ctx)
@@ -256,7 +265,10 @@ func (t *Transit) refresh(ctx context.Context) (string, error) {
 		}
 	}
 	t.invalidate(token)
-	return t.login(ctx)
+	start := time.Now()
+	tok, err := t.login(ctx)
+	metrics.ObserveOp(metrics.VaultDuration, metrics.VaultErrors, "login", start, err)
+	return tok, err
 }
 
 type vaultAuth struct {

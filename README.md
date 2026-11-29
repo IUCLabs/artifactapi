@@ -283,11 +283,55 @@ picks `0001_init.sql` up: the statements are `IF NOT EXISTS`-guarded, so the
 re-run is a no-op that only lands the tracking row. New migrations must stay
 additive and idempotent for the same reason; a test enforces it.
 
+## Metrics
+
+`/metrics` is served on its own listener (`METRICS_ADDR`, default `:9090`), not on the public router. It carries the Go runtime (`go_*`) and process (`process_*`) collectors plus the series below. Labels are bounded: `route` is the chi route pattern (unmatched requests share `unmatched`), never a raw path, file, image, user or token.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `artifactapi_http_requests_total` | counter | `route`, `method`, `code_class` |
+| `artifactapi_http_request_duration_seconds` | histogram | `route`, `method` |
+| `artifactapi_http_response_bytes_total` | counter | `route` |
+| `artifactapi_http_requests_in_flight` | gauge | |
+| `artifactapi_cache_results_total` | counter | `remote`, `package_type`, `result` (`hit`, `coalesced`, `revalidated`, `stale`, `miss`, `denied`, `error`) |
+| `artifactapi_served_bytes_total` | counter | `remote`, `source` (`cache`, `upstream`) |
+| `artifactapi_upstream_requests_total` | counter | `remote`, `code` (`2xx`, `3xx`, `401`, `403`, `404`, `429`, `4xx`, `5xx`) |
+| `artifactapi_upstream_request_duration_seconds` | histogram | `remote` |
+| `artifactapi_upstream_errors_total` | counter | `remote`, `kind` (`timeout`, `dns`, `connection_refused`, `connection_reset`, `connection`, `tls`, `canceled`, `other`) |
+| `artifactapi_github_rate_limit_remaining` | gauge | `credential` (`app/<name>`, `basic`, `server`, `anonymous`) |
+| `artifactapi_github_sync_scans_total` | counter | `syncer`, `remote`, `result` (`changed`, `unchanged`, `error`) |
+| `artifactapi_github_sync_scan_duration_seconds` | histogram | `syncer` |
+| `artifactapi_github_sync_last_success_timestamp_seconds` | gauge | `syncer`, `remote` |
+| `artifactapi_github_app_token_mints_total` | counter | `app` (`app/<name>`, `server`), `result` (`success`, `failure`) |
+| `artifactapi_s3_operation_duration_seconds` | histogram | `op` (`get`, `put`, `head`, `delete`) |
+| `artifactapi_s3_operation_errors_total` | counter | `op` |
+| `artifactapi_stored_objects` | gauge | `remote` |
+| `artifactapi_stored_bytes` | gauge | `remote` |
+| `artifactapi_db_pool_acquired_connections` | gauge | |
+| `artifactapi_db_pool_idle_connections` | gauge | |
+| `artifactapi_db_pool_constructing_connections` | gauge | |
+| `artifactapi_db_pool_total_connections` | gauge | |
+| `artifactapi_db_pool_max_connections` | gauge | |
+| `artifactapi_db_pool_acquires_total` | counter | |
+| `artifactapi_db_pool_acquire_duration_seconds_total` | counter | |
+| `artifactapi_db_pool_canceled_acquires_total` | counter | |
+| `artifactapi_db_pool_empty_acquires_total` | counter | |
+| `artifactapi_redis_errors_total` | counter | `command` |
+| `artifactapi_vault_operation_duration_seconds` | histogram | `op` (`encrypt`, `decrypt`, `login`) |
+| `artifactapi_vault_operation_errors_total` | counter | `op` |
+| `artifactapi_auth_tokens_accepted_total` | counter | |
+| `artifactapi_auth_tokens_rejected_total` | counter | `reason` (`missing`, `invalid`, `audience`, `no_sub`, `issuer_unavailable`) |
+| `artifactapi_docker_manifest_pushes_total` | counter | `remote` |
+| `artifactapi_docker_blob_uploads_total` | counter | `remote` |
+
+Cache results and served bytes cover proxied fetches (`GET`), including those a virtual repo makes on a client's behalf. `get` S3 latency is the time to object metadata; not-found is a miss, not an error. GitHub syncer scans count under `syncer` `github_rpm`, `github_deb` or `github_alpine`, and their GitHub calls also count as upstream requests of the remote. `stored_*` gauges are refreshed from the database every 5 minutes, never per scrape. Redis errors exclude nil replies.
+
 ## Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `LISTEN_ADDR` | `:8000` | Server listen address |
+| `METRICS_ADDR` | `:9090` | Separate listener serving Prometheus `/metrics`; empty disables it. See [Metrics](#metrics) |
 | `DBHOST` | `localhost` | PostgreSQL host |
 | `DBPORT` | `5432` | PostgreSQL port |
 | `DBUSER` | `artifacts` | PostgreSQL user |

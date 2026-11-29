@@ -20,6 +20,7 @@ import (
 
 	"github.com/IUCLabs/artifactapi/internal/cache"
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/storage"
 	"github.com/IUCLabs/artifactapi/pkg/models"
@@ -111,11 +112,70 @@ type FetchResult struct {
 }
 
 func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, prov provider.Provider, clientHeaders ...http.Header) (*FetchResult, error) {
+	result, err := e.fetch(ctx, remote, path, prov, clientHeaders...)
+	if err != nil {
+		outcome := cacheError
+		if errors.Is(err, errDenied) {
+			outcome = cacheDenied
+		}
+		metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), outcome).Inc()
+	}
+	return result, err
+}
+
+const (
+	cacheHit         = "hit"
+	cacheCoalesced   = "coalesced"
+	cacheRevalidated = "revalidated"
+	cacheStale       = "stale"
+	cacheMiss        = "miss"
+	cacheDenied      = "denied"
+	cacheError       = "error"
+)
+
+var errDenied = &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+
+// served logs the access, counts the cache outcome and meters the bytes read
+// from result.
+func (e *Engine) served(remote models.Remote, path string, result *FetchResult, outcome string, upstreamMS int) *FetchResult {
+	source := "upstream"
+	if outcome != cacheMiss {
+		result.Source = "cache"
+		source = "cache"
+	}
+	e.logAccess(remote.Name, path, source == "cache", result.Size, upstreamMS)
+	metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), outcome).Inc()
+	result.Reader = &meteredReader{ReadCloser: result.Reader, counter: metrics.ServedBytes.WithLabelValues(remote.Name, source)}
+	return result
+}
+
+type meteredReader struct {
+	io.ReadCloser
+	counter interface{ Add(float64) }
+	n       int64
+	done    bool
+}
+
+func (m *meteredReader) Read(p []byte) (int, error) {
+	n, err := m.ReadCloser.Read(p)
+	m.n += int64(n)
+	return n, err
+}
+
+func (m *meteredReader) Close() error {
+	if !m.done {
+		m.done = true
+		m.counter.Add(float64(m.n))
+	}
+	return m.ReadCloser.Close()
+}
+
+func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, prov provider.Provider, clientHeaders ...http.Header) (*FetchResult, error) {
 	classifier := NewClassifier(prov)
 	class := classifier.Classify(remote, path)
 
 	if class == ClassDenied {
-		return nil, &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+		return nil, errDenied
 	}
 
 	ttl := e.ttlFor(remote, class)
@@ -131,9 +191,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	if fresh && up {
 		result, err := e.serveFromStore(ctx, remote, path)
 		if err == nil {
-			result.Source = "cache"
-			e.logAccess(remote.Name, path, true, result.Size, 0)
-			return result, nil
+			return e.served(remote, path, result, cacheHit, 0), nil
 		}
 		slog.Warn("cache hit but S3 miss, re-fetching", "remote", remote.Name, "path", path)
 	}
@@ -149,9 +207,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 		// populates it rather than immediately racing to fetch upstream too; a
 		// cold-cache stampede otherwise hits upstream once per waiter.
 		if result := e.waitForStore(ctx, remote, path); result != nil {
-			result.Source = "cache"
-			e.logAccess(remote.Name, path, true, result.Size, 0)
-			return result, nil
+			return e.served(remote, path, result, cacheCoalesced, 0), nil
 		}
 	}
 
@@ -168,9 +224,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 				_ = e.cache.SetETag(ctx, remote.Name, path, etag, etagTTL(ttl))
 				result, err := e.serveFromStore(ctx, remote, path)
 				if err == nil {
-					result.Source = "cache"
-					e.logAccess(remote.Name, path, true, result.Size, 0)
-					return result, nil
+					return e.served(remote, path, result, cacheRevalidated, 0), nil
 				}
 			}
 		}
@@ -190,9 +244,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 		}
 		if stale, serr := e.serveFromStore(ctx, remote, path); serr == nil {
 			slog.Warn("circuit open, serving stale", "remote", remote.Name, "path", path)
-			stale.Source = "cache"
-			e.logAccess(remote.Name, path, true, stale.Size, 0)
-			return stale, nil
+			return e.served(remote, path, stale, cacheStale, 0), nil
 		}
 		return nil, &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
 	}
@@ -209,17 +261,14 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 			stale, serr := e.serveFromStore(ctx, remote, path)
 			if serr == nil {
 				slog.Warn("serving stale on upstream error", "remote", remote.Name, "path", path, "error", err)
-				stale.Source = "cache"
-				e.logAccess(remote.Name, path, true, stale.Size, 0)
-				return stale, nil
+				return e.served(remote, path, stale, cacheStale, 0), nil
 			}
 		}
 		return nil, err
 	}
 
 	e.circuit.RecordSuccess(ctx, remote.Name)
-	e.logAccess(remote.Name, path, false, result.Size, upstreamMS)
-	return result, nil
+	return e.served(remote, path, result, cacheMiss, upstreamMS), nil
 }
 
 // Evict drops path from every cache layer (artifact row, index object, Redis

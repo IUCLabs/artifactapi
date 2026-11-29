@@ -86,6 +86,7 @@ export interface HealthStatus {
   postgres: string;
   redis: string;
   s3: 'ok' | 'error' | 'unknown';
+  vault?: 'ok' | 'error';
 }
 
 export interface ProbeResult {

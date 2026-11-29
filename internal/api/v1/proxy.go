@@ -112,7 +112,7 @@ func (h *ProxyHandler) serveRemote(w http.ResponseWriter, r *http.Request, remot
 	if !rs.ServeRemote(sw, r, *remote, path, fmt.Sprintf("%s://%s", requrl.Scheme(r), r.Host), h.db) {
 		return false
 	}
-	sw.observe(r, remote.Name, remote.PackageType, metrics.Mutability(true), metrics.SourceSynthesized)
+	sw.observe(r, remote.Name, remote.PackageType, metrics.Mutability(true), metrics.SourceSynthesized, false)
 	return true
 }
 
@@ -162,7 +162,7 @@ func (h *ProxyHandler) serveFetch(w http.ResponseWriter, r *http.Request, remote
 	w.WriteHeader(http.StatusOK)
 	n, err := io.Copy(w, body)
 	if r.Method == http.MethodGet {
-		metrics.ObserveServed(remote.Name, string(remote.PackageType), result.Mutability, result.Source, n, err)
+		metrics.ObserveServed(remote.Name, string(remote.PackageType), result.Mutability, result.Source, provider.IsArtifact(prov, path), n, err)
 	}
 	if err != nil {
 		slog.Debug("response copy aborted", "path", r.URL.Path, "error", err)
@@ -275,8 +275,9 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 	}
 	sw := &servedWriter{ResponseWriter: w}
 	h.serveVirtual(sw, r, virt, path)
+	// A 200 virtual body is merged from every member, so no member's patterns apply.
 	prov, _ := provider.Get(virt.PackageType)
-	sw.observe(r, virt.Name, virt.PackageType, mutabilityFor(models.Remote{}, prov, path), metrics.SourceVirtual)
+	sw.observe(r, virt.Name, virt.PackageType, mutabilityFor(models.Remote{}, prov, path), metrics.SourceVirtual, provider.IsArtifact(prov, path))
 }
 
 func (h *ProxyHandler) serveVirtual(w http.ResponseWriter, r *http.Request, virt *models.Virtual, path string) {
@@ -351,7 +352,7 @@ func (h *ProxyHandler) handleLocal(w http.ResponseWriter, r *http.Request) {
 	prov, _ := provider.Get(remote.PackageType)
 	sw := &servedWriter{ResponseWriter: w}
 	h.serveLocal(sw, r, remote, prov, path)
-	sw.observe(r, remote.Name, remote.PackageType, mutabilityFor(*remote, prov, path), metrics.SourceLocal)
+	sw.observe(r, remote.Name, remote.PackageType, mutabilityFor(*remote, prov, path), metrics.SourceLocal, provider.IsArtifact(prov, path))
 }
 
 func (h *ProxyHandler) serveLocal(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string) {

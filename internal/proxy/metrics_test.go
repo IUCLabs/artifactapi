@@ -2,8 +2,12 @@ package proxy
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net"
+	"net/http"
 	"testing"
+	"time"
 
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
@@ -55,8 +59,11 @@ func TestFetchCountsDeniedAndErrors(t *testing.T) {
 	if _, err := testEngine.Fetch(ctx, r, "missing", p); err == nil {
 		t.Fatal("expected 404")
 	}
-	if got := cacheCount(r.Name, cacheError); got != 1 {
-		t.Errorf("error = %v, want 1", got)
+	if got := cacheCount(r.Name, cacheNotFound); got != 1 {
+		t.Errorf("notfound = %v, want 1", got)
+	}
+	if got := cacheCount(r.Name, cacheError); got != 0 {
+		t.Errorf("error = %v, want 0 (an upstream 404 is notfound)", got)
 	}
 	if got := testutil.ToFloat64(metrics.UpstreamRequests.WithLabelValues(r.Name, "404")); got != 1 {
 		t.Errorf("upstream 404 = %v, want 1", got)
@@ -199,5 +206,45 @@ func TestWithoutCacheMetricsSkipsCounting(t *testing.T) {
 		if got := cacheCount(r.Name, result); got != 0 {
 			t.Errorf("%s = %v, want 0", result, got)
 		}
+	}
+}
+
+func TestFailureOutcome(t *testing.T) {
+	canceled, cancel := context.WithCancel(context.Background())
+	cancel()
+	bg := context.Background()
+	quarantined := &ProxyError{Status: http.StatusForbidden, Message: "quarantined", Published: time.Now(), Available: time.Now()}
+	for _, tc := range []struct {
+		name string
+		ctx  context.Context
+		err  error
+		want string
+	}{
+		{"denied", bg, errDenied, cacheDenied},
+		{"quarantined", bg, quarantined, cacheDenied},
+		{"quarantine lookup down", bg, &ProxyError{Status: http.StatusServiceUnavailable, Message: "quarantine check unavailable"}, cacheError},
+		{"circuit open", bg, errCircuitOpen, cacheCircuitOpen},
+		{"upstream 404", bg, &ProxyError{Status: http.StatusNotFound}, cacheNotFound},
+		{"upstream 410", bg, &ProxyError{Status: http.StatusGone}, cacheNotFound},
+		{"wrapped 404", bg, fmt.Errorf("fetch: %w", &ProxyError{Status: http.StatusNotFound}), cacheNotFound},
+		{"upstream 401", bg, &ProxyError{Status: http.StatusUnauthorized}, cacheClientError},
+		{"upstream 429", bg, &ProxyError{Status: http.StatusTooManyRequests}, cacheClientError},
+		{"upstream 502", bg, &ProxyError{Status: http.StatusBadGateway}, cacheError},
+		{"transport", bg, &UpstreamError{Err: errors.New("connection refused")}, cacheError},
+		{"canceled err", bg, fmt.Errorf("get: %w", context.Canceled), cacheCanceled},
+		{"canceled ctx", canceled, &ProxyError{Status: http.StatusNotFound}, cacheCanceled},
+	} {
+		if got := failureOutcome(tc.ctx, tc.err); got != tc.want {
+			t.Errorf("%s: outcome = %q, want %q", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestMutabilityOfDeniedPathKeepsProviderVerdict(t *testing.T) {
+	if got := mutabilityOf(ClassDenied, prov(t, models.PackageNPM), "left-pad?write=true"); got != "mutable" {
+		t.Errorf("denied npm packument = %q, want mutable", got)
+	}
+	if got := mutabilityOf(ClassDenied, prov(t, models.PackageNPM), "left-pad/-/left-pad-1.0.0.tgz"); got != "immutable" {
+		t.Errorf("denied npm tarball = %q, want immutable", got)
 	}
 }

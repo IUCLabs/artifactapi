@@ -254,7 +254,8 @@ func (h *ProxyHandler) dockerLocalGet(w http.ResponseWriter, r *http.Request, re
 		return
 	}
 	prov, _ := provider.Get(remote.PackageType)
-	sw.observe(r, remote.Name, remote.PackageType, mutabilityFor(*remote, prov, chi.URLParam(r, "*")), metrics.SourceLocal)
+	path := chi.URLParam(r, "*")
+	sw.observe(r, remote.Name, remote.PackageType, mutabilityFor(*remote, prov, path), metrics.SourceLocal, provider.IsArtifact(prov, path))
 }
 
 // dockerServeRef streams the blob backing a local_files path. isManifest

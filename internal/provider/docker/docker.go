@@ -35,6 +35,11 @@ func (p *Provider) Classify(path string) provider.Mutability {
 	return provider.Immutable
 }
 
+// IsArtifact counts blobs only; manifests and tag lists are metadata.
+func (p *Provider) IsArtifact(path string) bool {
+	return strings.Contains(path, "/blobs/")
+}
+
 func (p *Provider) ContentType(path string) string {
 	if strings.Contains(path, "/blobs/") {
 		return "application/octet-stream"

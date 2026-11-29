@@ -23,7 +23,7 @@ import (
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
-var cacheResultValues = []string{"hit", "coalesced", "revalidated", "stale", "miss", "denied", "canceled", "error"}
+var cacheResultValues = []string{"hit", "coalesced", "revalidated", "stale", "miss", "denied", "notfound", "client_error", "circuit_open", "canceled", "error"}
 
 func servedBytes(repo string, pt models.PackageType, mutability, source string) float64 {
 	return testutil.ToFloat64(metrics.ServedBytes.WithLabelValues(repo, string(pt), mutability, source))
@@ -68,24 +68,32 @@ func TestServedWriterObserve(t *testing.T) {
 
 	ok := &servedWriter{ResponseWriter: httptest.NewRecorder()}
 	_, _ = ok.Write([]byte("hello"))
-	ok.observe(get, repo, models.PackageGeneric, "mutable", metrics.SourceLocal)
+	ok.observe(get, repo, models.PackageGeneric, "mutable", metrics.SourceLocal, true)
 
 	head := &servedWriter{ResponseWriter: httptest.NewRecorder()}
 	_, _ = head.Write([]byte("ignored"))
-	head.observe(httptest.NewRequest(http.MethodHead, "/", nil), repo, models.PackageGeneric, "mutable", metrics.SourceLocal)
+	head.observe(httptest.NewRequest(http.MethodHead, "/", nil), repo, models.PackageGeneric, "mutable", metrics.SourceLocal, true)
 
 	redirect := &servedWriter{ResponseWriter: httptest.NewRecorder()}
 	http.Redirect(redirect, get, "/elsewhere", http.StatusFound)
-	redirect.observe(get, repo, models.PackageGeneric, "mutable", metrics.SourceLocal)
+	redirect.observe(get, repo, models.PackageGeneric, "mutable", metrics.SourceLocal, true)
 
-	if got := servedBytes(repo, models.PackageGeneric, "mutable", "local"); got != 5 {
-		t.Errorf("served = %v, want 5 (HEAD and redirect bodies are not artifacts)", got)
+	sizes := sizeCount(t, models.PackageGeneric, "mutable", "local")
+	index := &servedWriter{ResponseWriter: httptest.NewRecorder()}
+	_, _ = index.Write([]byte("idx"))
+	index.observe(get, repo, models.PackageGeneric, "mutable", metrics.SourceLocal, false)
+	if got := sizeCount(t, models.PackageGeneric, "mutable", "local") - sizes; got != 0 {
+		t.Errorf("index body observed %d artifact sizes, want 0", got)
+	}
+
+	if got := servedBytes(repo, models.PackageGeneric, "mutable", "local"); got != 8 {
+		t.Errorf("served = %v, want 8 (artifact and index bodies; HEAD and redirect bodies are not counted)", got)
 	}
 
 	before := sizeCount(t, models.PackageGeneric, "immutable", "virtual")
 	aborted := &servedWriter{ResponseWriter: failingWriter{httptest.NewRecorder()}}
 	_, _ = aborted.Write([]byte("partial"))
-	aborted.observe(get, repo, models.PackageGeneric, "immutable", metrics.SourceVirtual)
+	aborted.observe(get, repo, models.PackageGeneric, "immutable", metrics.SourceVirtual, true)
 	if got := sizeCount(t, models.PackageGeneric, "immutable", "virtual"); got != before {
 		t.Errorf("aborted write observed a size (%d -> %d)", before, got)
 	}
@@ -126,16 +134,26 @@ func TestLocalDockerServesCounted(t *testing.T) {
 	put := serve(t, v2, http.MethodPut, "/"+repo+"/app/manifests/latest", manifest, http.StatusCreated)
 	manifestDigest := put.Header().Get("Docker-Content-Digest")
 
+	immutableSizes := sizeCount(t, models.PackageDocker, "immutable", "local")
+	mutableSizes := sizeCount(t, models.PackageDocker, "mutable", "local")
 	serve(t, v2, http.MethodGet, "/"+repo+"/app/blobs/"+blobDigest, "", http.StatusOK)
 	serve(t, v2, http.MethodHead, "/"+repo+"/app/blobs/"+blobDigest, "", http.StatusOK)
 	serve(t, v2, http.MethodGet, "/"+repo+"/app/manifests/"+manifestDigest, "", http.StatusOK)
 	serve(t, v2, http.MethodGet, "/"+repo+"/app/manifests/latest", "", http.StatusOK)
+	tags := serve(t, v2, http.MethodGet, "/"+repo+"/app/tags/list", "", http.StatusOK)
+
+	if got := sizeCount(t, models.PackageDocker, "immutable", "local") - immutableSizes; got != 1 {
+		t.Errorf("immutable size observations = %d, want 1 (blob only, not the digest manifest)", got)
+	}
+	if got := sizeCount(t, models.PackageDocker, "mutable", "local") - mutableSizes; got != 0 {
+		t.Errorf("mutable size observations = %d, want 0 (tag manifest and tag list are metadata)", got)
+	}
 
 	if got, want := servedBytes(repo, models.PackageDocker, "immutable", "local"), float64(len(blob)+len(manifest)); got != want {
 		t.Errorf("immutable local = %v, want %v (blob and digest manifest)", got, want)
 	}
-	if got := servedBytes(repo, models.PackageDocker, "mutable", "local"); got != float64(len(manifest)) {
-		t.Errorf("mutable local = %v, want %d (tag manifest)", got, len(manifest))
+	if got, want := servedBytes(repo, models.PackageDocker, "mutable", "local"), float64(len(manifest)+tags.Body.Len()); got != want {
+		t.Errorf("mutable local = %v, want %v (tag manifest and tag list)", got, want)
 	}
 	if n := cacheResults(repo, models.PackageDocker); n != 0 {
 		t.Errorf("local serves counted %v cache results, want 0", n)
@@ -162,10 +180,14 @@ func TestVirtualServesCounted(t *testing.T) {
 		t.Fatal(err)
 	}
 
+	sizes := sizeCount(t, models.PackagePuppet, "mutable", "virtual")
 	get := serve(t, h.Routes(), http.MethodGet, "/virtual/"+virt+"/v3/modules/myorg-hello", "", http.StatusOK)
 	serve(t, h.Routes(), http.MethodHead, "/virtual/"+virt+"/v3/modules/myorg-hello", "", http.StatusOK)
 	if got := servedBytes(virt, models.PackagePuppet, "mutable", "virtual"); got != float64(get.Body.Len()) || got == 0 {
 		t.Errorf("virtual served = %v, want %d", got, get.Body.Len())
+	}
+	if got := sizeCount(t, models.PackagePuppet, "mutable", "virtual") - sizes; got != 0 {
+		t.Errorf("virtual index observed %d artifact sizes, want 0", got)
 	}
 }
 
@@ -173,10 +195,14 @@ func TestSynthesizedServesCounted(t *testing.T) {
 	h, _ := npmTestServer(t)
 	repo := remoteRepo(t, h, models.PackageCargo, "http://127.0.0.1:1", "")
 
+	sizes := sizeCount(t, models.PackageCargo, "mutable", "synthesized")
 	get := serve(t, h.Routes(), http.MethodGet, "/remote/"+repo+"/config.json", "", http.StatusOK)
 	serve(t, h.Routes(), http.MethodHead, "/remote/"+repo+"/config.json", "", http.StatusOK)
 	if got := servedBytes(repo, models.PackageCargo, "mutable", "synthesized"); got != float64(get.Body.Len()) || got == 0 {
 		t.Errorf("synthesized served = %v, want %d", got, get.Body.Len())
+	}
+	if got := sizeCount(t, models.PackageCargo, "mutable", "synthesized") - sizes; got != 0 {
+		t.Errorf("synthesized config observed %d artifact sizes, want 0", got)
 	}
 	if n := cacheResults(repo, models.PackageCargo); n != 0 {
 		t.Errorf("synthesized serves counted %v cache results, want 0", n)

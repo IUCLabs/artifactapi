@@ -95,6 +95,12 @@ func (p *Provider) Classify(path string) provider.Mutability {
 	return provider.Immutable
 }
 
+// IsArtifact counts every servable vcs path, branch archives included.
+func (p *Provider) IsArtifact(path string) bool {
+	_, ok := parsePath(path)
+	return ok
+}
+
 // parsePath accepts only the archive and release-download shapes, rejecting
 // any segment that could escape owner/repo or a ref.
 func parsePath(path string) (target, bool) {

@@ -39,11 +39,11 @@ func (s *servedWriter) Write(p []byte) (int, error) {
 func (s *servedWriter) Unwrap() http.ResponseWriter { return s.ResponseWriter }
 
 // observe counts a 200 GET body under source; HEAD, redirects and errors carry no artifact.
-func (s *servedWriter) observe(r *http.Request, repo string, pt models.PackageType, mutability, source string) {
+func (s *servedWriter) observe(r *http.Request, repo string, pt models.PackageType, mutability, source string, artifact bool) {
 	if r.Method != http.MethodGet || s.status != http.StatusOK {
 		return
 	}
-	metrics.ObserveServed(repo, string(pt), mutability, source, s.n, s.err)
+	metrics.ObserveServed(repo, string(pt), mutability, source, artifact, s.n, s.err)
 }
 
 // mutabilityFor classifies path for repo, immutable when the type has no provider.

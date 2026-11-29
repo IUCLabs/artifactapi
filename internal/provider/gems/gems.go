@@ -28,6 +28,11 @@ func (p *Provider) Classify(path string) provider.Mutability {
 	return provider.Mutable
 }
 
+// IsArtifact counts .gem files; quick specs are metadata.
+func (p *Provider) IsArtifact(path string) bool {
+	return isGem(path)
+}
+
 func (p *Provider) ContentType(path string) string {
 	path = strings.TrimLeft(path, "/")
 	if path == "versions" || path == "names" || strings.HasPrefix(path, "info/") {

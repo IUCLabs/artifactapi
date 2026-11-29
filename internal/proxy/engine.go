@@ -139,15 +139,32 @@ func countCacheResult(ctx context.Context, remote models.Remote, mutability, out
 		return
 	}
 	if err != nil {
-		outcome = cacheError
-		switch {
-		case errors.Is(err, errDenied):
-			outcome = cacheDenied
-		case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
-			outcome = cacheCanceled
-		}
+		outcome = failureOutcome(ctx, err)
 	}
 	metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), mutability, outcome).Inc()
+}
+
+// failureOutcome maps a fetch error to its cache_results_total result label.
+func failureOutcome(ctx context.Context, err error) string {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return cacheCanceled
+	}
+	if errors.Is(err, errDenied) || Quarantined(err) {
+		return cacheDenied
+	}
+	if errors.Is(err, errCircuitOpen) {
+		return cacheCircuitOpen
+	}
+	var pe *ProxyError
+	if errors.As(err, &pe) {
+		switch {
+		case pe.Status == http.StatusNotFound || pe.Status == http.StatusGone:
+			return cacheNotFound
+		case pe.Status >= 400 && pe.Status < 500:
+			return cacheClientError
+		}
+	}
+	return cacheError
 }
 
 // Mutability labels path on remote as the cache classifies it.
@@ -172,10 +189,16 @@ const (
 	cacheMiss        = "miss"
 	cacheDenied      = "denied"
 	cacheCanceled    = "canceled"
+	cacheNotFound    = "notfound"
+	cacheClientError = "client_error"
+	cacheCircuitOpen = "circuit_open"
 	cacheError       = "error"
 )
 
-var errDenied = &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+var (
+	errDenied      = &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+	errCircuitOpen = &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
+)
 
 // served logs the access and records the cache outcome for Fetch to count.
 func (e *Engine) served(remote models.Remote, path string, result *FetchResult, outcome string, upstreamMS int) *FetchResult {
@@ -255,13 +278,13 @@ func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, p
 	// hammering a known-bad upstream.
 	if e.circuit.IsOpen(ctx, remote.Name) {
 		if !up {
-			return nil, &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
+			return nil, errCircuitOpen
 		}
 		if stale, serr := e.serveFromStore(ctx, remote, path); serr == nil {
 			slog.Warn("circuit open, serving stale", "remote", remote.Name, "path", path)
 			return e.served(remote, path, stale, cacheStale, 0), nil
 		}
-		return nil, &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
+		return nil, errCircuitOpen
 	}
 
 	start := time.Now()

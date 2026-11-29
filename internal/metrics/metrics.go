@@ -44,7 +44,7 @@ var (
 
 	CacheResults = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "cache_results_total",
-		Help: "Proxy fetch outcomes by remote, package type and mutability: hit, coalesced, revalidated, stale, miss, denied, canceled, error.",
+		Help: "Proxy fetch outcomes by remote, package type and mutability: hit, coalesced, revalidated, stale, miss, denied (access rule or quarantine), notfound (upstream 404/410), client_error (other upstream 4xx), circuit_open, canceled, error (5xx and transport failures).",
 	}, []string{"remote", "package_type", "mutability", "result"})
 	ServedBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "served_bytes_total",
@@ -52,7 +52,7 @@ var (
 	}, []string{"remote", "package_type", "mutability", "source"})
 	ArtifactSize = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: ns, Name: "artifact_size_bytes",
-		Help:    "Body bytes of each completed GET response, after any serve-time rewrite.",
+		Help:    "Body bytes of each completed GET response for an artifact file (package, archive, blob), after any serve-time rewrite; index and metadata bodies count only in served_bytes_total.",
 		Buckets: []float64{1 << 10, 16 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20, 1 << 30, 4 << 30, 16 << 30},
 	}, []string{"package_type", "mutability", "source"})
 
@@ -103,11 +103,11 @@ var (
 	}, []string{"op"})
 	StoredObjects = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: ns, Name: "stored_objects",
-		Help: "Cached artifacts per remote, refreshed periodically from the database.",
+		Help: "Stored objects per repo (cached artifacts of a remote, files of a local repo), refreshed periodically from the database.",
 	}, []string{"remote"})
 	StoredBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: ns, Name: "stored_bytes",
-		Help: "Bytes of the distinct blobs a remote's cached artifacts reference (a blob shared across remotes counts under each), refreshed periodically from the database.",
+		Help: "Bytes of the distinct blobs a repo's stored objects reference (a blob shared across repos counts under each), refreshed periodically from the database.",
 	}, []string{"remote"})
 
 	RedisErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -292,16 +292,16 @@ const (
 )
 
 // ObserveServed counts n response bytes written to a client for remote and,
-// when the response completed (err nil), observes n as one artifact size. An
-// unknown source (such as a fetch's "remote") is upstream.
-func ObserveServed(remote, packageType, mutability, source string, n int64, err error) {
+// when an artifact response completed (err nil), observes n as one artifact
+// size. An unknown source (such as a fetch's "remote") is upstream.
+func ObserveServed(remote, packageType, mutability, source string, artifact bool, n int64, err error) {
 	switch source {
 	case SourceCache, SourceLocal, SourceVirtual, SourceSynthesized:
 	default:
 		source = SourceUpstream
 	}
 	ServedBytes.WithLabelValues(remote, packageType, mutability, source).Add(float64(n))
-	if err == nil {
+	if artifact && err == nil {
 		ArtifactSize.WithLabelValues(packageType, mutability, source).Observe(float64(n))
 	}
 }

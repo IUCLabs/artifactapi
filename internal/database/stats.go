@@ -157,17 +157,22 @@ type RemoteStorageRow struct {
 	TotalBytes  int64
 }
 
-// GetRemoteStorage returns each remote's cached artifact count and the bytes of
-// the distinct blobs they reference; a blob shared across remotes counts under each.
+// GetRemoteStorage returns each repo's stored object count (cached artifacts of
+// a remote, files of a local repo) and the bytes of the distinct blobs they
+// reference; a blob shared across repos counts under each.
 func (db *DB) GetRemoteStorage(ctx context.Context) ([]RemoteStorageRow, error) {
 	rows, err := db.Pool.Query(ctx, `
-		SELECT remote_name, COUNT(*), COALESCE(SUM(size_bytes) FILTER (WHERE first), 0)
+		SELECT name, COUNT(*), COALESCE(SUM(size_bytes) FILTER (WHERE first), 0)
 		FROM (
-			SELECT a.remote_name, b.size_bytes,
-				ROW_NUMBER() OVER (PARTITION BY a.remote_name, a.content_hash) = 1 AS first
-			FROM artifacts a JOIN blobs b ON a.content_hash = b.content_hash
+			SELECT o.name, b.size_bytes,
+				ROW_NUMBER() OVER (PARTITION BY o.name, o.content_hash) = 1 AS first
+			FROM (
+				SELECT remote_name AS name, content_hash FROM artifacts
+				UNION ALL
+				SELECT repo_name AS name, content_hash FROM local_files
+			) o JOIN blobs b ON o.content_hash = b.content_hash
 		) t
-		GROUP BY remote_name
+		GROUP BY name
 	`)
 	if err != nil {
 		return nil, err

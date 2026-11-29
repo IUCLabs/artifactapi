@@ -225,11 +225,92 @@ func TestRunRefreshRunsImmediately(t *testing.T) {
 	cancel()
 }
 
+func TestRunRefreshTicksUntilCanceled(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	ran := make(chan struct{}, 8)
+	done := make(chan struct{})
+	go func() {
+		RunRefresh(ctx, 10*time.Millisecond, func(context.Context) error {
+			ran <- struct{}{}
+			return nil
+		})
+		close(done)
+	}()
+	for i := range 3 {
+		select {
+		case <-ran:
+		case <-time.After(5 * time.Second):
+			t.Fatalf("refresh %d did not run", i+1)
+		}
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("RunRefresh did not return after cancel")
+	}
+}
+
+func TestRunRefreshBoundsEachRun(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	deadline := make(chan bool, 1)
+	go RunRefresh(ctx, time.Hour, func(rctx context.Context) error {
+		_, ok := rctx.Deadline()
+		deadline <- ok
+		return nil
+	})
+	select {
+	case ok := <-deadline:
+		if !ok {
+			t.Error("refresh context has no deadline")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh did not run")
+	}
+}
+
+func TestServeReturnsListenerError(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = ln.Close()
+	done := make(chan error, 1)
+	go func() { done <- Serve(context.Background(), ln) }()
+	select {
+	case err := <-done:
+		if err == nil {
+			t.Error("Serve on a closed listener returned nil")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("Serve did not return")
+	}
+}
+
+func TestObserveServedSkipsNonArtifactSize(t *testing.T) {
+	m := &dto.Metric{}
+	if err := ArtifactSize.WithLabelValues("npm", "mutable", "upstream").(prometheus.Metric).Write(m); err != nil {
+		t.Fatal(err)
+	}
+	before := m.GetHistogram().GetSampleCount()
+	ObserveServed("served-index", "npm", "mutable", "remote", false, 4096, nil)
+	if got := testutil.ToFloat64(ServedBytes.WithLabelValues("served-index", "npm", "mutable", "upstream")); got != 4096 {
+		t.Errorf("index served bytes = %v, want 4096", got)
+	}
+	if err := ArtifactSize.WithLabelValues("npm", "mutable", "upstream").(prometheus.Metric).Write(m); err != nil {
+		t.Fatal(err)
+	}
+	if got := m.GetHistogram().GetSampleCount(); got != before {
+		t.Errorf("index body observed as artifact size (%d -> %d)", before, got)
+	}
+}
+
 func TestForgetRemoteDropsAllRemoteSeries(t *testing.T) {
 	const gone, kept = "forget-gone", "forget-kept"
 	for _, r := range []string{gone, kept} {
 		CacheResults.WithLabelValues(r, "generic", "immutable", "hit").Inc()
-		ObserveServed(r, "generic", "immutable", "cache", 5, nil)
+		ObserveServed(r, "generic", "immutable", "cache", true, 5, nil)
 		ObserveUpstream(r, time.Now(), &http.Response{StatusCode: 200}, nil)
 		ObserveUpstream(r, time.Now(), nil, errors.New("boom"))
 		ObserveSync("github_rpm", r, time.Now(), false, nil)
@@ -262,9 +343,9 @@ func TestForgetRemoteDropsAllRemoteSeries(t *testing.T) {
 }
 
 func TestObserveServed(t *testing.T) {
-	ObserveServed("served-src", "rpm", "immutable", "cache", 3, nil)
-	ObserveServed("served-src", "rpm", "mutable", "remote", 2048, nil)
-	ObserveServed("served-src", "rpm", "mutable", "remote", 7, errors.New("client went away"))
+	ObserveServed("served-src", "rpm", "immutable", "cache", true, 3, nil)
+	ObserveServed("served-src", "rpm", "mutable", "remote", true, 2048, nil)
+	ObserveServed("served-src", "rpm", "mutable", "remote", true, 7, errors.New("client went away"))
 	if got := testutil.ToFloat64(ServedBytes.WithLabelValues("served-src", "rpm", "immutable", "cache")); got != 3 {
 		t.Errorf("cache bytes = %v, want 3", got)
 	}
@@ -295,7 +376,7 @@ func TestObserveServed(t *testing.T) {
 
 func TestObserveServedSources(t *testing.T) {
 	for _, src := range []string{"cache", "local", "virtual", "synthesized", "remote", "bogus"} {
-		ObserveServed("served-sources", "generic", "immutable", src, 1, nil)
+		ObserveServed("served-sources", "generic", "immutable", src, true, 1, nil)
 	}
 	for src, want := range map[string]float64{"cache": 1, "local": 1, "virtual": 1, "synthesized": 1, "upstream": 2} {
 		if got := testutil.ToFloat64(ServedBytes.WithLabelValues("served-sources", "generic", "immutable", src)); got != want {

@@ -25,6 +25,11 @@ func (p *Provider) Classify(path string) provider.Mutability {
 	return provider.Immutable
 }
 
+// IsArtifact counts module zips; .info and .mod files are metadata.
+func (p *Provider) IsArtifact(path string) bool {
+	return strings.HasSuffix(path, ".zip")
+}
+
 func (p *Provider) ContentType(path string) string {
 	if strings.HasSuffix(path, ".zip") {
 		return "application/zip"

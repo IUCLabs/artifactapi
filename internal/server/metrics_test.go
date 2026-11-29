@@ -100,3 +100,33 @@ func TestRefreshMetricsForgetsUnconfiguredRemotes(t *testing.T) {
 		t.Error("series of a configured virtual were dropped")
 	}
 }
+
+func TestRemoteStorageIncludesLocalFiles(t *testing.T) {
+	requireStack(t)
+	ctx := context.Background()
+	r := models.Remote{Name: "met-local-storage", PackageType: models.PackageGeneric, RepoType: models.RepoTypeLocal}
+	if err := testSrv.db.CreateRemote(ctx, &r); err != nil {
+		t.Fatal(err)
+	}
+	if err := testSrv.db.UpsertBlob(ctx, "sha256:metlocal", "blobs/l", 40, "application/octet-stream"); err != nil {
+		t.Fatal(err)
+	}
+	for _, p := range []string{"a.bin", "copy-of-a.bin"} {
+		if err := testSrv.db.CreateLocalFile(ctx, r.Name, p, "sha256:metlocal"); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := testSrv.remoteStorage(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range rows {
+		if row.Remote == r.Name {
+			if row.Objects != 2 || row.Bytes != 40 {
+				t.Errorf("row = %+v, want 2 objects / 40 bytes (one distinct blob)", row)
+			}
+			return
+		}
+	}
+	t.Errorf("local repo %s missing from %+v", r.Name, rows)
+}

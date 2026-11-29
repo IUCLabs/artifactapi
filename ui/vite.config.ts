@@ -11,6 +11,7 @@ export default defineConfig({
       '/api': 'http://localhost:8000',
       '/v2': 'http://localhost:8000',
       '/health': 'http://localhost:8000',
+      '/version': 'http://localhost:8000',
       '/metrics': 'http://localhost:8000',
     },
   },

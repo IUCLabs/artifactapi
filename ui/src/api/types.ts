@@ -81,6 +81,11 @@ export interface BandwidthStatRow {
   requests: number;
 }
 
+export interface VersionInfo {
+  name: string;
+  version: string;
+}
+
 export interface HealthStatus {
   status: string;
   postgres: string;

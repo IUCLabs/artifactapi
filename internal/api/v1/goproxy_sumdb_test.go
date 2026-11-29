@@ -14,6 +14,7 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/IUCLabs/artifactapi/internal/cache"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -337,5 +338,127 @@ func TestGoSumDBVirtualLookupError(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+func virtualRequest(method, virtual, path string) *http.Request {
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("virtualName", virtual)
+	rctx.URLParams.Add("*", path)
+	return httptest.NewRequestWithContext(context.WithValue(context.Background(), chi.RouteCtxKey, rctx), method, "/"+path, nil)
+}
+
+func sumdbVirtual(t *testing.T, h *ProxyHandler, remote string) string {
+	t.Helper()
+	name := fmt.Sprintf("go-virt-m-%d", time.Now().UnixNano())
+	if err := h.db.CreateVirtual(context.Background(), &models.Virtual{
+		Name: name, PackageType: models.PackageGoProxy, Members: []string{npmRepo(t, h, models.PackageGoProxy), remote},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	return name
+}
+
+func servedAll(repo string) float64 {
+	var n float64
+	for _, m := range []string{"mutable", "immutable"} {
+		for _, s := range []string{metrics.SourceCache, metrics.SourceUpstream, metrics.SourceLocal, metrics.SourceVirtual, metrics.SourceSynthesized} {
+			n += servedBytes(repo, models.PackageGoProxy, m, s)
+		}
+	}
+	return n
+}
+
+func sizeAll(t *testing.T) uint64 {
+	t.Helper()
+	var n uint64
+	for _, m := range []string{"mutable", "immutable"} {
+		for _, s := range []string{metrics.SourceCache, metrics.SourceUpstream, metrics.SourceLocal, metrics.SourceVirtual, metrics.SourceSynthesized} {
+			n += sizeCount(t, models.PackageGoProxy, m, s)
+		}
+	}
+	return n
+}
+
+func TestGoSumDBTileMetrics(t *testing.T) {
+	h, _, remote, _ := sumdbTestServer(t)
+	const path = "sumdb/sum.golang.org/tile/8/0/x003/001"
+	sizes := sizeAll(t)
+
+	rec := httptest.NewRecorder()
+	h.handleProxy(rec, remoteRequest(context.Background(), http.MethodGet, remote, path))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("tile = %d", rec.Code)
+	}
+	if got := servedBytes(remote, models.PackageGoProxy, "immutable", metrics.SourceUpstream); got != float64(rec.Body.Len()) {
+		t.Errorf("tile served_bytes = %v, want %d", got, rec.Body.Len())
+	}
+	if got := sizeAll(t); got != sizes {
+		t.Errorf("tile observed as artifact: artifact_size count %d -> %d", sizes, got)
+	}
+}
+
+func TestGoSumDBVirtualTileCountedOnce(t *testing.T) {
+	h, _, remote, _ := sumdbTestServer(t)
+	virt := sumdbVirtual(t, h, remote)
+	sizes := sizeAll(t)
+
+	rec := httptest.NewRecorder()
+	h.handleVirtual(rec, virtualRequest(http.MethodGet, virt, "sumdb/sum.golang.org/tile/8/0/x003/002"))
+	if rec.Code != http.StatusOK {
+		t.Fatalf("virtual tile = %d", rec.Code)
+	}
+	if got := servedAll(remote); got != float64(rec.Body.Len()) {
+		t.Errorf("member served_bytes = %v, want %d", got, rec.Body.Len())
+	}
+	if got := servedAll(virt); got != 0 {
+		t.Errorf("virtual served_bytes = %v, want 0 (counted under the member)", got)
+	}
+	if got := sizeAll(t); got != sizes {
+		t.Errorf("virtual tile observed as artifact: artifact_size count %d -> %d", sizes, got)
+	}
+}
+
+func TestGoSumDBPassthroughMetrics(t *testing.T) {
+	h, _, remote, _ := sumdbTestServer(t)
+	virt := sumdbVirtual(t, h, remote)
+	sizes := sizeAll(t)
+	served := func() float64 { return servedBytes(remote, models.PackageGoProxy, "mutable", metrics.SourceUpstream) }
+
+	for _, p := range []string{"latest", "lookup/github.com/google/uuid@v1.6.0", "tile/8/0/x003/003.p/5", "supported"} {
+		path := "sumdb/sum.golang.org/" + p
+		for _, via := range []string{"remote", "virtual"} {
+			t.Run(via+" "+p, func(t *testing.T) {
+				before := served()
+				get := httptest.NewRecorder()
+				head := httptest.NewRecorder()
+				if via == "remote" {
+					h.handleProxy(get, remoteRequest(context.Background(), http.MethodGet, remote, path))
+					h.handleProxyHead(head, remoteRequest(context.Background(), http.MethodHead, remote, path))
+				} else {
+					h.handleVirtual(get, virtualRequest(http.MethodGet, virt, path))
+					h.handleVirtual(head, virtualRequest(http.MethodHead, virt, path))
+				}
+				if get.Code != http.StatusOK || head.Code != http.StatusOK {
+					t.Fatalf("GET = %d, HEAD = %d", get.Code, head.Code)
+				}
+				if got := served() - before; got != float64(get.Body.Len()) {
+					t.Errorf("served_bytes delta = %v, want %d", got, get.Body.Len())
+				}
+			})
+		}
+	}
+	if got := servedAll(virt); got != 0 {
+		t.Errorf("virtual served_bytes = %v, want 0", got)
+	}
+	if got := sizeAll(t); got != sizes {
+		t.Errorf("passthrough observed as artifact: artifact_size count %d -> %d", sizes, got)
+	}
+
+	missing := httptest.NewRecorder()
+	before := served()
+	h.handleProxy(missing, remoteRequest(context.Background(), http.MethodGet, remote, "sumdb/sum.golang.org/lookup/example.com/missing@v1.0.0"))
+	if missing.Code != http.StatusNotFound || served() != before {
+		t.Errorf("upstream 404 = %d counted %v bytes", missing.Code, served()-before)
 	}
 }

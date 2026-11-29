@@ -97,7 +97,10 @@ func SumDBRemote(remote models.Remote) models.Remote {
 // no credentials; only full tiles are immutable.
 type SumDBProvider struct{}
 
-var _ provider.Provider = SumDBProvider{}
+var (
+	_ provider.Provider           = SumDBProvider{}
+	_ provider.ArtifactClassifier = SumDBProvider{}
+)
 
 func (SumDBProvider) Type() models.PackageType { return models.PackageGoProxy }
 
@@ -107,6 +110,9 @@ func (SumDBProvider) Classify(path string) provider.Mutability {
 	}
 	return provider.Mutable
 }
+
+// IsArtifact is false: tiles are checksum-database records, not module artifacts.
+func (SumDBProvider) IsArtifact(string) bool { return false }
 
 func (SumDBProvider) ContentType(string) string { return "text/plain; charset=utf-8" }
 

@@ -293,6 +293,11 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("virtual %q not found", virtualName), http.StatusNotFound)
 		return
 	}
+	if virt.PackageType == models.PackageGoProxy && goproxy.ParseSumDB(path) != goproxy.SumDBNone {
+		// sumdb responses are counted once, under the member remote that served them.
+		h.serveVirtual(w, r, virt, path)
+		return
+	}
 	sw := &servedWriter{ResponseWriter: w}
 	h.serveVirtual(sw, r, virt, path)
 	// A 200 virtual body is merged from every member, so no member's patterns apply.

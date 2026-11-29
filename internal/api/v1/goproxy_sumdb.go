@@ -8,6 +8,7 @@ import (
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -22,15 +23,20 @@ func (h *ProxyHandler) serveGoSumDB(w http.ResponseWriter, r *http.Request, remo
 	case goproxy.SumDBNotFound:
 		http.Error(w, "not found", http.StatusNotFound)
 		return true
-	case goproxy.SumDBSupported:
-		w.WriteHeader(http.StatusOK)
-		return true
 	}
 
 	sumRemote := goproxy.SumDBRemote(remote)
 	prov := goproxy.SumDBProvider{}
 	if kind == goproxy.SumDBCacheable {
 		h.serveFetch(w, r, &sumRemote, prov, path)
+		return true
+	}
+
+	sw := &servedWriter{ResponseWriter: w}
+	defer sw.observe(r, remote.Name, remote.PackageType, metrics.Mutability(true), metrics.SourceUpstream, false)
+	w = sw
+	if kind == goproxy.SumDBSupported {
+		w.WriteHeader(http.StatusOK)
 		return true
 	}
 

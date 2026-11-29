@@ -3,15 +3,28 @@ package v1
 import (
 	"context"
 	"fmt"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"sync"
 	"testing"
 	"time"
 
+	"github.com/go-chi/chi/v5"
+
+	"github.com/IUCLabs/artifactapi/internal/cache"
 	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
+
+var sumdbUpstreamStatus = map[string]int{
+	"/lookup/example.com/broken@v1.0.0": http.StatusInternalServerError,
+	"/lookup/example.com/gone@v1.0.0":   http.StatusGone,
+	"/tile/8/0/x001/500":                http.StatusInternalServerError,
+	"/tile/8/0/x001/410":                http.StatusGone,
+	"/tile/8/0/x001/501.p/3":            http.StatusBadGateway,
+}
 
 type sumdbUpstream struct {
 	mu    sync.Mutex
@@ -37,6 +50,10 @@ func sumdbTestServer(t *testing.T) (h *ProxyHandler, srvURL, remote string, up *
 		up.mu.Unlock()
 		if r.URL.Path == "/lookup/example.com/missing@v1.0.0" {
 			http.Error(w, "not found: example.com/missing@v1.0.0", http.StatusNotFound)
+			return
+		}
+		if status, ok := sumdbUpstreamStatus[r.URL.Path]; ok {
+			http.Error(w, http.StatusText(status), status)
 			return
 		}
 		_, _ = fmt.Fprintf(w, "%s#%d", r.URL.Path, n)
@@ -121,11 +138,19 @@ func TestGoSumDBDoesNotCacheMutable(t *testing.T) {
 
 func TestGoSumDBLookupPassthrough(t *testing.T) {
 	base, _ := sumdbRemoteBase(t)
-	code, body := npmDo(t, http.MethodGet, base+"/sumdb/sum.golang.org/lookup/github.com/google/uuid@v1.6.0", "")
-	if code != http.StatusOK || body != "/lookup/github.com/google/uuid@v1.6.0#1" {
-		t.Fatalf("lookup = %d %q", code, body)
+	resp, err := http.Get(base + "/sumdb/sum.golang.org/lookup/github.com/google/uuid@v1.6.0")
+	if err != nil {
+		t.Fatal(err)
 	}
-	code, body = npmDo(t, http.MethodGet, base+"/sumdb/sum.golang.org/lookup/example.com/missing@v1.0.0", "")
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusOK || string(b) != "/lookup/github.com/google/uuid@v1.6.0#1" {
+		t.Fatalf("lookup = %d %q", resp.StatusCode, b)
+	}
+	if cc := resp.Header.Get("Cache-Control"); cc != "no-store" {
+		t.Errorf("lookup Cache-Control = %q, want no-store", cc)
+	}
+	code, body := npmDo(t, http.MethodGet, base+"/sumdb/sum.golang.org/lookup/example.com/missing@v1.0.0", "")
 	if code != http.StatusNotFound || body != "not found: example.com/missing@v1.0.0\n" {
 		t.Fatalf("missing lookup = %d %q, want upstream 404", code, body)
 	}
@@ -183,5 +208,104 @@ func TestGoSumDBVirtualNoRemoteMember(t *testing.T) {
 	}
 	if code, _ := npmDo(t, http.MethodGet, srvURL+"/api/v1/virtual/"+name+"/sumdb/sum.golang.org/latest", ""); code != http.StatusNotFound {
 		t.Fatalf("virtual without remote member = %d, want 404", code)
+	}
+}
+
+func TestGoSumDBUpstreamFailures(t *testing.T) {
+	base, _ := sumdbRemoteBase(t)
+	cases := []struct {
+		name, path string
+		want       int
+	}{
+		{"lookup 5xx", "/lookup/example.com/broken@v1.0.0", http.StatusInternalServerError},
+		{"lookup 410", "/lookup/example.com/gone@v1.0.0", http.StatusGone},
+		{"partial tile 5xx", "/tile/8/0/x001/501.p/3", http.StatusBadGateway},
+		{"full tile 5xx", "/tile/8/0/x001/500", http.StatusInternalServerError},
+		{"full tile 410", "/tile/8/0/x001/410", http.StatusGone},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if code, _ := npmDo(t, http.MethodGet, base+"/sumdb/sum.golang.org"+tc.path, ""); code != tc.want {
+				t.Errorf("GET %s = %d, want %d", tc.path, code, tc.want)
+			}
+		})
+	}
+}
+
+func TestGoSumDBUpstreamUnreachable(t *testing.T) {
+	base, _ := sumdbRemoteBase(t)
+	goproxy.SumDBUpstream = "http://127.0.0.1:1"
+	for _, p := range []string{
+		"/latest",
+		"/lookup/github.com/google/uuid@v1.6.0",
+		"/tile/8/0/x001/235.p/17",
+		"/tile/8/0/x001/236",
+	} {
+		t.Run(p, func(t *testing.T) {
+			if code, _ := npmDo(t, http.MethodGet, base+"/sumdb/sum.golang.org"+p, ""); code != http.StatusBadGateway {
+				t.Errorf("GET %s = %d, want 502", p, code)
+			}
+		})
+	}
+}
+
+func TestGoSumDBFailureKeepsModuleBreakerClosed(t *testing.T) {
+	base, _ := sumdbRemoteBase(t)
+	remote := base[strings.LastIndex(base, "/")+1:]
+	goproxy.SumDBUpstream = "http://127.0.0.1:1"
+	for i := range 6 {
+		npmDo(t, http.MethodGet, fmt.Sprintf("%s/sumdb/sum.golang.org/tile/8/0/x002/%03d", base, i), "")
+	}
+	redis, err := cache.NewRedis(testRedis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	if n, _ := redis.GetCircuitFailures(ctx, goproxy.SumDBRemote(models.Remote{Name: remote}).BreakerName()); n == 0 {
+		t.Fatal("sumdb failures not recorded on the sumdb breaker")
+	}
+	if n, _ := redis.GetCircuitFailures(ctx, remote); n != 0 {
+		t.Errorf("module-download breaker failures = %d, want 0", n)
+	}
+}
+
+func remoteRequest(ctx context.Context, method, remote, path string) *http.Request {
+	rctx := chi.NewRouteContext()
+	rctx.URLParams.Add("remoteName", remote)
+	rctx.URLParams.Add("*", path)
+	return httptest.NewRequestWithContext(context.WithValue(ctx, chi.RouteCtxKey, rctx), method, "/"+path, nil)
+}
+
+func TestGoSumDBRemoteLookupError(t *testing.T) {
+	h, _, remote, up := sumdbTestServer(t)
+	cancelled, cancel := context.WithCancel(context.Background())
+	cancel()
+	cases := []struct {
+		name, remote, path string
+		ctx                context.Context
+		want               int
+	}{
+		{"sumdb db error", remote, "sumdb/sum.golang.org/latest", cancelled, http.StatusBadGateway},
+		{"module db error", remote, "github.com/google/uuid/@v/list", cancelled, http.StatusNotFound},
+		{"sumdb unknown remote", "no-such-remote", "sumdb/sum.golang.org/latest", context.Background(), http.StatusNotFound},
+	}
+	for _, tc := range cases {
+		for _, method := range []string{http.MethodGet, http.MethodHead} {
+			t.Run(tc.name+" "+method, func(t *testing.T) {
+				rec := httptest.NewRecorder()
+				req := remoteRequest(tc.ctx, method, tc.remote, tc.path)
+				if method == http.MethodHead {
+					h.handleProxyHead(rec, req)
+				} else {
+					h.handleProxy(rec, req)
+				}
+				if rec.Code != tc.want {
+					t.Errorf("%s %s = %d, want %d", method, tc.path, rec.Code, tc.want)
+				}
+			})
+		}
+	}
+	if up.count("/latest") != 0 {
+		t.Error("upstream reached despite remote lookup failure")
 	}
 }

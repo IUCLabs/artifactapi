@@ -92,8 +92,21 @@ type Remote struct {
 	// rebuilding it only when its metadata rows change.
 	CacheRepodata bool `json:"cache_repodata"`
 
+	// BreakerKey, when set, isolates this remote's circuit breaker and fetch
+	// locks from other derived remotes sharing its Name; it is never stored.
+	BreakerKey string `json:"-"`
+
 	CreatedAt time.Time `json:"created_at"`
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// BreakerName is the identity the proxy engine keys circuit and fetch-lock
+// state on.
+func (r Remote) BreakerName() string {
+	if r.BreakerKey != "" {
+		return r.BreakerKey
+	}
+	return r.Name
 }
 
 // Mirror balancing strategies for MirrorStrategy. An empty value is treated as

@@ -56,6 +56,9 @@ func TestSumDBProvider(t *testing.T) {
 	if remote.Name != "go" || remote.BaseURL != SumDBUpstream || remote.UpstreamDialTimeout != 7 {
 		t.Fatalf("unexpected derived remote: %+v", remote)
 	}
+	if remote.BreakerName() == "go" {
+		t.Error("derived remote shares the module remote's breaker")
+	}
 	if remote.Username != "" || len(remote.Patterns) != 0 || remote.QuarantineEnabled {
 		t.Fatalf("derived remote kept module rules: %+v", remote)
 	}

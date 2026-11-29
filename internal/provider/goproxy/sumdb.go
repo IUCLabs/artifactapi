@@ -77,10 +77,12 @@ func validLookup(rest string) bool {
 }
 
 // SumDBRemote derives the remote used for sumdb fetches: it keeps the
-// remote's name and upstream timeouts but none of its module-specific rules.
+// remote's name (so cached tiles list under it) and upstream timeouts, but
+// none of its module-specific rules and its own circuit breaker.
 func SumDBRemote(remote models.Remote) models.Remote {
 	return models.Remote{
 		Name:                          remote.Name,
+		BreakerKey:                    remote.Name + "#sumdb",
 		PackageType:                   remote.PackageType,
 		RepoType:                      remote.RepoType,
 		BaseURL:                       SumDBUpstream,

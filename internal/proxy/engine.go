@@ -138,7 +138,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 		slog.Warn("cache hit but S3 miss, re-fetching", "remote", remote.Name, "path", path)
 	}
 
-	token, err := e.cache.AcquireLock(ctx, remote.Name, path, fetchLockTTL)
+	token, err := e.cache.AcquireLock(ctx, remote.BreakerName(), path, fetchLockTTL)
 	if err != nil {
 		slog.Warn("lock acquire failed", "error", err)
 	}
@@ -156,7 +156,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	}
 
 	if locked {
-		defer func() { _ = e.cache.ReleaseLock(context.WithoutCancel(ctx), remote.Name, path, token) }()
+		defer func() { _ = e.cache.ReleaseLock(context.WithoutCancel(ctx), remote.BreakerName(), path, token) }()
 	}
 
 	if up && class == ClassMutable && remote.CheckMutable {
@@ -184,7 +184,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	// Short-circuit upstream calls when the remote's breaker is open: serve
 	// stale from the store if we have it, otherwise fail fast rather than
 	// hammering a known-bad upstream.
-	if e.circuit.IsOpen(ctx, remote.Name) {
+	if e.circuit.IsOpen(ctx, remote.BreakerName()) {
 		if !up {
 			return nil, &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
 		}
@@ -202,7 +202,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	upstreamMS := int(time.Since(start).Milliseconds())
 	if err != nil {
 		if isNetworkError(err) {
-			e.circuit.RecordFailure(ctx, remote.Name)
+			e.circuit.RecordFailure(ctx, remote.BreakerName())
 		}
 		if up && remote.StaleOnError && isNetworkError(err) {
 			_ = e.cache.SetTTL(ctx, remote.Name, path, ttl)
@@ -217,7 +217,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 		return nil, err
 	}
 
-	e.circuit.RecordSuccess(ctx, remote.Name)
+	e.circuit.RecordSuccess(ctx, remote.BreakerName())
 	e.logAccess(remote.Name, path, false, result.Size, upstreamMS)
 	return result, nil
 }

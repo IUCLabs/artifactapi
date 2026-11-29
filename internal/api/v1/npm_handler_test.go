@@ -345,3 +345,102 @@ func TestNPMPackumentPerHost(t *testing.T) {
 		}
 	}
 }
+
+func TestVirtualNPMRoutes(t *testing.T) {
+	h, srv := npmTestServer(t)
+	h.virtualEngine = virtual.NewEngine(h.db, h.engine)
+	h.virtualEngine.NPMLocal = h.LocalNPMPackument
+	repo := npmRepo(t, h, models.PackageNPM)
+	var upstream *httptest.Server
+	var remote string
+	upstream = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		doc := func(name, tarball string) {
+			_ = json.NewEncoder(w).Encode(map[string]any{"name": name, "dist-tags": map[string]string{"latest": "1.0.0"},
+				"versions": map[string]any{"1.0.0": map[string]any{"name": name, "version": "1.0.0", "dist": map[string]string{"tarball": tarball}}}})
+		}
+		switch r.URL.Path {
+		case "/rpkg":
+			doc("rpkg", upstream.URL+"/rpkg/-/rpkg-1.0.0.tgz")
+		case "/@scope/spkg":
+			doc("@scope/spkg", upstream.URL+"/@scope/spkg/-/spkg-1.0.0.tgz")
+		case "/foreign":
+			doc("foreign", "https://elsewhere.example/foreign/-/foreign-1.0.0.tgz")
+		case "/" + remote:
+			http.Error(w, "boom", http.StatusInternalServerError)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	t.Cleanup(upstream.Close)
+	remote = remoteRepo(t, h, models.PackageNPM, upstream.URL, "")
+	virt := "v" + repo
+	if err := h.db.CreateVirtual(context.Background(), &models.Virtual{Name: virt, PackageType: models.PackageNPM, Members: []string{repo, remote}}); err != nil {
+		t.Fatal(err)
+	}
+	// The package shares the member's name, so <pkg>/... also reads as <member>/...
+	if code, b := npmDo(t, http.MethodPut, srv.URL+"/api/v1/local/"+repo+"/"+repo, publishBody(t, repo, []byte("tgz"), publishOpts{})); code != http.StatusCreated {
+		t.Fatalf("publish = %d: %s", code, b)
+	}
+	if code, b := npmDo(t, http.MethodPut, srv.URL+"/api/v1/local/"+repo+"/other", publishBody(t, "other", []byte("tgz"), publishOpts{})); code != http.StatusCreated {
+		t.Fatalf("publish = %d: %s", code, b)
+	}
+	routes := h.Routes()
+	get := func(path string) *httptest.ResponseRecorder {
+		r := httptest.NewRequest(http.MethodGet, "/virtual/"+virt+"/"+path, nil)
+		r.Host = "aa.example"
+		w := httptest.NewRecorder()
+		routes.ServeHTTP(w, r)
+		return w
+	}
+	member := "http://aa.example/api/v1/local/" + repo + "/" + repo + "/-/" + repo + "-1.0.0.tgz"
+	for _, path := range []string{repo + "/-/" + repo + "-1.0.0.tgz", repo + "/" + repo + "/-/" + repo + "-1.0.0.tgz"} {
+		if w := get(path); w.Code != http.StatusFound || w.Header().Get("Location") != member {
+			t.Errorf("%s = %d %q, want 302 %q", path, w.Code, w.Header().Get("Location"), member)
+		}
+	}
+	for _, path := range []string{repo + "/1.0.0", repo + "/latest"} {
+		w := get(path)
+		var man struct {
+			Version string `json:"version"`
+			Dist    struct {
+				Tarball string `json:"tarball"`
+			} `json:"dist"`
+		}
+		if w.Code != http.StatusOK || json.Unmarshal(w.Body.Bytes(), &man) != nil || man.Version != "1.0.0" ||
+			man.Dist.Tarball != "http://aa.example/api/v1/virtual/"+virt+"/"+repo+"/"+repo+"/-/"+repo+"-1.0.0.tgz" {
+			t.Errorf("%s = %d: %s", path, w.Code, w.Body)
+		}
+	}
+	if w := get(repo); w.Code != http.StatusOK || w.Header().Get("Cache-Control") != "no-store" || !strings.Contains(w.Body.String(), `"1.0.0"`) {
+		t.Errorf("packument = %d: %s", w.Code, w.Body)
+	}
+	for _, path := range []string{"other/-/other-9.9.9.tgz", "other/9.9.9", "absent/1.0.0", "absent/-/absent-1.0.0.tgz", "absent"} {
+		if w := get(path); w.Code != http.StatusNotFound {
+			t.Errorf("%s = %d, want 404", path, w.Code)
+		}
+	}
+	for path, want := range map[string]string{
+		repo + "/other/-/other-1.0.0.tgz": "http://aa.example/api/v1/local/" + repo + "/other/-/other-1.0.0.tgz",
+		repo + "/x-1.0.0.tgz":             "http://aa.example/api/v1/local/" + repo + "/x-1.0.0.tgz",
+		remote + "/1.0.0":                 "http://aa.example/api/v1/remote/" + remote + "/1.0.0",
+		"rpkg/-/rpkg-1.0.0.tgz":           "http://aa.example/api/v1/remote/" + remote + "/rpkg/-/rpkg-1.0.0.tgz",
+		"@scope/spkg/-/spkg-1.0.0.tgz":    "http://aa.example/api/v1/remote/" + remote + "/@scope/spkg/-/spkg-1.0.0.tgz",
+		"@scope%2fspkg/-/spkg-1.0.0.tgz":  "http://aa.example/api/v1/remote/" + remote + "/@scope/spkg/-/spkg-1.0.0.tgz",
+	} {
+		if w := get(path); w.Code != http.StatusFound || w.Header().Get("Location") != want {
+			t.Errorf("%s = %d %q, want 302 %q", path, w.Code, w.Header().Get("Location"), want)
+		}
+	}
+	for _, path := range []string{"@scope/spkg/1.0.0", "@scope%2fspkg/latest"} {
+		w := get(path)
+		if w.Code != http.StatusOK || !strings.Contains(w.Body.String(), `"tarball":"http://aa.example/api/v1/virtual/`+virt+"/"+remote+"/@scope/spkg/-/spkg-1.0.0.tgz") {
+			t.Errorf("%s = %d: %s", path, w.Code, w.Body)
+		}
+	}
+	if w := get("foreign/-/foreign-1.0.0.tgz"); w.Code != http.StatusNotFound {
+		t.Errorf("foreign tarball = %d, want 404", w.Code)
+	}
+	if w := get(repo + "/..%2fx"); w.Code != http.StatusBadRequest {
+		t.Errorf("escaping member path = %d, want 400", w.Code)
+	}
+}

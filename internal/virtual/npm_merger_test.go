@@ -287,3 +287,125 @@ func TestEvictOldestBoundsNPMMerges(t *testing.T) {
 		t.Fatal("oldest merge should be evicted")
 	}
 }
+
+func TestParseNPMVirtualPath(t *testing.T) {
+	cases := []struct {
+		path, pkg, ref string
+		kind           npmPathKind
+		ok             bool
+	}{
+		{"left-pad", "left-pad", "", npmPackumentPath, true},
+		{"@s%2fn", "@s/n", "", npmPackumentPath, true},
+		{"left-pad/1.3.0", "left-pad", "1.3.0", npmVersionPath, true},
+		{"left-pad/latest", "left-pad", "latest", npmVersionPath, true},
+		{"@s/n/2.0.0-rc.1", "@s/n", "2.0.0-rc.1", npmVersionPath, true},
+		{"@s%2fn/2.0.0", "@s/n", "2.0.0", npmVersionPath, true},
+		{"left-pad/-/left-pad-1.3.0.tgz", "left-pad", "1.3.0", npmTarballPath, true},
+		{"@s/n/-/n-1.0.0.tgz", "@s/n", "1.0.0", npmTarballPath, true},
+		{"@s%2fn/-/n-1.0.0.tgz", "@s/n", "1.0.0", npmTarballPath, true},
+		{"left-pad/-/other-1.3.0.tgz", "", "", 0, false},
+		{"left-pad/-/left-pad-1.3.0.zip", "", "", 0, false},
+		{"a/../b", "", "", 0, false},
+		{"-/npm/v1/security/advisories/bulk", "", "", 0, false},
+		{"@s", "", "", 0, false},
+		{"member/pkg-1.0.0.tgz", "", "", 0, false},
+		{"@s/n/n-1.0.0.tgz", "", "", 0, false},
+	}
+	for _, c := range cases {
+		pkg, ref, kind, ok := parseNPMVirtualPath(c.path)
+		if pkg != c.pkg || ref != c.ref || kind != c.kind || ok != c.ok {
+			t.Errorf("%q = %q,%q,%v,%v want %q,%q,%v,%v", c.path, pkg, ref, kind, ok, c.pkg, c.ref, c.kind, c.ok)
+		}
+	}
+}
+
+func fixtureEngine(t *testing.T) *Engine {
+	members := map[string]NPMMember{}
+	for _, m := range npmMembersFixture(t) {
+		members[m.RemoteName] = m
+	}
+	e := npmEngine(func(name, pkg string) (*NPMMember, error) {
+		if pkg != "pkg" {
+			return &NPMMember{RemoteName: name}, nil
+		}
+		m := members[name]
+		return &m, nil
+	})
+	e.getRemote = func(_ context.Context, name string) (*models.Remote, error) {
+		if name == "internal" {
+			return &models.Remote{Name: name, RepoType: models.RepoTypeLocal}, nil
+		}
+		return &models.Remote{Name: name, RepoType: models.RepoTypeRemote}, nil
+	}
+	return e
+}
+
+func TestFetchNPMVersionDocument(t *testing.T) {
+	e := fixtureEngine(t)
+	virt := npmVirt("internal", "absent", "npmjs")
+	for path, want := range map[string]string{
+		"pkg/1.0.0":  "http://host/api/v1/virtual/npm/internal/pkg/-/pkg-1.0.0.tgz",
+		"pkg/2.0.0":  "http://host/api/v1/virtual/npm/npmjs/pkg/-/pkg-2.0.0.tgz",
+		"pkg/latest": "http://host/api/v1/virtual/npm/internal/pkg/-/pkg-1.0.0.tgz",
+		"pkg/next":   "http://host/api/v1/virtual/npm/npmjs/pkg/-/pkg-2.0.0.tgz",
+	} {
+		body, ct, err := e.FetchNPM(context.Background(), virt, path, "http://host", true)
+		if err != nil || ct != "application/json" {
+			t.Fatalf("%s: ct %q err %v", path, ct, err)
+		}
+		var man map[string]any
+		if err := json.Unmarshal(body, &man); err != nil {
+			t.Fatal(err)
+		}
+		dist, _ := man["dist"].(map[string]any)
+		if dist["tarball"] != want || man["readme"] != "long" {
+			t.Errorf("%s: got %s", path, body)
+		}
+	}
+	for _, path := range []string{"pkg/9.9.9", "pkg/beta-missing", "missing/1.0.0", "pkg/-/pkg-1.0.0.tgz"} {
+		if _, _, err := e.FetchNPM(context.Background(), virt, path, "http://host", false); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: want ErrNotFound, got %v", path, err)
+		}
+	}
+}
+
+func TestNPMTarballRedirect(t *testing.T) {
+	e := fixtureEngine(t)
+	virt := npmVirt("internal", "absent", "npmjs")
+	for path, want := range map[string]string{
+		"pkg/-/pkg-1.0.0.tgz": "http://host/api/v1/local/internal/pkg/-/pkg-1.0.0.tgz",
+		"pkg/-/pkg-2.0.0.tgz": "http://host/api/v1/remote/npmjs/pkg/-/pkg-2.0.0.tgz",
+	} {
+		loc, ok, err := e.NPMTarballRedirect(context.Background(), virt, path, "", "http://host")
+		if err != nil || !ok || loc != want {
+			t.Errorf("%s: got %q %v %v, want %q", path, loc, ok, err, want)
+		}
+	}
+	if loc, ok, err := e.NPMTarballRedirect(context.Background(), virt, "pkg/-/pkg-3.0.0.tgz", "", "http://host"); !errors.Is(err, ErrNPMForeignTarball) || ok {
+		t.Errorf("tarball outside every member: want ErrNPMForeignTarball, got %q %v %v", loc, ok, err)
+	}
+	if _, _, err := e.NPMTarballRedirect(context.Background(), virt, "pkg/-/pkg-9.0.0.tgz", "", "http://host"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing version: want ErrNotFound, got %v", err)
+	}
+	if _, _, err := e.NPMTarballRedirect(context.Background(), virt, "missing/-/missing-1.0.0.tgz", "", "http://host"); !errors.Is(err, ErrNotFound) {
+		t.Errorf("missing package: want ErrNotFound, got %v", err)
+	}
+	for _, path := range []string{"pkg", "pkg/1.0.0", "-/npm/v1/security/advisories/bulk"} {
+		if _, ok, err := e.NPMTarballRedirect(context.Background(), virt, path, "", "http://host"); ok || err != nil {
+			t.Errorf("%s: non-tarball path must pass through, got %v %v", path, ok, err)
+		}
+	}
+}
+
+func TestNPMTarballRedirectScoped(t *testing.T) {
+	e := npmEngine(func(name, pkg string) (*NPMMember, error) {
+		return &NPMMember{RemoteName: name, Bases: []string{"https://registry.npmjs.org"}, Doc: mustJSON(t, npmDoc{Name: pkg,
+			Versions: map[string]map[string]any{"1.0.0": npmVersion(pkg, "1.0.0", "https://registry.npmjs.org/@s/n/-/n-1.0.0.tgz")}})}, nil
+	})
+	for _, path := range []string{"@s/n/-/n-1.0.0.tgz", "@s%2fn/-/n-1.0.0.tgz"} {
+		loc, ok, err := e.NPMTarballRedirect(context.Background(), npmVirt("npmjs"), path, "", "http://host")
+		if err != nil || !ok || loc != "http://host/api/v1/remote/npmjs/@s/n/-/n-1.0.0.tgz" {
+			t.Errorf("%s: got %q %v %v", path, loc, ok, err)
+		}
+	}
+}

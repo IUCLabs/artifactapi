@@ -37,7 +37,7 @@ docker:
 	docker build -t artifactapi:$(VERSION) .
 
 docker-ui:
-	docker build -t artifactapi-ui:$(VERSION) -f ui/Dockerfile.ui ui/
+	docker build --build-arg VERSION=$(VERSION) -t artifactapi-ui:$(VERSION) -f ui/Dockerfile.ui ui/
 
 compose:
 	docker compose up -d

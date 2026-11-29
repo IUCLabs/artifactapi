@@ -42,5 +42,7 @@ jobs:
           GITHUB_TOKEN: ${{ github.token }}
       - run: npm ci && npm run build
         working-directory: ui
+        env:
+          VITE_APP_VERSION: ${{ github.ref_name }}
       - run: scripts/ui-image.sh "${IMAGE}:${GITHUB_REF_NAME}"
       - run: crane tag "${IMAGE}:${GITHUB_REF_NAME}" latest

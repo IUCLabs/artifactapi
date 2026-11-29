@@ -12,7 +12,9 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
+	"github.com/IUCLabs/artifactapi/internal/proxy"
 	"github.com/IUCLabs/artifactapi/internal/storage"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -205,6 +207,12 @@ func (h *LocalHandler) download(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 
+	remote, err := h.db.GetRemote(r.Context(), repoName)
+	if err != nil {
+		http.Error(w, fmt.Sprintf("remote %q not found", repoName), http.StatusNotFound)
+		return
+	}
+
 	s3Key := storage.BlobKey(file.ContentHash[len("sha256:"):])
 	reader, info, err := h.store.Download(r.Context(), s3Key)
 	if err != nil {
@@ -216,9 +224,16 @@ func (h *LocalHandler) download(w http.ResponseWriter, r *http.Request) {
 	w.Header().Set("Content-Type", info.ContentType)
 	w.Header().Set("Content-Length", fmt.Sprintf("%d", info.Size))
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(w, reader); err != nil {
+	n, err := io.Copy(w, reader)
+	if err != nil {
 		slog.Debug("response copy aborted", "path", r.URL.Path, "error", err)
 	}
+	prov, _ := provider.Get(remote.PackageType)
+	mutability := metrics.Mutability(false)
+	if prov != nil {
+		mutability = proxy.Mutability(*remote, prov, filePath)
+	}
+	metrics.ObserveServed(remote.Name, string(remote.PackageType), mutability, metrics.SourceLocal, provider.IsArtifact(prov, filePath), n, err)
 }
 
 func (h *LocalHandler) remove(w http.ResponseWriter, r *http.Request) {

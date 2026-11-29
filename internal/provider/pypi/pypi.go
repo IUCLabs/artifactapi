@@ -35,6 +35,16 @@ func (p *Provider) Classify(path string) provider.Mutability {
 	return provider.Immutable
 }
 
+func (p *Provider) IsArtifact(path string) bool {
+	lower := strings.ToLower(path)
+	for _, ext := range []string{".whl", ".tar.gz", ".zip", ".egg"} {
+		if strings.HasSuffix(lower, ext) {
+			return true
+		}
+	}
+	return false
+}
+
 func (p *Provider) ContentType(path string) string {
 	lower := strings.ToLower(path)
 	if strings.HasSuffix(lower, ".whl") || strings.HasSuffix(lower, ".zip") {

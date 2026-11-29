@@ -34,6 +34,11 @@ func (p *Provider) Classify(path string) provider.Mutability {
 	return provider.Mutable
 }
 
+func (p *Provider) IsArtifact(path string) bool {
+	lower := strings.ToLower(path)
+	return strings.HasSuffix(lower, ".nupkg") || strings.HasSuffix(lower, ".snupkg")
+}
+
 func (p *Provider) ContentType(path string) string {
 	switch {
 	case strings.HasSuffix(path, ".nupkg"), strings.HasSuffix(path, ".snupkg"), pathpkg.Base(path) == "icon":

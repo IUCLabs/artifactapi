@@ -10,6 +10,7 @@ type MemberIndex struct {
 	RemoteName string
 	RepoType   models.RepoType
 	BaseURL    string
+	Path       string
 	Body       []byte
 }
 

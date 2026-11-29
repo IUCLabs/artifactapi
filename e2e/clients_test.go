@@ -3,6 +3,14 @@
 package e2e
 
 import (
+	"archive/zip"
+	"bytes"
+	"crypto/sha256"
+	"encoding/base64"
+	"fmt"
+	"io"
+	"net/http"
+	"strings"
 	"testing"
 	"time"
 
@@ -11,22 +19,22 @@ import (
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
-const (
-	imgAlma      = "docker.io/library/almalinux:9.7@sha256:2d57aea965da8fbda97736ec5125c1b683ce271438038ea1906b2391e89b77d2"
-	imgDebian    = "docker.io/library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0"
-	imgAlpine    = "docker.io/library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2"
-	imgPython    = "docker.io/library/python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50"
+var (
+	imgAlma      = img("library/almalinux:9.7@sha256:2d57aea965da8fbda97736ec5125c1b683ce271438038ea1906b2391e89b77d2")
+	imgDebian    = img("library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0")
+	imgAlpine    = img("library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2")
+	imgPython    = img("library/python:3.13-slim@sha256:7249d5587b78209a006dc4a3b5340678f84ea729239193aa559962cd8c1fce50")
 	imgUV        = "ghcr.io/astral-sh/uv:python3.13-trixie-slim@sha256:00e2b362982a5ce19eb3a51453ed76af92ccaaedccc0236fae83b27d994ae0f3"
-	imgNode      = "docker.io/library/node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5"
-	imgDockerCLI = "docker.io/library/docker:29-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25"
-	imgGo        = "docker.io/library/golang:1.26.0-alpine@sha256:d4c4845f5d60c6a974c6000ce58ae079328d03ab7f721a0734277e69905473e5"
-	imgHelm      = "docker.io/alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9"
-	imgRust      = "docker.io/library/rust:1-slim@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2"
-	imgRuby      = "docker.io/library/ruby:3.4-slim@sha256:f038b6952ce49d4d7bcbe2a6c194299f5c70b45fc6d9f9fec4798c4c0f61aed3"
+	imgNode      = img("library/node:24-alpine@sha256:116b800c3754b440ee0aa3ed2f20f5bf3d99a554bfd9adeea09ea8017f6e85f5")
+	imgDockerCLI = img("library/docker:29-cli@sha256:4e60c31615e83523afbb59773b25d055c0da9edcd5f80a4c6a6eebad49de1a25")
+	imgGo        = img("library/golang:1.26.0-alpine@sha256:d4c4845f5d60c6a974c6000ce58ae079328d03ab7f721a0734277e69905473e5")
+	imgHelm      = img("alpine/helm:3.19.0@sha256:aef9b56f64e866207d9591d0abd8f6d767b36aadd12edf68f8a719716d9d29c9")
+	imgRust      = img("library/rust:1-slim@sha256:3b199fd6db7d709274df56565b8f4003f9e30d7bfcff9d53148c86053b7855e2")
+	imgRuby      = img("library/ruby:3.4-slim@sha256:f038b6952ce49d4d7bcbe2a6c194299f5c70b45fc6d9f9fec4798c4c0f61aed3")
 	imgDotnet    = "mcr.microsoft.com/dotnet/sdk:10.0@sha256:8c6edfb26c85153f236d26efebd9ad349aec403583f343f201ee67838b23658d"
 	imgOpenVox   = "ghcr.io/openvoxproject/openvoxagent:8.31.0@sha256:f0120b984c86e8de2a6a005d54981332117dbe7ca41d87e44ebef3e7425c17a0"
-	imgTerraform = "docker.io/hashicorp/terraform:1.14.0@sha256:3abcdb56739bf9c61a0290cfd1a2e41ef9c3799c0e6fa7f3c467f883367d3ecb"
-	imgCurl      = "docker.io/curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40"
+	imgTerraform = img("hashicorp/terraform:1.14.0@sha256:3abcdb56739bf9c61a0290cfd1a2e41ef9c3799c0e6fa7f3c467f883367d3ecb")
+	imgCurl      = img("curlimages/curl:8.17.0@sha256:935d9100e9ba842cdb060de42472c7ca90cfe9a7c96e4dacb55e79e560b3ff40")
 )
 
 func TestClients(t *testing.T) {
@@ -39,7 +47,10 @@ func TestClients(t *testing.T) {
 		{"apk", testAPK},
 		{"pip", testPip},
 		{"uv", testUV},
+		{"pip-virtual", testPipVirtual},
+		{"uv-virtual", testUVVirtual},
 		{"npm", testNPM},
+		{"npm-virtual", testNPMVirtual},
 		{"docker", testDocker},
 		{"go", testGo},
 		{"helm", testHelm},
@@ -118,6 +129,93 @@ python -c 'import idna; print(idna.__version__)'
 `}, cached{r, re(`/idna-3\.10-py3-none-any\.whl$`)})
 }
 
+func testPipVirtual(t *testing.T) {
+	r, virt := withPyPIVirtual(t, "cl-vpip")
+	missThenHit(t, clientRun{image: imgPython, env: map[string]string{"VIRT": virt}, script: `
+pip install --no-cache-dir --retries 5 --index-url "$AA/api/v1/virtual/$VIRT/simple/" --trusted-host "${AA_HOST%:*}" requests==2.32.3 aa-internal-pkg==0.1.0
+python -c 'import requests, aa_internal_pkg; print(requests.__version__, aa_internal_pkg.VERSION)'
+`}, cached{r, re(`/requests-2\.32\.3-py3-none-any\.whl$`)})
+}
+
+func testUVVirtual(t *testing.T) {
+	r, virt := withPyPIVirtual(t, "cl-vuv")
+	missThenHit(t, clientRun{image: imgUV, env: map[string]string{"VIRT": virt}, script: `
+uv pip install --system --no-cache --index-url "$AA/api/v1/virtual/$VIRT/simple/" --allow-insecure-host "${AA_HOST%:*}" requests==2.32.3 aa-internal-pkg==0.1.0
+python -c 'import requests, aa_internal_pkg; print(requests.__version__, aa_internal_pkg.VERSION)'
+`}, cached{r, re(`/requests-2\.32\.3-py3-none-any\.whl$`)})
+}
+
+// withPyPIVirtual creates a pypi virtual over a local member holding only
+// aa-internal-pkg and a pypi.org remote, returning the remote and virtual names.
+func withPyPIVirtual(t *testing.T, prefix string) (string, string) {
+	t.Helper()
+	remote := withRemote(t, prefix+"-remote", models.PackagePyPI, "https://files.pythonhosted.org")
+	local := prefix + "-local"
+	createRemote(t, fmt.Sprintf(`{"name":%q,"package_type":"pypi","repo_type":"local"}`, local))
+	t.Cleanup(func() { deleteRemote(t, local) })
+
+	const whl = "aa_internal_pkg-0.1.0-py3-none-any.whl"
+	req, err := http.NewRequest(http.MethodPut, apiURL("/api/v2/remotes/"+local+"/files/"+whl), bytes.NewReader(internalWheel(t)))
+	if err != nil {
+		t.Fatalf("build upload request: %v", err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload %s: %v", whl, err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload %s: status %d: %s", whl, resp.StatusCode, b)
+	}
+
+	virt := prefix + "-virt"
+	resp, err = http.Post(apiURL("/api/v2/virtuals"), "application/json",
+		strings.NewReader(fmt.Sprintf(`{"name":%q,"package_type":"pypi","members":[%q,%q]}`, virt, local, remote)))
+	if err != nil {
+		t.Fatalf("create virtual: %v", err)
+	}
+	b, _ = io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create virtual: status %d: %s", resp.StatusCode, b)
+	}
+	t.Cleanup(func() { deleteRequest(t, apiURL("/api/v2/virtuals/"+virt)) })
+	return remote, virt
+}
+
+// internalWheel builds a minimal pure-Python wheel for aa-internal-pkg 0.1.0.
+func internalWheel(t *testing.T) []byte {
+	t.Helper()
+	files := [][2]string{
+		{"aa_internal_pkg/__init__.py", "VERSION = \"0.1.0\"\n"},
+		{"aa_internal_pkg-0.1.0.dist-info/METADATA", "Metadata-Version: 2.1\nName: aa-internal-pkg\nVersion: 0.1.0\n"},
+		{"aa_internal_pkg-0.1.0.dist-info/WHEEL", "Wheel-Version: 1.0\nGenerator: e2e\nRoot-Is-Purelib: true\nTag: py3-none-any\n"},
+	}
+	var buf bytes.Buffer
+	zw := zip.NewWriter(&buf)
+	var record strings.Builder
+	for _, f := range files {
+		w, err := zw.Create(f[0])
+		if err != nil {
+			t.Fatal(err)
+		}
+		_, _ = io.WriteString(w, f[1])
+		sum := sha256.Sum256([]byte(f[1]))
+		fmt.Fprintf(&record, "%s,sha256=%s,%d\n", f[0], base64.RawURLEncoding.EncodeToString(sum[:]), len(f[1]))
+	}
+	record.WriteString("aa_internal_pkg-0.1.0.dist-info/RECORD,,\n")
+	w, err := zw.Create("aa_internal_pkg-0.1.0.dist-info/RECORD")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = io.WriteString(w, record.String())
+	if err := zw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	return buf.Bytes()
+}
+
 func testNPM(t *testing.T) {
 	r := withRemote(t, "cl-npm", models.PackageNPM, "https://registry.npmjs.org")
 	missThenHit(t, clientRun{image: imgNode, script: `
@@ -125,6 +223,68 @@ mkdir /w && cd /w
 npm install --no-audit --no-fund --fetch-retries=5 --registry "$AA/api/v1/remote/cl-npm/" is-number@7.0.0
 node -e 'require("is-number")'
 `}, cached{r, re(`^is-number/-/is-number-7\.0\.0\.tgz$`)})
+}
+
+// testNPMVirtual drives npm, npm ci against a registry.npmjs.org lockfile,
+// corepack pnpm and yarn berry through a virtual over a local and a remote.
+func testNPMVirtual(t *testing.T) {
+	r := withRemote(t, "cl-npmv-remote", models.PackageNPM, "https://registry.npmjs.org")
+	local := withRepo(t, `{"name":"cl-npmv-local","package_type":"npm","repo_type":"local"}`, "cl-npmv-local")
+	withVirtual(t, `{"name":"cl-npmv","package_type":"npm","members":["cl-npmv-local","cl-npmv-remote"]}`, "cl-npmv")
+	missThenHit(t, clientRun{image: imgNode, timeout: 5 * time.Minute, env: map[string]string{"LOCAL": local}, script: `
+V="$AA/api/v1/virtual/cl-npmv/"
+L="$AA/api/v1/local/$LOCAL/"
+export COREPACK_NPM_REGISTRY="${V%/}" COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+export YARN_UNSAFE_HTTP_WHITELIST="${AA_HOST%:*}" YARN_NPM_REGISTRY_SERVER="$V" YARN_ENABLE_TELEMETRY=0 YARN_ENABLE_IMMUTABLE_INSTALLS=false
+
+mkdir -p /pub && cd /pub
+echo '{"name":"aa-npmv-internal","version":"1.0.0","main":"index.js"}' > package.json
+echo 'module.exports = 42' > index.js
+npm config set "${L#http:}:_authToken" e2e
+npm view aa-npmv-internal@1.0.0 version --registry "$L" | grep -q 1.0.0 || npm publish --registry "$L"
+
+mkdir /npm && cd /npm
+npm install --no-audit --no-fund --fetch-retries=5 --registry "$V" is-number@7.0.0 aa-npmv-internal@1.0.0
+node -e 'require("is-number"); if (require("aa-npmv-internal") !== 42) process.exit(1)'
+
+mkdir /ci && cd /ci
+cat > gen.js <<'JS'
+const v = process.env.V;
+const pkgs = [["is-number", "7.0.0"], ["@isaacs/string-locale-compare", "1.1.0"], ["aa-npmv-internal", "1.0.0"]];
+(async () => {
+  const deps = {};
+  const lock = {name: "ci", version: "1.0.0", lockfileVersion: 3, requires: true, packages: {"": {name: "ci", version: "1.0.0", dependencies: deps}}};
+  for (const [name, ver] of pkgs) {
+    const res = await fetch(v + name.replace("/", "%2f") + "/" + ver);
+    if (!res.ok) throw new Error(name + "@" + ver + " version document: " + res.status);
+    const man = await res.json();
+    const base = name.split("/").pop();
+    deps[name] = ver;
+    lock.packages["node_modules/" + name] = {version: ver, resolved: "https://registry.npmjs.org/" + name + "/-/" + base + "-" + ver + ".tgz", integrity: man.dist.integrity};
+  }
+  const fs = require("fs");
+  fs.writeFileSync("package.json", JSON.stringify({name: "ci", version: "1.0.0", dependencies: deps}));
+  fs.writeFileSync("package-lock.json", JSON.stringify(lock));
+})().catch(e => { console.error(e); process.exit(1); });
+JS
+V="$V" node gen.js
+npm ci --no-audit --no-fund --fetch-retries=5 --registry "$V"
+node -e 'require("is-number"); require("@isaacs/string-locale-compare"); if (require("aa-npmv-internal") !== 42) process.exit(1)'
+
+corepack enable
+mkdir /pnpm && cd /pnpm
+echo '{"name":"p","version":"1.0.0","packageManager":"pnpm@9.15.0"}' > package.json
+pnpm add --registry="$V" is-number@7.0.0 aa-npmv-internal@1.0.0
+node -e 'require("is-number"); if (require("aa-npmv-internal") !== 42) process.exit(1)'
+
+mkdir /yarn && cd /yarn
+echo '{"name":"y","version":"1.0.0","packageManager":"yarn@4.5.3"}' > package.json
+yarn add is-number@7.0.0 aa-npmv-internal@1.0.0
+yarn node -e 'require("is-number"); if (require("aa-npmv-internal") !== 42) process.exit(1)'
+`}, cached{r, re(`^is-number/-/is-number-7\.0\.0\.tgz$`)},
+		cached{r, re(`^@isaacs/string-locale-compare/-/string-locale-compare-1\.1\.0\.tgz$`)},
+		cached{r, re(`^pnpm/-/pnpm-9\.15\.0\.tgz$`)},
+		cached{r, re(`^@yarnpkg/cli-dist/-/cli-dist-4\.5\.3\.tgz$`)})
 }
 
 func testDocker(t *testing.T) {

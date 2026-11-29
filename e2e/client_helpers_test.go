@@ -263,4 +263,26 @@ func withRemote(t *testing.T, name string, pkgType models.PackageType, baseURL s
 	return name
 }
 
+// withRepo creates a remote or local from body and deletes it on cleanup.
+func withRepo(t *testing.T, body, name string) string {
+	t.Helper()
+	createRemote(t, body)
+	t.Cleanup(func() { deleteRemote(t, name) })
+	return name
+}
+
+func withVirtual(t *testing.T, body, name string) {
+	t.Helper()
+	resp, err := http.Post(apiURL("/api/v2/virtuals"), "application/json", strings.NewReader(body))
+	if err != nil {
+		t.Fatalf("create virtual: %v", err)
+	}
+	defer func() { _ = resp.Body.Close() }()
+	if resp.StatusCode != http.StatusCreated {
+		b, _ := io.ReadAll(resp.Body)
+		t.Fatalf("create virtual: status %d: %s", resp.StatusCode, b)
+	}
+	t.Cleanup(func() { deleteRequest(t, apiURL("/api/v2/virtuals/"+name)) })
+}
+
 func re(s string) *regexp.Regexp { return regexp.MustCompile(s) }

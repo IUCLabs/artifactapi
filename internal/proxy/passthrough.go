@@ -18,7 +18,9 @@ type PassthroughResult struct {
 }
 
 // Passthrough fetches path from upstream with the remote's HTTP client and
-// stores nothing. It shares the remote's circuit breaker with Fetch.
+// stores nothing. It shares the remote's circuit breaker with Fetch and
+// updates it the same way: transport errors fail, a 200 succeeds, and any
+// other status leaves it untouched.
 func (e *Engine) Passthrough(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*PassthroughResult, error) {
 	if e.circuit.IsOpen(ctx, remote.BreakerName()) {
 		return nil, &ProxyError{Status: http.StatusBadGateway, Message: "upstream circuit open"}
@@ -41,9 +43,7 @@ func (e *Engine) Passthrough(ctx context.Context, remote models.Remote, path str
 		e.circuit.RecordFailure(ctx, remote.BreakerName())
 		return nil, &UpstreamError{Err: err}
 	}
-	if resp.StatusCode >= http.StatusInternalServerError {
-		e.circuit.RecordFailure(ctx, remote.BreakerName())
-	} else {
+	if resp.StatusCode == http.StatusOK {
 		e.circuit.RecordSuccess(ctx, remote.BreakerName())
 	}
 	contentType := resp.Header.Get("Content-Type")

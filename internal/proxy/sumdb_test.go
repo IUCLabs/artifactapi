@@ -35,22 +35,41 @@ func passthrough(r models.Remote) error {
 	return err
 }
 
-func TestPassthroughOpensBreakerOn5xx(t *testing.T) {
+func TestPassthroughDoesNotOpenBreakerOn5xx(t *testing.T) {
 	requireStack(t)
 	var status atomic.Int32
 	status.Store(http.StatusInternalServerError)
 	r, hits := sumdbTestRemote(t, &status)
+	for range defaultCircuitThreshold + 1 {
+		res, err := testEngine.Passthrough(context.Background(), r, "sumdb/sum.golang.org/latest", goproxy.SumDBProvider{})
+		if err != nil {
+			t.Fatalf("passthrough on upstream 5xx: %v", err)
+		}
+		_ = res.Body.Close()
+		if res.Status != http.StatusInternalServerError {
+			t.Errorf("passthrough status = %d, want 500", res.Status)
+		}
+	}
+	if n := hits.Load(); n != defaultCircuitThreshold+1 {
+		t.Errorf("upstream hits = %d, want %d", n, defaultCircuitThreshold+1)
+	}
+	if n, _ := testCache.GetCircuitFailures(context.Background(), r.BreakerName()); n != 0 {
+		t.Errorf("sumdb breaker failures after 5xx = %d, want 0", n)
+	}
+}
+
+func TestPassthroughOpensBreakerOnNetworkErrors(t *testing.T) {
+	requireStack(t)
+	r := goproxy.SumDBRemote(models.Remote{Name: fmt.Sprintf("sumdb-pt-open-%d", time.Now().UnixNano())})
+	r.BaseURL = "http://127.0.0.1:1"
 	for range defaultCircuitThreshold {
-		if err := passthrough(r); err != nil {
-			t.Fatalf("passthrough before breaker opens: %v", err)
+		if err := passthrough(r); !isNetworkError(err) {
+			t.Fatalf("passthrough to dead upstream = %v, want network error", err)
 		}
 	}
 	var pe *ProxyError
 	if err := passthrough(r); !errors.As(err, &pe) || pe.Status != http.StatusBadGateway {
 		t.Fatalf("passthrough with open breaker = %v, want 502", err)
-	}
-	if n := hits.Load(); n != defaultCircuitThreshold {
-		t.Errorf("upstream hits = %d, want %d", n, defaultCircuitThreshold)
 	}
 	if n, _ := testCache.GetCircuitFailures(context.Background(), r.Name); n != 0 {
 		t.Errorf("module breaker failures = %d, want 0", n)
@@ -72,15 +91,22 @@ func TestPassthroughRecordsNetworkFailure(t *testing.T) {
 func TestPassthroughSuccessResetsBreaker(t *testing.T) {
 	requireStack(t)
 	var status atomic.Int32
-	status.Store(http.StatusInternalServerError)
+	status.Store(http.StatusOK)
 	r, _ := sumdbTestRemote(t, &status)
-	_ = passthrough(r)
+	testEngine.circuit.RecordFailure(context.Background(), r.BreakerName())
 	status.Store(http.StatusNotFound)
 	if err := passthrough(r); err != nil {
 		t.Fatalf("passthrough: %v", err)
 	}
+	if n, _ := testCache.GetCircuitFailures(context.Background(), r.BreakerName()); n != 1 {
+		t.Errorf("sumdb breaker failures after 404 = %d, want 1 (untouched)", n)
+	}
+	status.Store(http.StatusOK)
+	if err := passthrough(r); err != nil {
+		t.Fatalf("passthrough: %v", err)
+	}
 	if n, _ := testCache.GetCircuitFailures(context.Background(), r.BreakerName()); n != 0 {
-		t.Errorf("sumdb breaker failures after 4xx = %d, want 0", n)
+		t.Errorf("sumdb breaker failures after 200 = %d, want 0", n)
 	}
 }
 

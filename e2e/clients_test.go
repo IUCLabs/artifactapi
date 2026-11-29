@@ -138,7 +138,7 @@ func testNPMVirtual(t *testing.T) {
 V="$AA/api/v1/virtual/cl-npmv/"
 L="$AA/api/v1/local/$LOCAL/"
 export COREPACK_NPM_REGISTRY="${V%/}" COREPACK_ENABLE_DOWNLOAD_PROMPT=0
-export YARN_UNSAFE_HTTP_WHITELIST="$AA_HOST" YARN_NPM_REGISTRY_SERVER="$V" YARN_ENABLE_TELEMETRY=0 YARN_ENABLE_IMMUTABLE_INSTALLS=false
+export YARN_UNSAFE_HTTP_WHITELIST="${AA_HOST%:*}" YARN_NPM_REGISTRY_SERVER="$V" YARN_ENABLE_TELEMETRY=0 YARN_ENABLE_IMMUTABLE_INSTALLS=false
 
 mkdir -p /pub && cd /pub
 echo '{"name":"aa-npmv-internal","version":"1.0.0","main":"index.js"}' > package.json

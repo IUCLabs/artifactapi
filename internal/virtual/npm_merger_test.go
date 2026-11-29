@@ -373,12 +373,14 @@ func TestNPMTarballRedirect(t *testing.T) {
 	for path, want := range map[string]string{
 		"pkg/-/pkg-1.0.0.tgz": "http://host/api/v1/local/internal/pkg/-/pkg-1.0.0.tgz",
 		"pkg/-/pkg-2.0.0.tgz": "http://host/api/v1/remote/npmjs/pkg/-/pkg-2.0.0.tgz",
-		"pkg/-/pkg-3.0.0.tgz": "https://cdn.example/pkg-3.0.0.tgz",
 	} {
 		loc, ok, err := e.NPMTarballRedirect(context.Background(), virt, path, "", "http://host")
 		if err != nil || !ok || loc != want {
 			t.Errorf("%s: got %q %v %v, want %q", path, loc, ok, err, want)
 		}
+	}
+	if loc, ok, err := e.NPMTarballRedirect(context.Background(), virt, "pkg/-/pkg-3.0.0.tgz", "", "http://host"); !errors.Is(err, errNPMForeignTarball) || ok {
+		t.Errorf("tarball outside every member: want errNPMForeignTarball, got %q %v %v", loc, ok, err)
 	}
 	if _, _, err := e.NPMTarballRedirect(context.Background(), virt, "pkg/-/pkg-9.0.0.tgz", "", "http://host"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("missing version: want ErrNotFound, got %v", err)

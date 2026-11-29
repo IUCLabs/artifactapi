@@ -8,7 +8,7 @@ import './GitHubApps.css';
 
 function errorMessage(e: unknown): string {
   if (e instanceof APIError) {
-    if (e.status === 401) return 'Not authorised: paste a valid API write token above and try again.';
+    if (e.status === 401) return 'Not authorised: this needs a write-capable artifactapi token (GitHub tokens are not accepted); paste one above and try again.';
     if (e.status === 403) return 'This step was started by a different user; start again while signed in as yourself.';
     if (e.status === 409) return e.message.replace(/^409: /, '');
     if (/expired|already used/.test(e.message)) return 'This link has expired or was already used (each step is valid once, for 1 hour). Start again from the GitHub Apps page.';
@@ -26,11 +26,15 @@ function TokenField() {
         id="gha-token"
         className="search-input gha-input"
         type="password"
-        placeholder="OIDC bearer token for all API writes in this tab (stopgap until UI login exists)"
+        placeholder="write-capable artifactapi bearer token"
         value={token}
         onChange={e => { set(e.target.value); setToken(e.target.value.trim()); }}
       />
       <button className="btn" onClick={() => { clearToken(); set(''); }} disabled={!token}>Clear token</button>
+      <div className="gha-help">
+        A write-capable artifactapi token: one from the configured OIDC issuer that artifactapi accepts for writes.
+        GitHub tokens (e.g. <code>gh auth token</code>) are not accepted.
+      </div>
     </div>
   );
 }
@@ -54,7 +58,7 @@ export function GitHubApps() {
   const [name, setName] = useState('');
   const [ghName, setGhName] = useState('');
   const [owner, setOwner] = useState('');
-  const [host, setHost] = useState('');
+  const [host, setHost] = useState('github.com');
   const [busy, setBusy] = useState(false);
   const [error, setError] = useState('');
 
@@ -81,7 +85,7 @@ export function GitHubApps() {
       const r = await api.startGitHubAppManifest({
         name: name.trim(),
         owner: owner.trim(),
-        github_host: host.trim(),
+        github_host: host.trim() || 'github.com',
         github_app_name: ghName.trim(),
       });
       submitManifest(r.post_url, r.manifest);
@@ -123,31 +127,46 @@ export function GitHubApps() {
 
       <h2 className="gha-heading">Create GitHub App</h2>
       <p className="gha-description">
-        Creates a GitHub App with read-only contents and metadata access and no webhook. You confirm it on GitHub,
-        then install it; artifactapi stores the app id, private key and installation itself.
+        Fill in the fields, confirm the app on GitHub, install it, then reference it from Terraform. The app gets
+        read-only contents and metadata access; artifactapi stores its id, private key and installation itself.
       </p>
       <div className="gha-form">
         <TokenField />
         <div className="gha-row">
           <label htmlFor="gha-name">Name</label>
-          <input id="gha-name" className="search-input gha-input" placeholder="artifactapi name, e.g. ci"
+          <input id="gha-name" className="search-input gha-input" placeholder="e.g. ci"
             value={name} onChange={e => setName(e.target.value)} />
+          <div className="gha-help">
+            artifactapi name for this app, referenced by remotes and Terraform (<code>github_app = "&lt;name&gt;"</code>).
+            Letters, digits, <code>.</code> <code>_</code> <code>-</code>, starting with a letter or digit, up to 128
+            characters; lowercase recommended, e.g. <code>ci</code>.
+          </div>
         </div>
         <div className="gha-row">
           <label htmlFor="gha-ghname">GitHub name</label>
           <input id="gha-ghname" className="search-input gha-input" maxLength={34}
             placeholder={`artifactapi-${name.trim() || '<name>'} (must be unique on GitHub)`}
             value={ghName} onChange={e => setGhName(e.target.value)} />
+          <div className="gha-help">
+            Display name created on GitHub; must be unique across all of GitHub, up to 34 characters. Blank
+            uses <code>artifactapi-&lt;name&gt;</code>, truncated to 34 characters.
+          </div>
         </div>
         <div className="gha-row">
           <label htmlFor="gha-owner">Owner</label>
-          <input id="gha-owner" className="search-input gha-input" placeholder="organization login (empty = your personal account)"
+          <input id="gha-owner" className="search-input gha-input" placeholder="e.g. my-org"
             value={owner} onChange={e => setOwner(e.target.value)} />
+          <div className="gha-help">
+            GitHub organization login that will own the app; leave blank to create it under your personal account.
+          </div>
         </div>
         <div className="gha-row">
           <label htmlFor="gha-host">Host</label>
-          <input id="gha-host" className="search-input gha-input" placeholder="github.com (or a GHES host from GITHUB_APP_API_HOSTS)"
+          <input id="gha-host" className="search-input gha-input" placeholder="github.com"
             value={host} onChange={e => setHost(e.target.value)} />
+          <div className="gha-help">
+            GitHub web host. Change only for a GitHub Enterprise Server host allowed by <code>GITHUB_APP_API_HOSTS</code>.
+          </div>
         </div>
         {error && <div className="probe-error">{error}</div>}
         <div>

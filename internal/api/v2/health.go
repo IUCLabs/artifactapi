@@ -1,6 +1,7 @@
 package v2
 
 import (
+	"context"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
@@ -14,10 +15,22 @@ type HealthHandler struct {
 	db    *database.DB
 	cache *cache.Redis
 	store *storage.S3
+	vault VaultChecker
+}
+
+// VaultChecker probes Vault; implementations cache and bound the probe.
+type VaultChecker interface {
+	Check(ctx context.Context) error
 }
 
 func NewHealthHandler(db *database.DB, c *cache.Redis, s *storage.S3) *HealthHandler {
 	return &HealthHandler{db: db, cache: c, store: s}
+}
+
+// WithVault reports Vault as a service; a nil checker leaves it out.
+func (h *HealthHandler) WithVault(v VaultChecker) *HealthHandler {
+	h.vault = v
+	return h
 }
 
 func (h *HealthHandler) Routes() chi.Router {
@@ -45,6 +58,14 @@ func (h *HealthHandler) health(w http.ResponseWriter, r *http.Request) {
 		status["status"] = "degraded"
 	case cache.StoreStateUnknown:
 		status["s3"] = "unknown"
+	}
+
+	if h.vault != nil {
+		status["vault"] = "ok"
+		if err := h.vault.Check(r.Context()); err != nil {
+			status["vault"] = "error"
+			status["status"] = "degraded"
+		}
 	}
 
 	writeJSON(w, http.StatusOK, status)

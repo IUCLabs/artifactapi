@@ -305,7 +305,7 @@ func TestManifestStartContents(t *testing.T) {
 	ui := "https://artifactapi.example.com/ui"
 	if m.Name != "artifactapi-ci" || m.URL != ui+"/github-apps" || m.RedirectURL != ui+"/github-apps/manifest/callback" ||
 		m.SetupURL != ui+"/github-apps/manifest/installed" || m.Public || m.RequestOAuthOnInstall ||
-		m.HookAttributes["active"] || len(m.DefaultEvents) != 0 ||
+		m.HookAttributes.Active || m.HookAttributes.URL != ui+"/github-apps" || len(m.DefaultEvents) != 0 ||
 		len(m.DefaultPermissions) != 2 || m.DefaultPermissions["contents"] != "read" || m.DefaultPermissions["metadata"] != "read" {
 		t.Fatalf("manifest = %+v", m)
 	}
@@ -313,6 +313,11 @@ func TestManifestStartContents(t *testing.T) {
 	_ = json.Unmarshal([]byte(body), &raw)
 	if ev, ok := raw["manifest"]["default_events"].([]any); !ok || len(ev) != 0 {
 		t.Fatalf("default_events must serialise as [], got %v", raw["manifest"]["default_events"])
+	}
+	hook, _ := raw["manifest"]["hook_attributes"].(map[string]any)
+	hookURL, _ := hook["url"].(string)
+	if u, err := url.Parse(hookURL); err != nil || !u.IsAbs() || u.Scheme != "https" || hook["active"] != false {
+		t.Fatalf("hook_attributes must carry an absolute https url and active=false, got %v", hook)
 	}
 
 	code, body = f.post(t, "alice", "/manifest", map[string]any{"name": "ci2", "owner": "IUCLabs", "github_app_name": "custom"})

@@ -258,6 +258,12 @@ type manifestStartRequest struct {
 	GitHubAppName string `json:"github_app_name"`
 }
 
+// HookAttributes requires url whenever present, even when the hook is inactive.
+type HookAttributes struct {
+	URL    string `json:"url"`
+	Active bool   `json:"active"`
+}
+
 // GitHubAppManifest is the manifest GitHub's app creation form accepts.
 type GitHubAppManifest struct {
 	Name                  string            `json:"name"`
@@ -265,7 +271,7 @@ type GitHubAppManifest struct {
 	RedirectURL           string            `json:"redirect_url"`
 	SetupURL              string            `json:"setup_url"`
 	Public                bool              `json:"public"`
-	HookAttributes        map[string]bool   `json:"hook_attributes"`
+	HookAttributes        HookAttributes    `json:"hook_attributes"`
 	DefaultPermissions    map[string]string `json:"default_permissions"`
 	DefaultEvents         []string          `json:"default_events"`
 	RequestOAuthOnInstall bool              `json:"request_oauth_on_install"`
@@ -342,7 +348,7 @@ func (h *GitHubAppManifestHandler) start(w http.ResponseWriter, r *http.Request)
 			URL:                   ui + "/github-apps",
 			RedirectURL:           ui + "/github-apps/manifest/callback",
 			SetupURL:              ui + "/github-apps/manifest/installed",
-			HookAttributes:        map[string]bool{"active": false},
+			HookAttributes:        HookAttributes{URL: ui + "/github-apps", Active: false},
 			DefaultPermissions:    map[string]string{"contents": "read", "metadata": "read"},
 			DefaultEvents:         []string{},
 			RequestOAuthOnInstall: false,

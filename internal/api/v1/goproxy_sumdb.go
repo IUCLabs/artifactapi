@@ -1,0 +1,65 @@
+package v1
+
+import (
+	"io"
+	"log/slog"
+	"net/http"
+
+	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
+	"github.com/IUCLabs/artifactapi/pkg/models"
+)
+
+// serveGoSumDB answers the GOPROXY checksum-database protocol for a goproxy
+// remote, reporting false when path is not a sumdb request.
+func (h *ProxyHandler) serveGoSumDB(w http.ResponseWriter, r *http.Request, remote models.Remote, path string) bool {
+	kind := goproxy.ParseSumDB(path)
+	switch kind {
+	case goproxy.SumDBNone:
+		return false
+	case goproxy.SumDBNotFound:
+		http.Error(w, "not found", http.StatusNotFound)
+		return true
+	case goproxy.SumDBSupported:
+		w.WriteHeader(http.StatusOK)
+		return true
+	}
+
+	sumRemote := goproxy.SumDBRemote(remote)
+	prov := goproxy.SumDBProvider{}
+	if kind == goproxy.SumDBCacheable {
+		h.serveFetch(w, r, &sumRemote, prov, path)
+		return true
+	}
+
+	res, err := h.engine.Passthrough(r.Context(), sumRemote, path, prov)
+	if err != nil {
+		slog.Error("sumdb fetch failed", "remote", remote.Name, "path", path, "error", err)
+		http.Error(w, "bad gateway", http.StatusBadGateway)
+		return true
+	}
+	defer func() { _ = res.Body.Close() }()
+	w.Header().Set("Content-Type", res.ContentType)
+	w.Header().Set("Cache-Control", "no-store")
+	w.Header().Set("X-Artifact-Source", "remote")
+	w.WriteHeader(res.Status)
+	if _, err := io.Copy(w, res.Body); err != nil {
+		slog.Debug("response copy aborted", "path", r.URL.Path, "error", err)
+	}
+	return true
+}
+
+// serveVirtualGoSumDB serves sumdb requests through the virtual's first
+// goproxy remote member.
+func (h *ProxyHandler) serveVirtualGoSumDB(w http.ResponseWriter, r *http.Request, virt models.Virtual, path string) bool {
+	if goproxy.ParseSumDB(path) == goproxy.SumDBNone {
+		return false
+	}
+	for _, name := range virt.Members {
+		m, err := h.db.GetRemote(r.Context(), name)
+		if err == nil && m.RepoType == models.RepoTypeRemote && m.PackageType == models.PackageGoProxy {
+			return h.serveGoSumDB(w, r, *m, path)
+		}
+	}
+	http.Error(w, "not found", http.StatusNotFound)
+	return true
+}

@@ -112,6 +112,9 @@ func (h *ProxyHandler) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := chi.URLParam(r, "*")
+	if remote.PackageType == models.PackageGoProxy && h.serveGoSumDB(w, r, *remote, path) {
+		return
+	}
 	if h.serveRemote(w, r, remote, prov, path) {
 		return
 	}
@@ -222,6 +225,9 @@ func (h *ProxyHandler) handleProxyHead(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	path := chi.URLParam(r, "*")
+	if remote.PackageType == models.PackageGoProxy && h.serveGoSumDB(w, r, *remote, path) {
+		return
+	}
 	if h.serveRemote(w, r, remote, prov, path) {
 		return
 	}
@@ -278,7 +284,9 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if virt.PackageType == models.PackageGoProxy {
-		h.serveVirtualGoProxy(w, r, *virt, path)
+		if !h.serveVirtualGoSumDB(w, r, *virt, path) {
+			h.serveVirtualGoProxy(w, r, *virt, path)
+		}
 		return
 	}
 

@@ -291,6 +291,24 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, loc, http.StatusFound)
 		return
 	}
+	if virt.PackageType == models.PackageNPM {
+		loc, ok, err := h.virtualEngine.NPMTarballRedirect(r.Context(), *virt, path, r.URL.RawQuery, proxyBaseURL)
+		switch {
+		case errors.Is(err, virtual.ErrNotFound):
+			http.Error(w, "not found", http.StatusNotFound)
+			return
+		case errors.Is(err, virtual.ErrBadPath):
+			http.Error(w, err.Error(), http.StatusBadRequest)
+			return
+		case err != nil:
+			slog.Error("virtual npm tarball lookup failed", "virtual", virtualName, "path", path, "error", err)
+			http.Error(w, "bad gateway", http.StatusBadGateway)
+			return
+		case ok:
+			http.Redirect(w, r, loc, http.StatusFound)
+			return
+		}
+	}
 
 	var body []byte
 	var contentType string

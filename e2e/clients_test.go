@@ -40,6 +40,7 @@ func TestClients(t *testing.T) {
 		{"pip", testPip},
 		{"uv", testUV},
 		{"npm", testNPM},
+		{"npm-virtual", testNPMVirtual},
 		{"docker", testDocker},
 		{"go", testGo},
 		{"helm", testHelm},
@@ -125,6 +126,68 @@ mkdir /w && cd /w
 npm install --no-audit --no-fund --fetch-retries=5 --registry "$AA/api/v1/remote/cl-npm/" is-number@7.0.0
 node -e 'require("is-number")'
 `}, cached{r, re(`^is-number/-/is-number-7\.0\.0\.tgz$`)})
+}
+
+// testNPMVirtual drives npm, npm ci against a registry.npmjs.org lockfile,
+// corepack pnpm and yarn berry through a virtual over a local and a remote.
+func testNPMVirtual(t *testing.T) {
+	r := withRemote(t, "cl-npmv-remote", models.PackageNPM, "https://registry.npmjs.org")
+	local := withRepo(t, `{"name":"cl-npmv-local","package_type":"npm","repo_type":"local"}`, "cl-npmv-local")
+	withVirtual(t, `{"name":"cl-npmv","package_type":"npm","members":["cl-npmv-local","cl-npmv-remote"]}`, "cl-npmv")
+	missThenHit(t, clientRun{image: imgNode, timeout: 5 * time.Minute, env: map[string]string{"LOCAL": local}, script: `
+V="$AA/api/v1/virtual/cl-npmv/"
+L="$AA/api/v1/local/$LOCAL/"
+export COREPACK_NPM_REGISTRY="${V%/}" COREPACK_ENABLE_DOWNLOAD_PROMPT=0
+export YARN_UNSAFE_HTTP_WHITELIST="$AA_HOST" YARN_NPM_REGISTRY_SERVER="$V" YARN_ENABLE_TELEMETRY=0 YARN_ENABLE_IMMUTABLE_INSTALLS=false
+
+mkdir -p /pub && cd /pub
+echo '{"name":"aa-npmv-internal","version":"1.0.0","main":"index.js"}' > package.json
+echo 'module.exports = 42' > index.js
+npm config set "${L#http:}:_authToken" e2e
+npm view aa-npmv-internal@1.0.0 version --registry "$L" | grep -q 1.0.0 || npm publish --registry "$L"
+
+mkdir /npm && cd /npm
+npm install --no-audit --no-fund --fetch-retries=5 --registry "$V" is-number@7.0.0 aa-npmv-internal@1.0.0
+node -e 'require("is-number"); if (require("aa-npmv-internal") !== 42) process.exit(1)'
+
+mkdir /ci && cd /ci
+cat > gen.js <<'JS'
+const v = process.env.V;
+const pkgs = [["is-number", "7.0.0"], ["@isaacs/string-locale-compare", "1.1.0"], ["aa-npmv-internal", "1.0.0"]];
+(async () => {
+  const deps = {};
+  const lock = {name: "ci", version: "1.0.0", lockfileVersion: 3, requires: true, packages: {"": {name: "ci", version: "1.0.0", dependencies: deps}}};
+  for (const [name, ver] of pkgs) {
+    const res = await fetch(v + name.replace("/", "%2f") + "/" + ver);
+    if (!res.ok) throw new Error(name + "@" + ver + " version document: " + res.status);
+    const man = await res.json();
+    const base = name.split("/").pop();
+    deps[name] = ver;
+    lock.packages["node_modules/" + name] = {version: ver, resolved: "https://registry.npmjs.org/" + name + "/-/" + base + "-" + ver + ".tgz", integrity: man.dist.integrity};
+  }
+  const fs = require("fs");
+  fs.writeFileSync("package.json", JSON.stringify({name: "ci", version: "1.0.0", dependencies: deps}));
+  fs.writeFileSync("package-lock.json", JSON.stringify(lock));
+})().catch(e => { console.error(e); process.exit(1); });
+JS
+V="$V" node gen.js
+npm ci --no-audit --no-fund --fetch-retries=5 --registry "$V"
+node -e 'require("is-number"); require("@isaacs/string-locale-compare"); if (require("aa-npmv-internal") !== 42) process.exit(1)'
+
+corepack enable
+mkdir /pnpm && cd /pnpm
+echo '{"name":"p","version":"1.0.0","packageManager":"pnpm@9.15.0"}' > package.json
+pnpm add --registry="$V" is-number@7.0.0 aa-npmv-internal@1.0.0
+node -e 'require("is-number"); if (require("aa-npmv-internal") !== 42) process.exit(1)'
+
+mkdir /yarn && cd /yarn
+echo '{"name":"y","version":"1.0.0","packageManager":"yarn@4.5.3"}' > package.json
+yarn add is-number@7.0.0 aa-npmv-internal@1.0.0
+yarn node -e 'require("is-number"); if (require("aa-npmv-internal") !== 42) process.exit(1)'
+`}, cached{r, re(`^is-number/-/is-number-7\.0\.0\.tgz$`)},
+		cached{r, re(`^@isaacs/string-locale-compare/-/string-locale-compare-1\.1\.0\.tgz$`)},
+		cached{r, re(`^pnpm/-/pnpm-9\.15\.0\.tgz$`)},
+		cached{r, re(`^@yarnpkg/cli-dist/-/cli-dist-4\.5\.3\.tgz$`)})
 }
 
 func testDocker(t *testing.T) {

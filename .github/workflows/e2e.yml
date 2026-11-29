@@ -30,6 +30,7 @@ jobs:
         shell: bash
         env:
           TESTCONTAINERS_RYUK_DISABLED: "true"
+          E2E_IMAGE_REGISTRY: artifactapi.k8s.syd1.au.unkin.net/dockerhub
       - if: failure()
         run: docker ps -a > docker-ps.log 2>&1 || true
       - if: failure()

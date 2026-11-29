@@ -1,4 +1,4 @@
-import type { Remote, Virtual, Artifact, OverviewStats, RemoteStatRow, FileStatRow, BandwidthStatRow, HealthStatus, ProbeResult, GitHubApp, GitHubAppManifestStart, GitHubAppManifestConverted } from './types';
+import type { Remote, Virtual, Artifact, OverviewStats, RemoteStatRow, FileStatRow, BandwidthStatRow, HealthStatus, VersionInfo, ProbeResult, GitHubApp, GitHubAppManifestStart, GitHubAppManifestConverted } from './types';
 
 const BASE = '';
 
@@ -61,6 +61,7 @@ async function fetchJSON<T>(path: string, init?: RequestInit): Promise<T> {
 
 export const api = {
   health: () => fetchJSON<HealthStatus>('/api/v2/health'),
+  version: () => fetchJSON<VersionInfo>('/version'),
   stats: () => fetchJSON<OverviewStats>('/api/v2/stats'),
   topRemotes: () => fetchJSON<RemoteStatRow[]>('/api/v2/stats/top-remotes'),
   topFilesByHits: () => fetchJSON<FileStatRow[]>('/api/v2/stats/top-files-by-hits'),

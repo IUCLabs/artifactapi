@@ -117,18 +117,42 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	class := NewClassifier(prov).Classify(remote, path)
 	mutability := mutabilityOf(class, prov, path)
 	result, err := e.fetch(ctx, remote, path, prov, class, clientHeaders...)
-	outcome := cacheError
-	switch {
-	case err == nil:
+	outcome := ""
+	if err == nil {
 		result.Mutability = mutability
 		outcome = result.outcome
-	case errors.Is(err, errDenied):
-		outcome = cacheDenied
-	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
-		outcome = cacheCanceled
+	}
+	countCacheResult(ctx, remote, mutability, outcome, err)
+	return result, err
+}
+
+type uncountedKey struct{}
+
+// WithoutCacheMetrics marks ctx so Fetch and Head leave cache_results_total alone.
+func WithoutCacheMetrics(ctx context.Context) context.Context {
+	return context.WithValue(ctx, uncountedKey{}, true)
+}
+
+// countCacheResult records outcome, or the failure class of err when it is set.
+func countCacheResult(ctx context.Context, remote models.Remote, mutability, outcome string, err error) {
+	if ctx.Value(uncountedKey{}) != nil {
+		return
+	}
+	if err != nil {
+		outcome = cacheError
+		switch {
+		case errors.Is(err, errDenied):
+			outcome = cacheDenied
+		case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
+			outcome = cacheCanceled
+		}
 	}
 	metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), mutability, outcome).Inc()
-	return result, err
+}
+
+// Mutability labels path on remote as the cache classifies it.
+func Mutability(remote models.Remote, prov provider.Provider, path string) string {
+	return mutabilityOf(NewClassifier(prov).Classify(remote, path), prov, path)
 }
 
 // mutabilityOf labels a fetch; a denied path keeps its provider verdict.
@@ -358,11 +382,22 @@ type HeadResult struct {
 
 // Head resolves artifact metadata without fetching or streaming the body.
 // Cached artifacts/indexes are answered from the store metadata; on a miss it
-// issues an upstream HEAD. It never downloads or caches the body.
+// issues an upstream HEAD. It never downloads or caches the body. The outcome
+// counts as a cache hit or miss.
 func (e *Engine) Head(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*HeadResult, error) {
 	class := NewClassifier(prov).Classify(remote, path)
+	result, err := e.head(ctx, remote, path, prov, class)
+	outcome := cacheMiss
+	if err == nil && result.Source == "cache" {
+		outcome = cacheHit
+	}
+	countCacheResult(ctx, remote, mutabilityOf(class, prov, path), outcome, err)
+	return result, err
+}
+
+func (e *Engine) head(ctx context.Context, remote models.Remote, path string, prov provider.Provider, class Classification) (*HeadResult, error) {
 	if class == ClassDenied {
-		return nil, &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+		return nil, errDenied
 	}
 
 	if artifact, err := e.db.GetArtifact(ctx, remote.Name, path); err == nil && artifact != nil {

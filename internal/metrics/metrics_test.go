@@ -293,6 +293,33 @@ func TestObserveServed(t *testing.T) {
 	}
 }
 
+func TestObserveServedSources(t *testing.T) {
+	for _, src := range []string{"cache", "local", "virtual", "synthesized", "remote", "bogus"} {
+		ObserveServed("served-sources", "generic", "immutable", src, 1, nil)
+	}
+	for src, want := range map[string]float64{"cache": 1, "local": 1, "virtual": 1, "synthesized": 1, "upstream": 2} {
+		if got := testutil.ToFloat64(ServedBytes.WithLabelValues("served-sources", "generic", "immutable", src)); got != want {
+			t.Errorf("source %s = %v, want %v", src, got, want)
+		}
+	}
+	if got := testutil.ToFloat64(ServedBytes.WithLabelValues("served-sources", "generic", "immutable", "bogus")); got != 0 {
+		t.Errorf("unknown source kept as its own series: %v", got)
+	}
+}
+
+func TestObserveUpstreamSkipsCanceled(t *testing.T) {
+	ObserveUpstream("up-cancel", time.Now(), nil, fmt.Errorf("get: %w", context.Canceled))
+	for _, r := range KnownRemotes() {
+		if r == "up-cancel" {
+			t.Error("canceled round trip created a series")
+		}
+	}
+	ObserveUpstream("up-cancel", time.Now(), nil, fmt.Errorf("get: %w", context.DeadlineExceeded))
+	if got := testutil.ToFloat64(UpstreamErrors.WithLabelValues("up-cancel", "timeout")); got != 1 {
+		t.Errorf("timeout errors = %v, want 1", got)
+	}
+}
+
 func TestMutability(t *testing.T) {
 	if Mutability(true) != "mutable" || Mutability(false) != "immutable" {
 		t.Error("unexpected mutability labels")

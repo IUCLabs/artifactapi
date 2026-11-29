@@ -345,8 +345,11 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 }
 
 // startBackground starts the metrics listener and background loops; the
-// returned func waits for the metrics server to finish shutting down.
+// returned func waits for the metrics server and refresh loop to stop.
 func (s *Server) startBackground(ctx context.Context) (func(), error) {
+	if err := metrics.RegisterPool(s.db.Pool.Stat); err != nil {
+		return nil, fmt.Errorf("db pool collector: %w", err)
+	}
 	var wg sync.WaitGroup
 	if s.cfg.MetricsAddr != "" {
 		ln, err := net.Listen("tcp", s.cfg.MetricsAddr)
@@ -362,10 +365,11 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 			}
 		}()
 	}
-	if err := metrics.RegisterPool(s.db.Pool.Stat); err != nil {
-		return nil, fmt.Errorf("db pool collector: %w", err)
-	}
-	go metrics.RunRefresh(ctx, metricsRefreshInterval, s.refreshMetrics)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		metrics.RunRefresh(ctx, metricsRefreshInterval, s.refreshMetrics)
+	}()
 	go s.gc.Run(ctx)
 	go s.syncer.Run(ctx)
 	go s.debSyncer.Run(ctx)
@@ -384,11 +388,18 @@ func (s *Server) refreshMetrics(ctx context.Context) error {
 	if err != nil {
 		return err
 	}
-	configured := make(map[string]bool, len(remotes))
+	virtuals, err := s.db.ListVirtuals(ctx)
+	if err != nil {
+		return err
+	}
+	configured := make(map[string]bool, len(remotes)+len(virtuals))
 	for _, r := range remotes {
 		configured[r.Name] = true
 	}
 	proxy.PruneRemoteClients(configured)
+	for _, v := range virtuals {
+		configured[v.Name] = true
+	}
 	for _, name := range known {
 		if !configured[name] {
 			metrics.ForgetRemote(name)

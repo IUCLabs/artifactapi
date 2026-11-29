@@ -74,6 +74,11 @@ func TestRefreshMetricsForgetsUnconfiguredRemotes(t *testing.T) {
 	if err := testSrv.db.CreateRemote(ctx, &r); err != nil {
 		t.Fatal(err)
 	}
+	v := models.Virtual{Name: "met-virtual", PackageType: models.PackageGeneric, Members: []string{r.Name}}
+	if err := testSrv.db.CreateVirtual(ctx, &v); err != nil {
+		t.Fatal(err)
+	}
+	metrics.ServedBytes.WithLabelValues(v.Name, "generic", "immutable", "virtual").Add(1)
 	metrics.SyncLastSuccess.WithLabelValues("github_rpm", r.Name).SetToCurrentTime()
 	metrics.SyncLastSuccess.WithLabelValues("github_rpm", "met-deleted").SetToCurrentTime()
 	metrics.UpstreamRequests.WithLabelValues("met-deleted", "2xx").Inc()
@@ -90,5 +95,8 @@ func TestRefreshMetricsForgetsUnconfiguredRemotes(t *testing.T) {
 	}
 	if !known[r.Name] {
 		t.Error("series of a configured remote were dropped")
+	}
+	if !known[v.Name] {
+		t.Error("series of a configured virtual were dropped")
 	}
 }

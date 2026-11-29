@@ -48,11 +48,11 @@ var (
 	}, []string{"remote", "package_type", "mutability", "result"})
 	ServedBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "served_bytes_total",
-		Help: "Remote proxy response body bytes written to clients after any serve-time rewrite, by source (cache or upstream).",
+		Help: "Response body bytes written to GET clients after any serve-time rewrite, by source (cache, upstream, local, virtual, synthesized).",
 	}, []string{"remote", "package_type", "mutability", "source"})
 	ArtifactSize = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: ns, Name: "artifact_size_bytes",
-		Help:    "Body bytes of each completed remote proxy response, after any serve-time rewrite.",
+		Help:    "Body bytes of each completed GET response, after any serve-time rewrite.",
 		Buckets: []float64{1 << 10, 16 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20, 1 << 30, 4 << 30, 16 << 30},
 	}, []string{"package_type", "mutability", "source"})
 
@@ -221,8 +221,12 @@ func UpstreamCode(code int) string {
 	return CodeClass(code)
 }
 
-// ObserveUpstream records one upstream round trip.
+// ObserveUpstream records one upstream round trip; a canceled one is not an
+// upstream failure and is skipped.
 func ObserveUpstream(remote string, start time.Time, resp *http.Response, err error) {
+	if errors.Is(err, context.Canceled) {
+		return
+	}
 	UpstreamDuration.WithLabelValues(remote).Observe(time.Since(start).Seconds())
 	if err != nil {
 		UpstreamErrors.WithLabelValues(remote, ErrorKind(err)).Inc()
@@ -278,12 +282,23 @@ func Mutability(mutable bool) string {
 	return "immutable"
 }
 
+// Served sources.
+const (
+	SourceCache       = "cache"
+	SourceUpstream    = "upstream"
+	SourceLocal       = "local"
+	SourceVirtual     = "virtual"
+	SourceSynthesized = "synthesized"
+)
+
 // ObserveServed counts n response bytes written to a client for remote and,
-// when the response completed (err nil), observes n as one artifact size. A
-// fetch source of "cache" stays cache and anything else is upstream.
+// when the response completed (err nil), observes n as one artifact size. An
+// unknown source (such as a fetch's "remote") is upstream.
 func ObserveServed(remote, packageType, mutability, source string, n int64, err error) {
-	if source != "cache" {
-		source = "upstream"
+	switch source {
+	case SourceCache, SourceLocal, SourceVirtual, SourceSynthesized:
+	default:
+		source = SourceUpstream
 	}
 	ServedBytes.WithLabelValues(remote, packageType, mutability, source).Add(float64(n))
 	if err == nil {

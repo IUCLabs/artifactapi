@@ -149,3 +149,55 @@ func TestUpstreamConnectionErrorKind(t *testing.T) {
 		t.Errorf("connection_refused = %v, want 1", got)
 	}
 }
+
+func TestHeadCountsMissThenHit(t *testing.T) {
+	requireStack(t)
+	ctx := context.Background()
+	r := seed(t, genericRemote("met-head"))
+	p := prov(t, models.PackageGeneric)
+
+	if _, err := testEngine.Head(ctx, r, "blob.bin", p); err != nil {
+		t.Fatal(err)
+	}
+	res, err := testEngine.Fetch(ctx, r, "blob.bin", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, res)
+	if _, err := testEngine.Head(ctx, r, "blob.bin", p); err != nil {
+		t.Fatal(err)
+	}
+	if got := cacheCount(r.Name, cacheMiss); got != 2 {
+		t.Errorf("miss = %v, want 2 (upstream HEAD and first GET)", got)
+	}
+	if got := cacheCount(r.Name, cacheHit); got != 1 {
+		t.Errorf("hit = %v, want 1 (HEAD from stored metadata)", got)
+	}
+
+	denied := genericRemote("met-head-deny")
+	denied.Blocklist = []string{`\.secret$`}
+	_, _ = testEngine.Head(ctx, denied, "x.secret", p)
+	if got := cacheCount(denied.Name, cacheDenied); got != 1 {
+		t.Errorf("HEAD denied = %v, want 1", got)
+	}
+}
+
+func TestWithoutCacheMetricsSkipsCounting(t *testing.T) {
+	requireStack(t)
+	ctx := WithoutCacheMetrics(context.Background())
+	r := seed(t, genericRemote("met-uncounted"))
+	p := prov(t, models.PackageGeneric)
+	res, err := testEngine.Fetch(ctx, r, "blob.bin", p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, res)
+	if _, err := testEngine.Head(ctx, r, "blob.bin", p); err != nil {
+		t.Fatal(err)
+	}
+	for _, result := range []string{cacheMiss, cacheHit} {
+		if got := cacheCount(r.Name, result); got != 0 {
+			t.Errorf("%s = %v, want 0", result, got)
+		}
+	}
+}

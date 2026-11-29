@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"slices"
 	"strings"
 
 	"github.com/IUCLabs/artifactapi/internal/virtual"
@@ -52,7 +53,7 @@ func (h *ProxyHandler) serveVirtualNPM(w http.ResponseWriter, r *http.Request, v
 			return
 		}
 	}
-	if errors.Is(err, virtual.ErrNotFound) {
+	if errors.Is(err, virtual.ErrNotFound) || !errors.Is(err, virtual.ErrBadPath) && npmMemberHref(virt, path) {
 		loc, ok, err := h.virtualEngine.MemberRedirect(r.Context(), virt, path, r.URL.RawQuery, proxyBaseURL)
 		switch {
 		case err != nil:
@@ -69,5 +70,18 @@ func (h *ProxyHandler) serveVirtualNPM(w http.ResponseWriter, r *http.Request, v
 		return
 	}
 	slog.Error("virtual npm fetch failed", "virtual", virt.Name, "path", path, "error", err)
+	// npm clients retry a 5xx with backoff; a tarball no member serves never resolves.
+	if errors.Is(err, virtual.ErrNPMForeignTarball) {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
 	http.Error(w, "bad gateway", http.StatusBadGateway)
+}
+
+// npmMemberHref reports whether path can only be a <member>/<href> redirect
+// target once package resolution fails: it starts with a member and is not a
+// registry-standard tarball path.
+func npmMemberHref(virt models.Virtual, path string) bool {
+	name, _, found := strings.Cut(path, "/")
+	return found && slices.Contains(virt.Members, name) && !strings.Contains(path, "/-/")
 }

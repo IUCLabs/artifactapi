@@ -308,6 +308,8 @@ func TestParseNPMVirtualPath(t *testing.T) {
 		{"a/../b", "", "", 0, false},
 		{"-/npm/v1/security/advisories/bulk", "", "", 0, false},
 		{"@s", "", "", 0, false},
+		{"member/pkg-1.0.0.tgz", "", "", 0, false},
+		{"@s/n/n-1.0.0.tgz", "", "", 0, false},
 	}
 	for _, c := range cases {
 		pkg, ref, kind, ok := parseNPMVirtualPath(c.path)
@@ -379,8 +381,8 @@ func TestNPMTarballRedirect(t *testing.T) {
 			t.Errorf("%s: got %q %v %v, want %q", path, loc, ok, err, want)
 		}
 	}
-	if loc, ok, err := e.NPMTarballRedirect(context.Background(), virt, "pkg/-/pkg-3.0.0.tgz", "", "http://host"); !errors.Is(err, errNPMForeignTarball) || ok {
-		t.Errorf("tarball outside every member: want errNPMForeignTarball, got %q %v %v", loc, ok, err)
+	if loc, ok, err := e.NPMTarballRedirect(context.Background(), virt, "pkg/-/pkg-3.0.0.tgz", "", "http://host"); !errors.Is(err, ErrNPMForeignTarball) || ok {
+		t.Errorf("tarball outside every member: want ErrNPMForeignTarball, got %q %v %v", loc, ok, err)
 	}
 	if _, _, err := e.NPMTarballRedirect(context.Background(), virt, "pkg/-/pkg-9.0.0.tgz", "", "http://host"); !errors.Is(err, ErrNotFound) {
 		t.Errorf("missing version: want ErrNotFound, got %v", err)

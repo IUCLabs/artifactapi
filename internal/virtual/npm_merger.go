@@ -50,9 +50,9 @@ type NPMPackument struct {
 	parseErr error
 }
 
-// npmParsed is the per-version view of Full that version and tarball lookups use.
+// npmParsed is the tag and tarball view of Full that tarball lookups use;
+// version documents are decoded from Full on demand to avoid a second copy.
 type npmParsed struct {
-	versions map[string]json.RawMessage
 	tags     map[string]string
 	tarballs map[string]string
 }
@@ -60,26 +60,45 @@ type npmParsed struct {
 func (p *NPMPackument) parse() (npmParsed, error) {
 	p.once.Do(func() {
 		var doc struct {
-			DistTags map[string]string          `json:"dist-tags"`
-			Versions map[string]json.RawMessage `json:"versions"`
+			DistTags map[string]string `json:"dist-tags"`
+			Versions map[string]struct {
+				Dist struct {
+					Tarball string `json:"tarball"`
+				} `json:"dist"`
+			} `json:"versions"`
 		}
 		if p.parseErr = json.Unmarshal(p.Full, &doc); p.parseErr != nil {
 			return
 		}
 		tarballs := make(map[string]string, len(doc.Versions))
-		for v, raw := range doc.Versions {
-			var man struct {
-				Dist struct {
-					Tarball string `json:"tarball"`
-				} `json:"dist"`
-			}
-			if json.Unmarshal(raw, &man) == nil && man.Dist.Tarball != "" {
+		for v, man := range doc.Versions {
+			if man.Dist.Tarball != "" {
 				tarballs[v] = man.Dist.Tarball
 			}
 		}
-		p.parsed = npmParsed{versions: doc.Versions, tags: doc.DistTags, tarballs: tarballs}
+		p.parsed = npmParsed{tags: doc.DistTags, tarballs: tarballs}
 	})
 	return p.parsed, p.parseErr
+}
+
+// version returns the manifest for a version or dist-tag; ok is false when
+// neither names a merged version.
+func (p *NPMPackument) version(ref string) (json.RawMessage, bool, error) {
+	parsed, err := p.parse()
+	if err != nil {
+		return nil, false, err
+	}
+	var doc struct {
+		Versions map[string]json.RawMessage `json:"versions"`
+	}
+	if err := json.Unmarshal(p.Full, &doc); err != nil {
+		return nil, false, err
+	}
+	if man, ok := doc.Versions[ref]; ok {
+		return man, true, nil
+	}
+	man, ok := doc.Versions[parsed.tags[ref]]
+	return man, ok, nil
 }
 
 func (p *NPMPackument) index() []byte { return p.Full }
@@ -237,10 +256,16 @@ const (
 	npmTarballPath
 )
 
-// errNPMForeignTarball is a merged version whose tarball no member route serves.
-var errNPMForeignTarball = errors.New("tarball is not served by a virtual member")
+// ErrNPMForeignTarball is a merged version whose tarball no member route serves.
+var ErrNPMForeignTarball = errors.New("tarball is not served by a virtual member")
 
 var npmVirtualRefRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+_-]*$`)
+
+// validNPMRef rejects .tgz refs, which no version or dist-tag ends in, so a
+// <member>/<file>.tgz href is not read as <pkg>/<ref>.
+func validNPMRef(ref string) bool {
+	return npmVirtualRefRe.MatchString(ref) && !strings.HasSuffix(ref, ".tgz")
+}
 
 // parseNPMVirtualPath splits <pkg>, <pkg>/<version|tag> or
 // <pkg>/-/<base>-<version>.tgz; scoped names may be %2f-encoded.
@@ -256,13 +281,13 @@ func parseNPMVirtualPath(path string) (pkg, ref string, kind npmPathKind, ok boo
 		base := name[strings.LastIndex(name, "/")+1:]
 		v, okPrefix := strings.CutPrefix(file, base+"-")
 		v, okSuffix := strings.CutSuffix(v, ".tgz")
-		if !okPrefix || !okSuffix || !npmVirtualNameRe.MatchString(name) || !npmVirtualRefRe.MatchString(v) {
+		if !okPrefix || !okSuffix || !npmVirtualNameRe.MatchString(name) || !validNPMRef(v) {
 			return "", "", 0, false
 		}
 		return name, v, npmTarballPath, true
 	}
 	i := strings.LastIndex(p, "/")
-	if i < 0 || !npmVirtualNameRe.MatchString(p[:i]) || !npmVirtualRefRe.MatchString(p[i+1:]) {
+	if i < 0 || !npmVirtualNameRe.MatchString(p[:i]) || !validNPMRef(p[i+1:]) {
 		return "", "", 0, false
 	}
 	return p[:i], p[i+1:], npmVersionPath, true
@@ -281,17 +306,14 @@ func (e *Engine) FetchNPM(ctx context.Context, virt models.Virtual, path, proxyB
 	}
 	// Version documents have no install-v1 form, so abbreviated does not apply.
 	if kind == npmVersionPath {
-		parsed, err := p.parse()
+		man, ok, err := p.version(ref)
 		if err != nil {
 			return nil, "", err
 		}
-		if man, ok := parsed.versions[ref]; ok {
-			return man, "application/json", nil
+		if !ok {
+			return nil, "", ErrNotFound
 		}
-		if man, ok := parsed.versions[parsed.tags[ref]]; ok {
-			return man, "application/json", nil
-		}
-		return nil, "", ErrNotFound
+		return man, "application/json", nil
 	}
 	if abbreviated {
 		return p.files()[npmAbbreviatedFile], NPMAbbreviatedType, nil
@@ -322,7 +344,7 @@ func (e *Engine) NPMTarballRedirect(ctx context.Context, virt models.Virtual, pa
 	rest, viaVirtual := strings.CutPrefix(tarball, npmTarballBase(virt, proxyBaseURL))
 	name, rel, _ := strings.Cut(rest, "/")
 	if name, err = url.PathUnescape(name); err != nil || !viaVirtual || !slices.Contains(virt.Members, name) {
-		return "", false, fmt.Errorf("%w: %s@%s tarball %q", errNPMForeignTarball, pkg, version, tarball)
+		return "", false, fmt.Errorf("%w: %s@%s tarball %q", ErrNPMForeignTarball, pkg, version, tarball)
 	}
 	loc, ok, err := e.memberLocation(ctx, name, rel, rawQuery, proxyBaseURL)
 	if err == nil && !ok {

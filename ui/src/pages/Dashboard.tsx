@@ -14,7 +14,7 @@ export function Dashboard() {
   const [topRemotes, setTopRemotes] = useState<RemoteStatRow[]>([]);
   const [topFilesByHits, setTopFilesByHits] = useState<FileStatRow[]>([]);
   const [topFilesByBW, setTopFilesByBW] = useState<BandwidthStatRow[]>([]);
-  const { health, healthOk } = useApiStatus();
+  const { reachability, health, healthOk } = useApiStatus();
   const [error, setError] = useState<string | null>(null);
 
   useEffect(() => {
@@ -58,7 +58,13 @@ export function Dashboard() {
 
       <div className="health-row">
         <span className="health-label">Services</span>
-        <Badge variant={healthOk ? 'green' : 'red'}>api: {healthOk ? 'ok' : 'down'}</Badge>
+        {healthOk ? (
+          <Badge variant="green">api: ok</Badge>
+        ) : reachability === 'down' ? (
+          <Badge variant="red">api: down</Badge>
+        ) : (
+          <Badge variant="yellow">api: unknown</Badge>
+        )}
         {health && (
           <>
             <Badge variant={health.postgres === 'ok' ? 'green' : 'red'}>

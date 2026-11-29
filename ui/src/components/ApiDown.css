@@ -64,6 +64,10 @@
   color: var(--text-bright);
 }
 
+.api-down-title + .api-down-text {
+  margin-top: 16px;
+}
+
 .api-down-text {
   max-width: 460px;
   color: var(--text-muted);
@@ -72,6 +76,8 @@
 .api-down-actions {
   display: flex;
   align-items: center;
+  flex-wrap: wrap;
+  justify-content: center;
   gap: 14px;
   margin-top: 8px;
 }
@@ -88,7 +94,7 @@
   border: none;
   border-radius: var(--radius);
   background: var(--accent);
-  color: #fff;
+  color: var(--text-bright);
   font: inherit;
   font-weight: 600;
   cursor: pointer;
@@ -101,4 +107,27 @@
 .api-down-retry:disabled {
   opacity: 0.6;
   cursor: default;
+}
+
+.api-down-reload {
+  padding: 8px 16px;
+  border: 1px solid var(--border);
+  border-radius: var(--radius);
+  background: transparent;
+  color: var(--text);
+  font: inherit;
+  cursor: pointer;
+}
+
+.api-down-reload:hover {
+  border-color: var(--accent);
+}
+
+.api-down-sr {
+  position: absolute;
+  width: 1px;
+  height: 1px;
+  overflow: hidden;
+  clip: rect(0 0 0 0);
+  white-space: nowrap;
 }

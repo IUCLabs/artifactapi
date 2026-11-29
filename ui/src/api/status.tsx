@@ -19,6 +19,7 @@ const ApiStatusContext = createContext<ApiStatus | null>(null);
 const UP_POLL_MS = 30_000;
 const RETRY_MIN_MS = 2_000;
 const RETRY_MAX_MS = 30_000;
+const HEALTH_TIMEOUT_MS = 8_000;
 
 export function ApiStatusProvider({ children }: { children: ReactNode }) {
   const [reachability, setReachability] = useState<Reachability>('checking');
@@ -27,6 +28,7 @@ export function ApiStatusProvider({ children }: { children: ReactNode }) {
   const [nextRetryAt, setNextRetryAt] = useState<number | null>(null);
   const [retrying, setRetrying] = useState(false);
 
+  const mounted = useRef(false);
   const timer = useRef<number | undefined>(undefined);
   const backoff = useRef(RETRY_MIN_MS);
   const down = useRef(false);
@@ -34,25 +36,25 @@ export function ApiStatusProvider({ children }: { children: ReactNode }) {
   const check = useRef<() => void>(() => {});
 
   const schedule = useCallback((ms: number) => {
+    if (!mounted.current) return;
     window.clearTimeout(timer.current);
     setNextRetryAt(down.current ? Date.now() + ms : null);
     timer.current = window.setTimeout(() => check.current(), ms);
   }, []);
 
-  const markDown = useCallback(() => {
+  const enterDown = useCallback(() => {
     if (down.current) return;
     down.current = true;
     backoff.current = RETRY_MIN_MS;
     setReachability('down');
+    setHealth(null);
     setHealthOk(false);
-    schedule(backoff.current);
+    // An in-flight probe reschedules itself on completion.
+    if (!inFlight.current) schedule(backoff.current);
   }, [schedule]);
 
-  const markUp = useCallback(() => {
-    if (!down.current) {
-      setReachability((r) => (r === 'checking' ? 'up' : r));
-      return;
-    }
+  // Only the health probe clears `down`, so a flapping API doesn't flicker between screens.
+  const recover = useCallback(() => {
     down.current = false;
     backoff.current = RETRY_MIN_MS;
     setReachability('up');
@@ -61,46 +63,51 @@ export function ApiStatusProvider({ children }: { children: ReactNode }) {
   }, [schedule]);
 
   check.current = () => {
-    if (inFlight.current) return;
+    if (!mounted.current || inFlight.current) return;
     inFlight.current = true;
     const wasDown = down.current;
     setRetrying(wasDown);
-    api.health().then(
+    api.health(AbortSignal.timeout(HEALTH_TIMEOUT_MS)).then(
       (h) => {
+        if (!mounted.current) return;
         setHealth(h);
         setHealthOk(true);
-        markUp();
-        schedule(UP_POLL_MS);
+        recover();
       },
       (e) => {
+        if (!mounted.current) return;
         if (isUnreachable(e)) {
-          markDown();
-          if (wasDown) {
-            backoff.current = Math.min(backoff.current * 2, RETRY_MAX_MS);
-            schedule(backoff.current);
-          }
+          enterDown();
+          backoff.current = wasDown ? Math.min(backoff.current * 2, RETRY_MAX_MS) : RETRY_MIN_MS;
+          schedule(backoff.current);
           return;
         }
+        setHealth(null);
         setHealthOk(false);
-        markUp();
-        schedule(UP_POLL_MS);
+        recover();
       },
     ).finally(() => {
       inFlight.current = false;
-      setRetrying(false);
+      if (mounted.current) setRetrying(false);
     });
   };
 
   useEffect(() => {
-    const off = onReachability((reachable) => (reachable ? markUp() : markDown()));
+    mounted.current = true;
+    const off = onReachability((reachable) => {
+      if (!reachable) enterDown();
+      else if (!down.current) setReachability((r) => (r === 'checking' ? 'up' : r));
+    });
     check.current();
     return () => {
+      mounted.current = false;
       off();
       window.clearTimeout(timer.current);
     };
-  }, [markUp, markDown]);
+  }, [enterDown]);
 
   const retryNow = useCallback(() => {
+    if (inFlight.current) return;
     window.clearTimeout(timer.current);
     check.current();
   }, []);

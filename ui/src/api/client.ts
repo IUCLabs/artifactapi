@@ -42,7 +42,7 @@ export class APIError extends Error {
   }
 }
 
-// The API could not be reached at all: network failure, a gateway 5xx or a non-JSON (HTML) response.
+// The API could not be reached at all: network failure, a timeout or an ingress 5xx page.
 export class UnreachableError extends Error {
   constructor(message: string) {
     super(message);
@@ -68,8 +68,22 @@ function report(reachable: boolean) {
 
 const GATEWAY_STATUSES = new Set([502, 503, 504]);
 
-function isJSON(resp: Response): boolean {
-  return (resp.headers.get('Content-Type') ?? '').includes('json');
+const SESSION_EXPIRED = '401: session expired, reload the page to sign in again';
+
+function contentType(resp: Response): string {
+  return (resp.headers.get('Content-Type') ?? '').toLowerCase();
+}
+
+function isHTML(resp: Response): boolean {
+  return contentType(resp).includes('text/html');
+}
+
+function isAbort(e: unknown): boolean {
+  return e instanceof DOMException && e.name === 'AbortError';
+}
+
+function isTimeout(e: unknown): boolean {
+  return e instanceof DOMException && e.name === 'TimeoutError';
 }
 
 async function fetchJSON<T>(path: string, init?: RequestInit): Promise<T> {
@@ -85,40 +99,40 @@ async function fetchJSON<T>(path: string, init?: RequestInit): Promise<T> {
       },
     });
   } catch (e) {
+    if (isAbort(e)) throw e;
     report(false);
-    throw new UnreachableError(e instanceof Error ? e.message : 'network error');
+    throw new UnreachableError(isTimeout(e) ? 'request timed out' : e instanceof Error ? e.message : 'network error');
   }
-  // An auth proxy redirecting to its login page means the session expired, not that the API is down.
+  // An auth proxy redirecting to (or serving) its login page means the session expired, not that the API is down.
   if (resp.type === 'opaqueredirect') {
     report(true);
-    throw new APIError(401, '401: session expired, reload the page to sign in again');
+    throw new APIError(401, SESSION_EXPIRED);
   }
   if (!resp.ok) {
-    if (GATEWAY_STATUSES.has(resp.status) && !isJSON(resp)) {
+    // Ingress error pages are HTML or untyped; the API's own errors are text/plain or JSON.
+    if (GATEWAY_STATUSES.has(resp.status) && (isHTML(resp) || !contentType(resp))) {
       report(false);
       throw new UnreachableError(`${resp.status} from gateway`);
     }
     report(true);
+    if ((resp.status === 401 || resp.status === 403) && isHTML(resp)) {
+      throw new APIError(401, SESSION_EXPIRED);
+    }
     const text = (await resp.text()).trim();
     throw new APIError(resp.status, `${resp.status}: ${text}`);
   }
-  if (resp.status === 204) {
-    report(true);
-    return undefined as T;
-  }
-  let body: T;
-  try {
-    body = await resp.json();
-  } catch {
-    report(false);
-    throw new UnreachableError('non-JSON response');
-  }
   report(true);
-  return body;
+  if (resp.status === 204) return undefined as T;
+  if (isHTML(resp)) throw new APIError(401, SESSION_EXPIRED);
+  try {
+    return await resp.json();
+  } catch {
+    throw new APIError(resp.status, `${resp.status}: invalid JSON response`);
+  }
 }
 
 export const api = {
-  health: () => fetchJSON<HealthStatus>('/api/v2/health'),
+  health: (signal?: AbortSignal) => fetchJSON<HealthStatus>('/api/v2/health', { signal }),
   version: () => fetchJSON<VersionInfo>('/version'),
   stats: () => fetchJSON<OverviewStats>('/api/v2/stats'),
   topRemotes: () => fetchJSON<RemoteStatRow[]>('/api/v2/stats/top-remotes'),

@@ -10,6 +10,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"sync"
 
 	"github.com/IUCLabs/artifactapi/internal/proxy"
 	"github.com/IUCLabs/artifactapi/pkg/models"
@@ -43,6 +44,61 @@ type NPMMember struct {
 // NPMPackument is a merged packument in full and install-v1 form.
 type NPMPackument struct {
 	Full, Abbreviated []byte
+
+	once     sync.Once
+	parsed   npmParsed
+	parseErr error
+}
+
+// npmParsed is the tag and tarball view of Full that tarball lookups use;
+// version documents are decoded from Full on demand to avoid a second copy.
+type npmParsed struct {
+	tags     map[string]string
+	tarballs map[string]string
+}
+
+func (p *NPMPackument) parse() (npmParsed, error) {
+	p.once.Do(func() {
+		var doc struct {
+			DistTags map[string]string `json:"dist-tags"`
+			Versions map[string]struct {
+				Dist struct {
+					Tarball string `json:"tarball"`
+				} `json:"dist"`
+			} `json:"versions"`
+		}
+		if p.parseErr = json.Unmarshal(p.Full, &doc); p.parseErr != nil {
+			return
+		}
+		tarballs := make(map[string]string, len(doc.Versions))
+		for v, man := range doc.Versions {
+			if man.Dist.Tarball != "" {
+				tarballs[v] = man.Dist.Tarball
+			}
+		}
+		p.parsed = npmParsed{tags: doc.DistTags, tarballs: tarballs}
+	})
+	return p.parsed, p.parseErr
+}
+
+// version returns the manifest for a version or dist-tag; ok is false when
+// neither names a merged version.
+func (p *NPMPackument) version(ref string) (json.RawMessage, bool, error) {
+	parsed, err := p.parse()
+	if err != nil {
+		return nil, false, err
+	}
+	var doc struct {
+		Versions map[string]json.RawMessage `json:"versions"`
+	}
+	if err := json.Unmarshal(p.Full, &doc); err != nil {
+		return nil, false, err
+	}
+	if man, ok := doc.Versions[ref]; ok {
+		return man, true, nil
+	}
+	man, ok := doc.Versions[parsed.tags[ref]]
+	return man, ok, nil
 }
 
 func (p *NPMPackument) index() []byte { return p.Full }
@@ -191,15 +247,118 @@ func npmMemberPath(tarball string, bases []string) (string, bool) {
 	return "", false
 }
 
+// npmPathKind is what an npm virtual path addresses.
+type npmPathKind int
+
+const (
+	npmPackumentPath npmPathKind = iota
+	npmVersionPath
+	npmTarballPath
+)
+
+// ErrNPMForeignTarball is a merged version whose tarball no member route serves.
+var ErrNPMForeignTarball = errors.New("tarball is not served by a virtual member")
+
+var npmVirtualRefRe = regexp.MustCompile(`^[0-9A-Za-z][0-9A-Za-z.+_-]*$`)
+
+// validNPMRef rejects .tgz refs, which no version or dist-tag ends in, so a
+// <member>/<file>.tgz href is not read as <pkg>/<ref>.
+func validNPMRef(ref string) bool {
+	return npmVirtualRefRe.MatchString(ref) && !strings.HasSuffix(ref, ".tgz")
+}
+
+// parseNPMVirtualPath splits <pkg>, <pkg>/<version|tag> or
+// <pkg>/-/<base>-<version>.tgz; scoped names may be %2f-encoded.
+func parseNPMVirtualPath(path string) (pkg, ref string, kind npmPathKind, ok bool) {
+	p, err := url.PathUnescape(strings.TrimSuffix(path, "/"))
+	if err != nil {
+		return "", "", 0, false
+	}
+	if npmVirtualNameRe.MatchString(p) {
+		return p, "", npmPackumentPath, true
+	}
+	if name, file, found := strings.Cut(p, "/-/"); found {
+		base := name[strings.LastIndex(name, "/")+1:]
+		v, okPrefix := strings.CutPrefix(file, base+"-")
+		v, okSuffix := strings.CutSuffix(v, ".tgz")
+		if !okPrefix || !okSuffix || !npmVirtualNameRe.MatchString(name) || !validNPMRef(v) {
+			return "", "", 0, false
+		}
+		return name, v, npmTarballPath, true
+	}
+	i := strings.LastIndex(p, "/")
+	if i < 0 || !npmVirtualNameRe.MatchString(p[:i]) || !validNPMRef(p[i+1:]) {
+		return "", "", 0, false
+	}
+	return p[:i], p[i+1:], npmVersionPath, true
+}
+
 // FetchNPM serves the merged packument for the package named by path, full or
-// abbreviated (install-v1).
+// abbreviated (install-v1), or one version's manifest for <pkg>/<version|tag>.
 func (e *Engine) FetchNPM(ctx context.Context, virt models.Virtual, path, proxyBaseURL string, abbreviated bool) ([]byte, string, error) {
-	pkg, err := url.PathUnescape(strings.TrimSuffix(path, "/"))
-	if err != nil || !npmVirtualNameRe.MatchString(pkg) {
+	pkg, ref, kind, ok := parseNPMVirtualPath(path)
+	if !ok || kind == npmTarballPath {
 		return nil, "", ErrNotFound
 	}
+	p, err := e.mergedNPM(ctx, virt, pkg, proxyBaseURL)
+	if err != nil {
+		return nil, "", err
+	}
+	// Version documents have no install-v1 form, so abbreviated does not apply.
+	if kind == npmVersionPath {
+		man, ok, err := p.version(ref)
+		if err != nil {
+			return nil, "", err
+		}
+		if !ok {
+			return nil, "", ErrNotFound
+		}
+		return man, "application/json", nil
+	}
+	if abbreviated {
+		return p.files()[npmAbbreviatedFile], NPMAbbreviatedType, nil
+	}
+	return p.index(), "application/json", nil
+}
+
+// NPMTarballRedirect maps the registry-standard <pkg>/-/<base>-<version>.tgz
+// to the tarball of the member the merged packument takes that version from.
+// ok is false for any other path.
+func (e *Engine) NPMTarballRedirect(ctx context.Context, virt models.Virtual, path, rawQuery, proxyBaseURL string) (string, bool, error) {
+	pkg, version, kind, ok := parseNPMVirtualPath(path)
+	if !ok || kind != npmTarballPath {
+		return "", false, nil
+	}
+	p, err := e.mergedNPM(ctx, virt, pkg, proxyBaseURL)
+	if err != nil {
+		return "", false, err
+	}
+	parsed, err := p.parse()
+	if err != nil {
+		return "", false, err
+	}
+	tarball, found := parsed.tarballs[version]
+	if !found {
+		return "", false, ErrNotFound
+	}
+	rest, viaVirtual := strings.CutPrefix(tarball, npmTarballBase(virt, proxyBaseURL))
+	name, rel, _ := strings.Cut(rest, "/")
+	if name, err = url.PathUnescape(name); err != nil || !viaVirtual || !slices.Contains(virt.Members, name) {
+		return "", false, fmt.Errorf("%w: %s@%s tarball %q", ErrNPMForeignTarball, pkg, version, tarball)
+	}
+	loc, ok, err := e.memberLocation(ctx, name, rel, rawQuery, proxyBaseURL)
+	if err == nil && !ok {
+		err = ErrNotFound
+	}
+	return loc, ok, err
+}
+
+func npmTarballBase(virt models.Virtual, proxyBaseURL string) string {
+	return strings.TrimRight(proxyBaseURL, "/") + "/api/v1/virtual/" + url.PathEscape(virt.Name) + "/"
+}
+
+func (e *Engine) mergedNPM(ctx context.Context, virt models.Virtual, pkg, proxyBaseURL string) (*NPMPackument, error) {
 	prefix := "npm\x00" + virt.Name + "\x00"
-	tarballBase := strings.TrimRight(proxyBaseURL, "/") + "/api/v1/virtual/" + url.PathEscape(virt.Name) + "/"
 	inserted := false
 	repo, err := e.merged(ctx, prefix+pkg+"\x00"+proxyBaseURL, func(ctx context.Context) (mergedRepo, error) {
 		inserted = true
@@ -207,22 +366,19 @@ func (e *Engine) FetchNPM(ctx context.Context, virt models.Virtual, path, proxyB
 		if err != nil {
 			return nil, err
 		}
-		p, err := MergeNPM(members, tarballBase)
+		p, err := MergeNPM(members, npmTarballBase(virt, proxyBaseURL))
 		if err != nil {
 			return nil, err
 		}
 		return p, nil
 	})
 	if err != nil {
-		return nil, "", err
+		return nil, err
 	}
 	if inserted {
 		e.evictOldest(prefix, maxNPMPackuments)
 	}
-	if abbreviated {
-		return repo.files()[npmAbbreviatedFile], NPMAbbreviatedType, nil
-	}
-	return repo.index(), "application/json", nil
+	return repo.(*NPMPackument), nil
 }
 
 // fetchNPMMember returns a member with a nil Doc when it lacks the package.

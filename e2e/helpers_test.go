@@ -8,9 +8,19 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"os"
 	"strings"
 	"testing"
 )
+
+// img qualifies a Docker Hub "<repo>:<tag>@<digest>" with E2E_IMAGE_REGISTRY (default docker.io).
+func img(ref string) string {
+	registry := os.Getenv("E2E_IMAGE_REGISTRY")
+	if registry == "" {
+		registry = "docker.io"
+	}
+	return strings.TrimSuffix(registry, "/") + "/" + ref
+}
 
 func findListener() (net.Listener, error) {
 	return net.Listen("tcp", "127.0.0.1:0")

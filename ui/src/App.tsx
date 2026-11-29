@@ -1,6 +1,8 @@
 import { useEffect, useState } from 'react';
 import { Routes, Route, NavLink } from 'react-router-dom';
 import { api } from './api/client';
+import { useApiStatus } from './api/status';
+import { ApiDown } from './components/ApiDown';
 import { Dashboard } from './pages/Dashboard';
 import { Remotes } from './pages/Remotes';
 import { RemoteDetail } from './pages/RemoteDetail';
@@ -12,12 +14,19 @@ import { Probe } from './pages/Probe';
 import { GitHubApps, GitHubAppManifestCallback, GitHubAppManifestInstalled } from './pages/GitHubApps';
 import './App.css';
 
+const uiVersion = import.meta.env.VITE_APP_VERSION || 'dev';
+
 export function App() {
+  const { reachability } = useApiStatus();
   const [version, setVersion] = useState('');
+  const up = reachability === 'up';
 
   useEffect(() => {
+    if (!up) return;
     api.version().then((v) => setVersion(v.version), () => setVersion(''));
-  }, []);
+  }, [up]);
+
+  if (reachability === 'down') return <ApiDown />;
 
   return (
     <div className="app">
@@ -35,7 +44,9 @@ export function App() {
           <NavLink to="/probe">Test Remote</NavLink>
         </div>
         <div className="sidebar-footer">
-          <span className="version">{version}</span>
+          <span className="version">
+            {[version && `api ${version}`, `ui ${uiVersion}`].filter(Boolean).join(' · ')}
+          </span>
         </div>
       </nav>
       <main className="content">

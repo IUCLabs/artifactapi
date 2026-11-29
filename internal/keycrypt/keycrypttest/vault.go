@@ -41,12 +41,15 @@ type Vault struct {
 	// BeforeLogin, when set, runs before each login is handled, outside the
 	// fake's lock.
 	BeforeLogin func()
-	tokens      map[string]bool
-	n           int
-	JWTs        []string
-	Renews      int
-	Lookups     int
-	Transit     int
+	// SysHealthCode is the GET /v1/sys/health status; zero means 200.
+	SysHealthCode int
+	SysHealths    int
+	tokens        map[string]bool
+	n             int
+	JWTs          []string
+	Renews        int
+	Lookups       int
+	Transit       int
 }
 
 // NewVault starts the fake and writes a service account token file "jwt-1".
@@ -96,6 +99,13 @@ func (v *Vault) Stats() (renews, transit int) {
 	return v.Renews, v.Transit
 }
 
+// SysHealthCount returns the number of GET /v1/sys/health calls.
+func (v *Vault) SysHealthCount() int {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.SysHealths
+}
+
 // LookupCount returns the number of successful lookup-self calls.
 func (v *Vault) LookupCount() int {
 	v.mu.Lock()
@@ -138,6 +148,14 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 	}
 	v.mu.Lock()
 	defer v.mu.Unlock()
+	if r.URL.Path == "/v1/sys/health" && r.Method == http.MethodGet {
+		v.SysHealths++
+		if v.SysHealthCode != 0 {
+			w.WriteHeader(v.SysHealthCode)
+		}
+		_, _ = w.Write([]byte(`{"initialized":true}`))
+		return
+	}
 	var body map[string]string
 	if r.Method != http.MethodPost || json.NewDecoder(r.Body).Decode(&body) != nil {
 		vaultError(w, http.StatusBadRequest, "bad request")

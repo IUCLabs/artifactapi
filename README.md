@@ -190,6 +190,15 @@ Transit needs a key created with `derived=true`, a policy granting `update` on
 bound to the artifactapi service account with that policy. `VAULT_ADDR` must be
 https unless `VAULT_ALLOW_INSECURE_HTTP=true`; redirects are not followed.
 
+In transit mode `/api/v2/health` reports `vault`. By default it calls the
+unauthenticated `GET /v1/sys/health` (not billed): 200, 429 (standby), 472 (DR
+secondary) and 473 (performance standby) are `ok`; sealed (503), uninitialized
+(501), any other status or a network error is `error`.
+`VAULT_HEALTH_TRANSIT_PROBE=true` replaces that check with a transit encrypt,
+which also proves auth and policy but is a billed operation on Vault Enterprise.
+Each replica checks at most once per `VAULT_HEALTH_INTERVAL` (5s timeout) and
+serves the cached result in between.
+
 ## Terraform
 
 Remotes and virtuals are managed by Terraform. Each package type has its own resource; see `docs/<type>/` for examples.
@@ -238,18 +247,20 @@ GET             /api/v2/events               SSE event stream
 
 `/api/v2/settings` is a singleton of global settings, each a nullable override
 of an env default: `s3_health_up_threshold`, `s3_health_down_threshold`,
-`s3_health_interval_ms` and `s3_health_timeout_ms` (`S3_HEALTH_*`). `PUT`
+`s3_health_interval_ms`, `s3_health_timeout_ms` (`S3_HEALTH_*`),
+`vault_health_transit_probe` (bool, `VAULT_HEALTH_TRANSIT_PROBE`) and
+`vault_health_interval_ms` (`VAULT_HEALTH_INTERVAL`). `PUT`
 replaces every override (an omitted or `null` field reverts to its default);
 `PATCH` is a merge patch (a value sets its field, `null` reverts it to its
 default, an absent field is kept); `DELETE` clears all. Thresholds must be
 1–100, `s3_health_interval_ms` 500–3600000 and `s3_health_timeout_ms` at least
-100 and below the interval; the `S3_HEALTH_*` env defaults must satisfy the same
+100 and below the interval, `vault_health_interval_ms` 1000–3600000; the env defaults must satisfy the same
 bounds in whole milliseconds or startup fails. Out-of-range values, unknown
 fields and trailing data after the JSON body are rejected with 400. Every response carries the effective values as top-level
 fields, the stored overrides under `overrides` (every key present, `null` when
 unset), and `valid` plus, when false, `error`: a changed env default can make
 stored overrides invalid, and the probe then keeps its last valid settings. The S3 health probe
-re-reads them every tick.
+re-reads them every tick; the Vault health check re-reads them at most once a second.
 
 ## Architecture
 
@@ -318,7 +329,7 @@ additive and idempotent for the same reason; a test enforces it.
 | `artifactapi_db_pool_canceled_acquires_total` | counter | |
 | `artifactapi_db_pool_empty_acquires_total` | counter | |
 | `artifactapi_redis_errors_total` | counter | `command` |
-| `artifactapi_vault_operation_duration_seconds` | histogram | `op` (`encrypt`, `decrypt`, `login`) |
+| `artifactapi_vault_operation_duration_seconds` | histogram | `op` (`encrypt`, `decrypt`, `login`, `health`) |
 | `artifactapi_vault_operation_errors_total` | counter | `op` |
 | `artifactapi_auth_tokens_accepted_total` | counter | |
 | `artifactapi_auth_tokens_rejected_total` | counter | `reason` (`missing`, `invalid`, `audience`, `no_sub`, `issuer_unavailable`) |
@@ -377,6 +388,8 @@ additive and idempotent for the same reason; a test enforces it.
 | `VAULT_TRANSIT_KEY` | | `transit` mode: derived transit key name (required). Set under `static` to decrypt transit rows |
 | `VAULT_CACERT` | | `transit` mode: CA bundle for Vault TLS |
 | `VAULT_ALLOW_INSECURE_HTTP` | `false` | `transit` mode: allow an `http://` `VAULT_ADDR` |
+| `VAULT_HEALTH_TRANSIT_PROBE` | `false` | `transit` mode: health-check Vault with a billed transit encrypt instead of `sys/health`. Overridable via `/api/v2/settings` |
+| `VAULT_HEALTH_INTERVAL` | `60s` | `transit` mode: Vault health check interval, `1s`–`1h`, cached in between. Overridable via `/api/v2/settings` |
 | `ARTIFACTAPI_OIDC_ISSUER` | | OIDC issuer URL (e.g. Vault `https://vault.example.com/v1/identity/oidc`). When set, `POST /api/v2/remotes`, `POST /api/v2/virtuals`, `PUT`/`DELETE` on `/api/v2/{remotes,virtuals}/{name}` `PUT`/`PATCH`/`DELETE /api/v2/settings` and `PUT`/`DELETE /api/v2/github-apps/{name}` require a token verified against the issuer's JWKS. Unset = no auth. See [docs/common/auth.md](docs/common/auth.md) |
 | `ARTIFACTAPI_OIDC_AUDIENCE` | | Comma-separated allowed `aud` values (e.g. the Vault OIDC role's client_id). Required when `ARTIFACTAPI_OIDC_ISSUER` is set |
 | `ARTIFACTAPI_AUTH_UPLOADS` | `false` | Also require a token for every local repo write: file uploads/deletes, object evictions, `/api/v1/local` publishes and `/v2` push. Requires `ARTIFACTAPI_OIDC_ISSUER` |

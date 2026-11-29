@@ -42,25 +42,117 @@ export class APIError extends Error {
   }
 }
 
+// The API could not be reached at all: network failure, a timeout or an ingress 5xx page.
+export class UnreachableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnreachableError';
+  }
+}
+
+export function isUnreachable(e: unknown): boolean {
+  return e instanceof UnreachableError;
+}
+
+// `false` only means a request looked unreachable; the health probe decides whether the API is down.
+type ReachabilityListener = (reachable: boolean) => void;
+const reachabilityListeners = new Set<ReachabilityListener>();
+
+export function onReachability(fn: ReachabilityListener): () => void {
+  reachabilityListeners.add(fn);
+  return () => reachabilityListeners.delete(fn);
+}
+
+function report(reachable: boolean) {
+  reachabilityListeners.forEach((fn) => fn(reachable));
+}
+
+const GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+const SESSION_EXPIRED = '401: session expired, reload the page to sign in again';
+
+function contentType(resp: Response): string {
+  return (resp.headers.get('Content-Type') ?? '').toLowerCase();
+}
+
+function isHTML(resp: Response): boolean {
+  return contentType(resp).includes('text/html');
+}
+
+function isAbort(e: unknown): boolean {
+  return e instanceof DOMException && e.name === 'AbortError';
+}
+
+function isTimeout(e: unknown): boolean {
+  return e instanceof DOMException && e.name === 'TimeoutError';
+}
+
+// A body read that times out means the API stalled mid-response; a caller abort propagates as-is.
+function bodyReadError(e: unknown): Error | null {
+  if (isAbort(e)) return e as Error;
+  if (isTimeout(e)) {
+    report(false);
+    return new UnreachableError('response timed out');
+  }
+  if (e instanceof TypeError) {
+    report(false);
+    return new UnreachableError(`connection lost: ${e.message}`);
+  }
+  return null;
+}
+
 async function fetchJSON<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${BASE}${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...authHeader(path, (init?.method ?? 'GET').toUpperCase()),
-      ...init?.headers,
-    },
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(`${BASE}${path}`, {
+      redirect: 'manual',
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeader(path, (init?.method ?? 'GET').toUpperCase()),
+        ...init?.headers,
+      },
+    });
+  } catch (e) {
+    if (isAbort(e)) throw e;
+    report(false);
+    throw new UnreachableError(isTimeout(e) ? 'request timed out' : e instanceof Error ? e.message : 'network error');
+  }
+  // An auth proxy redirecting to (or serving) its login page means the session expired, not that the API is down.
+  if (resp.type === 'opaqueredirect') {
+    report(true);
+    throw new APIError(401, SESSION_EXPIRED);
+  }
   if (!resp.ok) {
-    const text = (await resp.text()).trim();
+    // Ingress error pages are HTML or untyped; the API's own errors are text/plain or JSON.
+    if (GATEWAY_STATUSES.has(resp.status) && (isHTML(resp) || !contentType(resp))) {
+      report(false);
+      throw new UnreachableError(`${resp.status} from gateway`);
+    }
+    report(true);
+    if ((resp.status === 401 || resp.status === 403) && isHTML(resp)) {
+      throw new APIError(401, SESSION_EXPIRED);
+    }
+    let text: string;
+    try {
+      text = (await resp.text()).trim();
+    } catch (e) {
+      throw bodyReadError(e) ?? new APIError(resp.status, `${resp.status}: unreadable response`);
+    }
     throw new APIError(resp.status, `${resp.status}: ${text}`);
   }
+  report(true);
   if (resp.status === 204) return undefined as T;
-  return resp.json();
+  if (isHTML(resp)) throw new APIError(401, SESSION_EXPIRED);
+  try {
+    return await resp.json();
+  } catch (e) {
+    throw bodyReadError(e) ?? new APIError(resp.status, `${resp.status}: invalid JSON response`);
+  }
 }
 
 export const api = {
-  health: () => fetchJSON<HealthStatus>('/api/v2/health'),
+  health: (signal?: AbortSignal) => fetchJSON<HealthStatus>('/api/v2/health', { signal }),
   version: () => fetchJSON<VersionInfo>('/version'),
   stats: () => fetchJSON<OverviewStats>('/api/v2/stats'),
   topRemotes: () => fetchJSON<RemoteStatRow[]>('/api/v2/stats/top-remotes'),

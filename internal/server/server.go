@@ -150,7 +150,10 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		syncer:       syncer,
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
-		vaultHealth:  keycrypt.NewHealth(keys, keycrypt.DefaultHealthInterval, keycrypt.DefaultHealthTimeout),
+	}
+
+	if h := keycrypt.NewHealth(keys, vaultHealthOptions(cfg), keycrypt.DefaultHealthTimeout); h != nil {
+		s.vaultHealth = h.WithSettings(db.GetSettings)
 	}
 
 	s.router = s.routes()
@@ -230,7 +233,7 @@ func (s *Server) routes() chi.Router {
 	statsHandler := v2.NewStatsHandler(s.db)
 	eventsHandler := v2.NewEventsHandler()
 	probeHandler := v2.NewProbeHandler(s.engine, s.db)
-	settingsHandler := v2.NewSettingsHandler(s.db, s.probeConfig().Settings())
+	settingsHandler := v2.NewSettingsHandler(s.db, s.probeConfig().Settings().Overlay(vaultHealthOptions(s.cfg).Settings()))
 
 	r.Route("/api/v2", func(r chi.Router) {
 		r.Mount("/remotes", writeAuth.RequireWrites(remotesHandler.Routes()))
@@ -428,6 +431,10 @@ func (s *Server) remoteStorage(ctx context.Context) ([]metrics.RemoteStorage, er
 		out[i] = metrics.RemoteStorage{Remote: r.Name, Objects: r.ObjectCount, Bytes: r.TotalBytes}
 	}
 	return out, nil
+}
+
+func vaultHealthOptions(cfg *config.Config) keycrypt.HealthOptions {
+	return keycrypt.HealthOptions{TransitProbe: cfg.VaultHealthTransitProbe, Interval: cfg.VaultHealthInterval}
 }
 
 func (s *Server) probeConfig() proxy.ProbeConfig {

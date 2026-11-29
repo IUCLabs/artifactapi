@@ -76,6 +76,9 @@ type Config struct {
 
 	// GitHubAppKeyEncryption seals API-managed GitHub App private keys at rest.
 	GitHubAppKeyEncryption keycrypt.Config
+	// Vault health check defaults, overridable via /api/v2/settings.
+	VaultHealthTransitProbe bool
+	VaultHealthInterval     time.Duration
 
 	// Bearer-JWT auth on configuration writes; empty issuer disables it.
 	OIDCIssuer    string
@@ -159,6 +162,18 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
+	vaultTransitProbe, err := strconv.ParseBool(getenv("VAULT_HEALTH_TRANSIT_PROBE", "false"))
+	if err != nil {
+		return nil, fmt.Errorf("invalid VAULT_HEALTH_TRANSIT_PROBE: must be true or false")
+	}
+	vaultInterval, err := wholeMillis("VAULT_HEALTH_INTERVAL", keycrypt.DefaultHealthInterval.String())
+	if err != nil {
+		return nil, err
+	}
+	vaultIntervalMs := int(vaultInterval.Milliseconds())
+	if err := (models.Settings{VaultHealthIntervalMs: &vaultIntervalMs}).Validate(); err != nil {
+		return nil, fmt.Errorf("invalid VAULT_HEALTH_INTERVAL: %w", err)
+	}
 	if authUploads && oidcIssuer == "" {
 		return nil, fmt.Errorf("ARTIFACTAPI_OIDC_ISSUER is required when ARTIFACTAPI_AUTH_UPLOADS is set")
 	}
@@ -204,6 +219,8 @@ func Load() (*Config, error) {
 		GitHubAppPrivateKeyPath: getenv("GITHUB_APP_PRIVATE_KEY_PATH", ""),
 		GitHubAppAPIHosts:       apiHosts,
 		GitHubAppKeyEncryption:  keyEnc,
+		VaultHealthTransitProbe: vaultTransitProbe,
+		VaultHealthInterval:     vaultInterval,
 
 		OIDCIssuer:    oidcIssuer,
 		OIDCAudiences: oidcAudiences,

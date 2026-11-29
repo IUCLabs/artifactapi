@@ -5,7 +5,6 @@ package e2e
 import (
 	"context"
 	"fmt"
-	"log"
 	"log/slog"
 	"net"
 	"net/http"
@@ -40,7 +39,7 @@ func TestMain(m *testing.M) {
 		),
 	)
 	if err != nil {
-		log.Fatalf("postgres: %v", err)
+		setupFail("postgres", err)
 	}
 	defer pgContainer.Terminate(ctx)
 
@@ -51,7 +50,7 @@ func TestMain(m *testing.M) {
 		),
 	)
 	if err != nil {
-		log.Fatalf("redis: %v", err)
+		setupFail("redis", err)
 	}
 	defer redisContainer.Terminate(ctx)
 
@@ -69,7 +68,7 @@ func TestMain(m *testing.M) {
 		Started: true,
 	})
 	if err != nil {
-		log.Fatalf("minio: %v", err)
+		setupFail("minio", err)
 	}
 	defer minioContainer.Terminate(ctx)
 
@@ -97,13 +96,13 @@ func TestMain(m *testing.M) {
 
 	cfg, err := config.Load()
 	if err != nil {
-		log.Fatalf("config: %v", err)
+		setupFail("config", err)
 	}
 	cfg.ListenAddr = "127.0.0.1:0"
 
 	srv, err := server.New(cfg, "e2e-test")
 	if err != nil {
-		log.Fatalf("server: %v", err)
+		setupFail("server", err)
 	}
 
 	srvCtx, cancel := context.WithCancel(ctx)
@@ -112,7 +111,7 @@ func TestMain(m *testing.M) {
 	addr := startServer(srvCtx, srv)
 	baseURL = "http://" + addr
 	if err := startTLSFront(baseURL); err != nil {
-		log.Fatalf("tls front: %v", err)
+		setupFail("tls front", err)
 	}
 
 	code := m.Run()
@@ -123,7 +122,7 @@ func TestMain(m *testing.M) {
 func startServer(ctx context.Context, srv *server.Server) string {
 	ln, err := findListener()
 	if err != nil {
-		log.Fatalf("listener: %v", err)
+		setupFail("listener", err)
 	}
 	_, serverPort, _ = net.SplitHostPort(ln.Addr().String())
 	addr := "127.0.0.1:" + serverPort
@@ -142,6 +141,11 @@ func startServer(ctx context.Context, srv *server.Server) string {
 		}
 		time.Sleep(50 * time.Millisecond)
 	}
-	log.Fatalf("server did not start in time at %s", addr)
+	setupFail("server", fmt.Errorf("did not start in time at %s", addr))
 	return ""
+}
+
+func setupFail(step string, err error) {
+	fmt.Fprintf(os.Stderr, "e2e setup: %s: %v\n", step, err)
+	os.Exit(1)
 }

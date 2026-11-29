@@ -116,12 +116,12 @@ var (
 	}, []string{"command"})
 	VaultDuration = prometheus.NewHistogramVec(prometheus.HistogramOpts{
 		Namespace: ns, Name: "vault_operation_duration_seconds",
-		Help:    "Vault transit and login latency.",
+		Help:    "Vault transit, login and sys/health latency.",
 		Buckets: []float64{.005, .01, .025, .05, .1, .25, .5, 1, 2.5, 5, 10},
 	}, []string{"op"})
 	VaultErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "vault_operation_errors_total",
-		Help: "Vault transit and login failures.",
+		Help: "Vault transit, login and sys/health failures.",
 	}, []string{"op"})
 
 	AuthAccepted = prometheus.NewCounter(prometheus.CounterOpts{

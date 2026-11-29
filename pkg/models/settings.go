@@ -15,6 +15,9 @@ type Settings struct {
 	S3HealthDownThreshold *int `json:"s3_health_down_threshold"`
 	S3HealthIntervalMs    *int `json:"s3_health_interval_ms"`
 	S3HealthTimeoutMs     *int `json:"s3_health_timeout_ms"`
+	// VaultHealthTransitProbe replaces the sys/health check with a billed transit encrypt.
+	VaultHealthTransitProbe *bool `json:"vault_health_transit_probe"`
+	VaultHealthIntervalMs   *int  `json:"vault_health_interval_ms"`
 }
 
 // Overlay returns s with every non-nil field of o applied over it.
@@ -63,6 +66,12 @@ const (
 	S3HealthTimeoutMsMin  = 100
 )
 
+// Bounds of the Vault health interval; migrations/0015_vault_health_settings.sql mirrors them.
+const (
+	VaultHealthIntervalMsMin = 1_000
+	VaultHealthIntervalMsMax = 3_600_000
+)
+
 // Validate rejects any set field outside its bounds, and a set timeout not shorter than a set interval.
 func (s Settings) Validate() error {
 	for _, f := range []struct {
@@ -74,6 +83,7 @@ func (s Settings) Validate() error {
 		{"s3_health_down_threshold", s.S3HealthDownThreshold, S3HealthThresholdMin, S3HealthThresholdMax},
 		{"s3_health_interval_ms", s.S3HealthIntervalMs, S3HealthIntervalMsMin, S3HealthIntervalMsMax},
 		{"s3_health_timeout_ms", s.S3HealthTimeoutMs, S3HealthTimeoutMsMin, S3HealthIntervalMsMax - 1},
+		{"vault_health_interval_ms", s.VaultHealthIntervalMs, VaultHealthIntervalMsMin, VaultHealthIntervalMsMax},
 	} {
 		if f.v != nil && (*f.v < f.min || *f.v > f.max) {
 			return fmt.Errorf("%s must be between %d and %d, got %d", f.name, f.min, f.max, *f.v)

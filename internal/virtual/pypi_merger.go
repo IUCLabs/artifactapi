@@ -22,7 +22,7 @@ type PyPIMerger struct{}
 
 var (
 	pypiAnchorRe    = regexp.MustCompile(`(?is)<a\s([^>]*)>(.*?)</a>`)
-	pypiHrefRe      = regexp.MustCompile(`(?is)\bhref\s*=\s*(?:"([^"]*)"|'([^']*)')`)
+	pypiHrefRe      = regexp.MustCompile(`(?is)(?:^|\s)href\s*=\s*(?:"([^"]*)"|'([^']*)')`)
 	pypiNormalizeRe = regexp.MustCompile(`[-_.]+`)
 )
 
@@ -55,7 +55,9 @@ func (m *PyPIMerger) MergeIndexes(members []MemberIndex, proxyBaseURL string) ([
 			if _, exists := links[key]; exists {
 				continue
 			}
-			l.href = pypiMemberHref(member, l, proxyBaseURL)
+			if l.href = pypiMemberHref(member, l, proxyBaseURL); l.href == "" {
+				continue
+			}
 			links[key] = l
 		}
 	}
@@ -88,8 +90,8 @@ func pypiIsProjectLink(href string) bool {
 
 // pypiMemberHref maps a member's file link onto that member's route. Relative
 // links resolve against the member page (local generated pages are repo-root
-// relative); absolute links under the member's BaseURL are routed through it,
-// and links to any other host are left alone.
+// relative); links under the member's BaseURL are routed through it, and links
+// anywhere else are left as absolute URLs. Unparseable links are dropped.
 func pypiMemberHref(member MemberIndex, l pypiLink, proxyBaseURL string) string {
 	if l.href == "" {
 		return ""
@@ -109,7 +111,7 @@ func pypiMemberHref(member MemberIndex, l pypiLink, proxyBaseURL string) string 
 
 	ref, err := url.Parse(l.href)
 	if err != nil {
-		return l.href
+		return ""
 	}
 	if ref.IsAbs() || ref.Host != "" {
 		if strings.HasPrefix(l.href, memberRoot) {
@@ -122,12 +124,25 @@ func pypiMemberHref(member MemberIndex, l pypiLink, proxyBaseURL string) string 
 		return l.href
 	}
 
+	var baseURL *url.URL
+	basePath := ""
 	page := "/"
 	if member.RepoType != models.RepoTypeLocal {
-		page += strings.TrimLeft(member.Path, "/")
+		if u, err := url.Parse(member.BaseURL); err == nil && u.Host != "" {
+			baseURL = u
+			basePath = strings.TrimRight(u.Path, "/")
+		}
+		page = basePath + "/" + strings.TrimLeft(member.Path, "/")
 	}
 	resolved := (&url.URL{Path: page}).ResolveReference(ref)
-	out := memberRoot + strings.TrimLeft(resolved.EscapedPath(), "/")
+	rel := resolved.EscapedPath()
+	if basePath != "" {
+		if !strings.HasPrefix(resolved.Path, basePath+"/") {
+			return (&url.URL{Scheme: baseURL.Scheme, Host: baseURL.Host}).ResolveReference(resolved).String()
+		}
+		rel = strings.TrimPrefix(rel, strings.TrimRight(baseURL.EscapedPath(), "/"))
+	}
+	out := memberRoot + strings.TrimLeft(rel, "/")
 	if resolved.RawQuery != "" {
 		out += "?" + resolved.RawQuery
 	}
@@ -179,6 +194,7 @@ type pypiJSONPage struct {
 		DistInfoMetadata     json.RawMessage   `json:"dist-info-metadata"`
 		DataDistInfoMetadata json.RawMessage   `json:"data-dist-info-metadata"`
 		Yanked               json.RawMessage   `json:"yanked"`
+		GPGSig               *bool             `json:"gpg-sig"`
 	} `json:"files"`
 }
 
@@ -195,8 +211,8 @@ func parsePyPIJSON(body []byte) []pypiLink {
 	for _, f := range page.Files {
 		href := f.URL
 		if !strings.Contains(href, "#") {
-			if h, ok := f.Hashes["sha256"]; ok {
-				href += "#sha256=" + h
+			if alg, h, ok := pypiPreferredHash(f.Hashes); ok {
+				href += "#" + alg + "=" + h
 			}
 		}
 		var attrs strings.Builder
@@ -216,9 +232,27 @@ func parsePyPIJSON(body []byte) []pypiLink {
 		if v, ok := pypiYankedAttr(f.Yanked); ok {
 			fmt.Fprintf(&attrs, ` data-yanked="%s"`, html.EscapeString(v))
 		}
+		if f.GPGSig != nil {
+			fmt.Fprintf(&attrs, ` data-gpg-sig="%t"`, *f.GPGSig)
+		}
 		out = append(out, pypiLink{href: href, attrs: attrs.String(), text: html.EscapeString(f.Filename)})
 	}
 	return out
+}
+
+func pypiPreferredHash(hashes map[string]string) (string, string, bool) {
+	if h, ok := hashes["sha256"]; ok {
+		return "sha256", h, true
+	}
+	algs := make([]string, 0, len(hashes))
+	for alg := range hashes {
+		algs = append(algs, alg)
+	}
+	if len(algs) == 0 {
+		return "", "", false
+	}
+	sort.Strings(algs)
+	return algs[0], hashes[algs[0]], true
 }
 
 func pypiJSONAbsent(raw json.RawMessage) bool {

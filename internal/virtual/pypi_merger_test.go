@@ -116,6 +116,7 @@ func TestPyPIMerger_FileLinks(t *testing.T) {
 	local := virtual.MemberIndex{
 		RemoteName: "pypi-internal",
 		RepoType:   models.RepoTypeLocal,
+		Path:       "simple/requests/",
 		Body: []byte(`<!DOCTYPE html>
 <html><body>
 <a href="requests/requests-9.0.0-py3-none-any.whl#sha256=beef">requests-9.0.0-py3-none-any.whl</a>
@@ -138,6 +139,20 @@ func TestPyPIMerger_FileLinks(t *testing.T) {
 	}
 	if strings.Contains(body, "/https://") || strings.Contains(body, "files.pythonhosted.org") {
 		t.Errorf("upstream file host leaked into merged index:\n%s", body)
+	}
+
+	localRoot := virtual.MemberIndex{
+		RemoteName: "pypi-internal",
+		RepoType:   models.RepoTypeLocal,
+		Path:       "simple/",
+		Body:       []byte(`<a href="Requests/">Requests</a>`),
+	}
+	out, err = m.MergeIndexes([]virtual.MemberIndex{localRoot}, "https://aa.example.com/")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if want := `<a href="requests/">Requests</a>`; !strings.Contains(string(out), want) {
+		t.Errorf("missing %s in:\n%s", want, out)
 	}
 }
 
@@ -226,6 +241,31 @@ func TestPyPIMerger_HTMLFileHrefs(t *testing.T) {
 			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/ab/x-1.whl#sha256=ab">x-1.whl</a>`,
 		},
 		{
+			name:   "root-relative outside path-prefixed base url left absolute",
+			member: remote("https://nexus.example.com/repository/pypi", `<a href="/packages/x-1.whl#sha256=ab">x-1.whl</a>`),
+			want:   `<a href="https://nexus.example.com/packages/x-1.whl#sha256=ab">x-1.whl</a>`,
+		},
+		{
+			name:   "parent-relative escaping path-prefixed base url left absolute",
+			member: remote("https://nexus.example.com/repository/pypi", `<a href="../../../other/x-1.whl">x-1.whl</a>`),
+			want:   `<a href="https://nexus.example.com/repository/other/x-1.whl">x-1.whl</a>`,
+		},
+		{
+			name:   "parent-relative within path-prefixed base url",
+			member: remote("https://nexus.example.com/repository/pypi", `<a href="../../packages/x-1.whl">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl">x-1.whl</a>`,
+		},
+		{
+			name:   "data-href ignored",
+			member: remote("https://devpi.example.com", `<a data-href="/wrong" href="/packages/x-1.whl">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl" data-href="/wrong">x-1.whl</a>`,
+		},
+		{
+			name:   "unparseable href dropped",
+			member: remote("https://devpi.example.com", `<a href="%zz">bad.whl</a><a href="/packages/x-1.whl">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl">x-1.whl</a>`,
+		},
+		{
 			name:   "single-quoted href",
 			member: remote("https://devpi.example.com", `<a href='/packages/x-1.whl'>x-1.whl</a>`),
 			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl">x-1.whl</a>`,
@@ -250,6 +290,9 @@ func TestPyPIMerger_HTMLFileHrefs(t *testing.T) {
 			if !strings.Contains(string(out), tc.want) {
 				t.Errorf("missing %s\nin:\n%s", tc.want, out)
 			}
+			if strings.Contains(string(out), "bad.whl") {
+				t.Errorf("unparseable link kept:\n%s", out)
+			}
 		})
 	}
 }
@@ -268,6 +311,9 @@ func TestPyPIMerger_JSONFileAttrs(t *testing.T) {
 		{"core-metadata false", `"core-metadata":false`, ``},
 		{"requires-python null", `"requires-python":null`, ``},
 		{"requires-python empty", `"requires-python":""`, ``},
+		{"gpg-sig true", `"gpg-sig":true`, ` data-gpg-sig="true"`},
+		{"gpg-sig false", `"gpg-sig":false`, ` data-gpg-sig="false"`},
+		{"gpg-sig null", `"gpg-sig":null`, ``},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -282,6 +328,36 @@ func TestPyPIMerger_JSONFileAttrs(t *testing.T) {
 			}
 			if want := `<a href="` + href + `"` + tc.want + `>x-1.whl</a>`; !strings.Contains(string(out), want) {
 				t.Errorf("missing %s\nin:\n%s", want, out)
+			}
+		})
+	}
+}
+
+func TestPyPIMerger_JSONFileURLs(t *testing.T) {
+	cases := []struct {
+		name string
+		file string
+		want string
+	}{
+		{"relative url", `"url":"../../packages/x-1.whl","hashes":{"sha256":"ab"}`, `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl#sha256=ab">x-1.whl</a>`},
+		{"sha512 only", `"url":"/packages/x-1.whl","hashes":{"sha512":"cd"}`, `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl#sha512=cd">x-1.whl</a>`},
+		{"sha256 preferred", `"url":"/packages/x-1.whl","hashes":{"md5":"ee","sha256":"ab","sha512":"cd"}`, `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl#sha256=ab">x-1.whl</a>`},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			member := virtual.MemberIndex{
+				RemoteName: "up",
+				RepoType:   models.RepoTypeRemote,
+				BaseURL:    "https://devpi.example.com",
+				Path:       "simple/x/",
+				Body:       []byte(`{"meta":{"api-version":"1.1"},"files":[{"filename":"x-1.whl",` + tc.file + `}]}`),
+			}
+			out, err := (&virtual.PyPIMerger{}).MergeIndexes([]virtual.MemberIndex{member}, "https://aa.example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Errorf("missing %s\nin:\n%s", tc.want, out)
 			}
 		})
 	}

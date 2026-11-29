@@ -263,4 +263,18 @@ func withRemote(t *testing.T, name string, pkgType models.PackageType, baseURL s
 	return name
 }
 
+func withVirtual(t *testing.T, name string, pkgType models.PackageType, members ...string) {
+	t.Helper()
+	body, _ := json.Marshal(map[string]any{"name": name, "package_type": pkgType, "members": members})
+	resp, err := http.Post(apiURL("/api/v2/virtuals"), "application/json", bytes.NewReader(body))
+	if err != nil {
+		t.Fatalf("create virtual %s: %v", name, err)
+	}
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated {
+		t.Fatalf("create virtual %s: status %d", name, resp.StatusCode)
+	}
+	t.Cleanup(func() { deleteRequest(t, apiURL("/api/v2/virtuals/"+name)) })
+}
+
 func re(s string) *regexp.Regexp { return regexp.MustCompile(s) }

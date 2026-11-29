@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"golang.org/x/mod/module"
+	"golang.org/x/mod/semver"
 
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/pkg/models"
@@ -31,7 +32,7 @@ const (
 	SumDBPassthrough
 )
 
-var sumdbTile = regexp.MustCompile(`^tile/\d+/(?:data|\d+)/(?:x\d{3}/)*\d{3}(\.p/\d+)?$`)
+var sumdbTile = regexp.MustCompile(`^tile/8/(?:data|\d+)/(?:x\d{3}/)*\d{3}(\.p/\d+)?$`)
 
 // ParseSumDB classifies a goproxy path under sumdb/; SumDBNone means the path
 // is not a sumdb request at all.
@@ -71,8 +72,8 @@ func validLookup(rest string) bool {
 	if _, err := module.UnescapePath(mod); err != nil {
 		return false
 	}
-	_, err := module.UnescapeVersion(ver)
-	return err == nil && ver != ""
+	v, err := module.UnescapeVersion(ver)
+	return err == nil && semver.IsValid(v) && module.CanonicalVersion(v) == v
 }
 
 // SumDBRemote derives the remote used for sumdb fetches: it keeps the

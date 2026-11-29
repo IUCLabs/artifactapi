@@ -154,3 +154,34 @@ func TestGoSumDBVirtual(t *testing.T) {
 		t.Errorf("latest upstream hits = %d, want 1", up.count("/latest"))
 	}
 }
+
+func TestGoSumDBVirtualMemberLookupError(t *testing.T) {
+	h, _, remote, up := sumdbTestServer(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/sumdb/sum.golang.org/latest", nil)
+	rec := httptest.NewRecorder()
+	virt := models.Virtual{Name: "v", PackageType: models.PackageGoProxy, Members: []string{remote}}
+	if !h.serveVirtualGoSumDB(rec, req, virt, "sumdb/sum.golang.org/latest") {
+		t.Fatal("sumdb path not handled")
+	}
+	if rec.Code != http.StatusBadGateway {
+		t.Fatalf("member lookup error = %d, want 502", rec.Code)
+	}
+	if up.count("/latest") != 0 {
+		t.Error("upstream reached despite member lookup error")
+	}
+}
+
+func TestGoSumDBVirtualNoRemoteMember(t *testing.T) {
+	h, srvURL, _, _ := sumdbTestServer(t)
+	name := fmt.Sprintf("go-virt-nr-%d", time.Now().UnixNano())
+	if err := h.db.CreateVirtual(context.Background(), &models.Virtual{
+		Name: name, PackageType: models.PackageGoProxy, Members: []string{npmRepo(t, h, models.PackageGoProxy)},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if code, _ := npmDo(t, http.MethodGet, srvURL+"/api/v1/virtual/"+name+"/sumdb/sum.golang.org/latest", ""); code != http.StatusNotFound {
+		t.Fatalf("virtual without remote member = %d, want 404", code)
+	}
+}

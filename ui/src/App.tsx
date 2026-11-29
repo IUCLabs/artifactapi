@@ -1,4 +1,6 @@
+import { useEffect, useState } from 'react';
 import { Routes, Route, NavLink } from 'react-router-dom';
+import { api } from './api/client';
 import { Dashboard } from './pages/Dashboard';
 import { Remotes } from './pages/Remotes';
 import { RemoteDetail } from './pages/RemoteDetail';
@@ -11,6 +13,12 @@ import { GitHubApps, GitHubAppManifestCallback, GitHubAppManifestInstalled } fro
 import './App.css';
 
 export function App() {
+  const [version, setVersion] = useState('');
+
+  useEffect(() => {
+    api.version().then((v) => setVersion(v.version), () => setVersion(''));
+  }, []);
+
   return (
     <div className="app">
       <nav className="sidebar">
@@ -27,7 +35,7 @@ export function App() {
           <NavLink to="/probe">Test Remote</NavLink>
         </div>
         <div className="sidebar-footer">
-          <span className="version">v3.0-dev</span>
+          <span className="version">{version}</span>
         </div>
       </nav>
       <main className="content">

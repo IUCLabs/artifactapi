@@ -12,6 +12,8 @@ import (
 
 	"github.com/IUCLabs/artifactapi/internal/cache"
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/keycrypt"
+	"github.com/IUCLabs/artifactapi/internal/keycrypt/keycrypttest"
 	"github.com/IUCLabs/artifactapi/internal/testsupport"
 )
 
@@ -91,6 +93,63 @@ func TestHealthS3State(t *testing.T) {
 		body := healthJSON(t, NewHealthHandler(db, broken, nil))
 		if body["s3"] != "unknown" || body["status"] != "ok" {
 			t.Errorf("s3=%q status=%q, want unknown/ok", body["s3"], body["status"])
+		}
+	})
+}
+
+func TestHealthVault(t *testing.T) {
+	if testDSN == "" {
+		t.Skip("Docker unavailable")
+	}
+	ctx := context.Background()
+	url, terminate, err := testsupport.StartRedis(ctx)
+	if err != nil {
+		t.Skipf("redis unavailable: %v", err)
+	}
+	t.Cleanup(terminate)
+	db, err := database.New(testDSN)
+	if err != nil {
+		t.Fatalf("new db: %v", err)
+	}
+	t.Cleanup(db.Close)
+	rc, err := cache.NewRedis(url)
+	if err != nil {
+		t.Fatalf("new redis: %v", err)
+	}
+	t.Cleanup(func() { _ = rc.Close() })
+	if err := rc.SetStoreHealth(ctx, true, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+
+	t.Run("absent without transit", func(t *testing.T) {
+		body := healthJSON(t, NewHealthHandler(db, rc, nil))
+		if _, ok := body["vault"]; ok {
+			t.Errorf("vault = %q, want absent", body["vault"])
+		}
+	})
+
+	v := keycrypttest.NewVault(t)
+	keys, err := keycrypt.New(ctx, keycrypt.Config{Mode: keycrypt.ModeTransit, Vault: v.Config()})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Run("transit ok", func(t *testing.T) {
+		h := NewHealthHandler(db, rc, nil).WithVault(keycrypt.NewHealth(keys, time.Minute, time.Second))
+		body := healthJSON(t, h)
+		if body["vault"] != "ok" || body["status"] != "ok" {
+			t.Errorf("vault=%q status=%q, want ok/ok", body["vault"], body["status"])
+		}
+	})
+	t.Run("probe fails", func(t *testing.T) {
+		v.Set(func(v *keycrypttest.Vault) { v.FailEncrypt = true })
+		t.Cleanup(func() { v.Set(func(v *keycrypttest.Vault) { v.FailEncrypt = false }) })
+		h := NewHealthHandler(db, rc, nil).WithVault(keycrypt.NewHealth(keys, time.Minute, time.Second))
+		body := healthJSON(t, h)
+		if body["vault"] != "error" || body["status"] != "degraded" {
+			t.Errorf("vault=%q status=%q, want error/degraded", body["vault"], body["status"])
+		}
+		if body["s3"] != "ok" || body["postgres"] != "ok" {
+			t.Errorf("s3=%q postgres=%q, want ok", body["s3"], body["postgres"])
 		}
 	})
 }

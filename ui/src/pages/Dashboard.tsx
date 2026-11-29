@@ -69,6 +69,11 @@ export function Dashboard() {
           <Badge variant={health.s3 === 'ok' ? 'green' : health.s3 === 'unknown' ? 'yellow' : 'red'}>
             s3: {health.s3}
           </Badge>
+          {health.vault && (
+            <Badge variant={health.vault === 'ok' ? 'green' : 'red'}>
+              vault: {health.vault}
+            </Badge>
+          )}
         </div>
       )}
 

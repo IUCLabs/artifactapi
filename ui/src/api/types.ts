@@ -81,11 +81,17 @@ export interface BandwidthStatRow {
   requests: number;
 }
 
+export interface VersionInfo {
+  name: string;
+  version: string;
+}
+
 export interface HealthStatus {
   status: string;
   postgres: string;
   redis: string;
   s3: 'ok' | 'error' | 'unknown';
+  vault?: 'ok' | 'error';
 }
 
 export interface ProbeResult {

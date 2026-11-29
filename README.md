@@ -326,6 +326,8 @@ additive and idempotent for the same reason; a test enforces it.
 
 Cache results and served bytes cover proxied fetches (`GET`), including those a virtual repo makes on a client's behalf. `get` S3 latency is the time to object metadata; not-found is a miss, not an error. GitHub syncer scans count under `syncer` `github_rpm`, `github_deb` or `github_alpine`, and their GitHub calls also count as upstream requests of the remote. `stored_*` gauges are refreshed from the database every 5 minutes, never per scrape. Redis errors exclude nil replies.
 
+A Grafana dashboard lives at [`dashboards/artifactapi.json`](dashboards/artifactapi.json). It expects these series in a Prometheus-compatible datasource, scraped from `METRICS_ADDR`, and filters by `namespace`, `job`, `pod`, `remote` and `package_type`.
+
 ## Environment Variables
 
 | Variable | Default | Description |

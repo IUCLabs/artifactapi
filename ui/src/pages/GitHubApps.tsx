@@ -139,7 +139,7 @@ export function GitHubApps() {
           <div className="gha-help">
             artifactapi name for this app, referenced by remotes and Terraform (<code>github_app = "&lt;name&gt;"</code>).
             Letters, digits, <code>.</code> <code>_</code> <code>-</code>, starting with a letter or digit, up to 128
-            characters; lowercase recommended, e.g. <code>ci</code>.
+            characters; <code>manifest</code> is reserved.
           </div>
         </div>
         <div className="gha-row">
@@ -148,7 +148,8 @@ export function GitHubApps() {
             placeholder={`artifactapi-${name.trim() || '<name>'} (must be unique on GitHub)`}
             value={ghName} onChange={e => setGhName(e.target.value)} />
           <div className="gha-help">
-            Display name created on GitHub; must be unique across all of GitHub, up to 34 characters. Blank
+            Display name created on GitHub; must be unique across all of GitHub, up to 34 characters, no control
+            characters. Blank
             uses <code>artifactapi-&lt;name&gt;</code>, truncated to 34 characters.
           </div>
         </div>
@@ -158,6 +159,7 @@ export function GitHubApps() {
             value={owner} onChange={e => setOwner(e.target.value)} />
           <div className="gha-help">
             GitHub organization login that will own the app; leave blank to create it under your personal account.
+            Letters, digits and hyphens, starting with a letter or digit, up to 39 characters.
           </div>
         </div>
         <div className="gha-row">

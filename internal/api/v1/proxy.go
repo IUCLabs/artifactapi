@@ -18,6 +18,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/api/requrl"
 	v2 "github.com/IUCLabs/artifactapi/internal/api/v2"
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/ansible"
 	"github.com/IUCLabs/artifactapi/internal/proxy"
@@ -150,7 +151,9 @@ func (h *ProxyHandler) serveFetch(w http.ResponseWriter, r *http.Request, remote
 		w.Header().Set("X-Artifact-Size", fmt.Sprintf("%d", result.Size))
 	}
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(w, body); err != nil {
+	n, err := io.Copy(w, body)
+	metrics.ObserveServed(remote.Name, string(remote.PackageType), result.Mutability, result.Source, n, err)
+	if err != nil {
 		slog.Debug("response copy aborted", "path", r.URL.Path, "error", err)
 	}
 }

@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -291,9 +292,14 @@ func (s *Server) newHTTPServer() *http.Server {
 }
 
 func (s *Server) Run(ctx context.Context) error {
-	if err := s.startBackground(ctx); err != nil {
+	ctx, cancel := context.WithCancel(ctx)
+	wait, err := s.startBackground(ctx)
+	if err != nil {
+		cancel()
 		return err
 	}
+	defer wait()
+	defer cancel()
 
 	httpServer := s.newHTTPServer()
 
@@ -313,9 +319,14 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
-	if err := s.startBackground(ctx); err != nil {
+	ctx, cancel := context.WithCancel(ctx)
+	wait, err := s.startBackground(ctx)
+	if err != nil {
+		cancel()
 		return err
 	}
+	defer wait()
+	defer cancel()
 
 	httpServer := s.newHTTPServer()
 
@@ -333,32 +344,63 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 	return nil
 }
 
-func (s *Server) startBackground(ctx context.Context) error {
+// startBackground starts the metrics listener and background loops; the
+// returned func waits for the metrics server to finish shutting down.
+func (s *Server) startBackground(ctx context.Context) (func(), error) {
+	var wg sync.WaitGroup
 	if s.cfg.MetricsAddr != "" {
 		ln, err := net.Listen("tcp", s.cfg.MetricsAddr)
 		if err != nil {
-			return fmt.Errorf("metrics listener: %w", err)
+			return nil, fmt.Errorf("metrics listener: %w", err)
 		}
 		slog.Info("starting metrics server", "addr", ln.Addr().String())
+		wg.Add(1)
 		go func() {
+			defer wg.Done()
 			if err := metrics.Serve(ctx, ln); err != nil {
 				slog.Error("metrics server failed", "error", err)
 			}
 		}()
 	}
-	if err := metrics.Registry.Register(metrics.NewPoolCollector(s.db.Pool.Stat)); err != nil {
-		slog.Debug("db pool collector already registered", "error", err)
+	if err := metrics.RegisterPool(s.db.Pool.Stat); err != nil {
+		return nil, fmt.Errorf("db pool collector: %w", err)
 	}
-	go metrics.RunStorageRefresh(ctx, storageMetricsInterval, s.remoteStorage)
+	go metrics.RunRefresh(ctx, metricsRefreshInterval, s.refreshMetrics)
 	go s.gc.Run(ctx)
 	go s.syncer.Run(ctx)
 	go s.debSyncer.Run(ctx)
 	go s.alpineSyncer.Run(ctx)
 	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
-	return nil
+	return wg.Wait, nil
 }
 
-const storageMetricsInterval = 5 * time.Minute
+const metricsRefreshInterval = 5 * time.Minute
+
+// refreshMetrics reloads per-remote storage gauges and drops series and
+// upstream clients of remotes that are no longer configured.
+func (s *Server) refreshMetrics(ctx context.Context) error {
+	known := metrics.KnownRemotes()
+	remotes, err := s.db.ListRemotes(ctx)
+	if err != nil {
+		return err
+	}
+	configured := make(map[string]bool, len(remotes))
+	for _, r := range remotes {
+		configured[r.Name] = true
+	}
+	proxy.PruneRemoteClients(configured)
+	for _, name := range known {
+		if !configured[name] {
+			metrics.ForgetRemote(name)
+		}
+	}
+	rows, err := s.remoteStorage(ctx)
+	if err != nil {
+		return err
+	}
+	metrics.SetStorage(rows)
+	return nil
+}
 
 func (s *Server) remoteStorage(ctx context.Context) ([]metrics.RemoteStorage, error) {
 	rows, err := s.db.GetRemoteStorage(ctx)

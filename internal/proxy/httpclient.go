@@ -95,3 +95,23 @@ func clientForRemote(remote models.Remote) *http.Client {
 	c, _ := remoteClients.LoadOrStore(key, &http.Client{Transport: &metrics.Transport{Base: base.Transport, Remote: remote.Name}})
 	return c.(*http.Client)
 }
+
+// PruneRemoteClients drops the cached clients of remotes not in keep.
+func PruneRemoteClients(keep map[string]bool) {
+	remoteClients.Range(func(k, _ any) bool {
+		if !keep[k.(remoteClientKey).remote] {
+			remoteClients.Delete(k)
+		}
+		return true
+	})
+}
+
+// ForgetRemoteClients drops the cached clients of remote name.
+func ForgetRemoteClients(name string) {
+	remoteClients.Range(func(k, _ any) bool {
+		if k.(remoteClientKey).remote == name {
+			remoteClients.Delete(k)
+		}
+		return true
+	})
+}

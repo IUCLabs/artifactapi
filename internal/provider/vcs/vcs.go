@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/generic"
 	"github.com/IUCLabs/artifactapi/internal/proxy"
@@ -276,7 +277,9 @@ func (p *Provider) lookup(ctx context.Context, remote models.Remote, ref target)
 	if github {
 		req.Header.Set("Accept", "application/vnd.github+json")
 	}
+	start := time.Now()
 	resp, err := p.client.Do(req)
+	metrics.ObserveUpstream(remote.Name, start, resp, err)
 	if err != nil {
 		return "", err
 	}

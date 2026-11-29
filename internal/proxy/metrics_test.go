@@ -12,7 +12,7 @@ import (
 )
 
 func cacheCount(remote, result string) float64 {
-	return testutil.ToFloat64(metrics.CacheResults.WithLabelValues(remote, string(models.PackageGeneric), result))
+	return testutil.ToFloat64(metrics.CacheResults.WithLabelValues(remote, string(models.PackageGeneric), "immutable", result))
 }
 
 func TestFetchCountsCacheMissThenHit(t *testing.T) {
@@ -33,13 +33,6 @@ func TestFetchCountsCacheMissThenHit(t *testing.T) {
 	}
 	if got := cacheCount(r.Name, cacheHit); got != 1 {
 		t.Errorf("hit = %v, want 1", got)
-	}
-	size := float64(len("immutable blob"))
-	if got := testutil.ToFloat64(metrics.ServedBytes.WithLabelValues(r.Name, "upstream")); got != size {
-		t.Errorf("upstream bytes = %v, want %v", got, size)
-	}
-	if got := testutil.ToFloat64(metrics.ServedBytes.WithLabelValues(r.Name, "cache")); got != size {
-		t.Errorf("cache bytes = %v, want %v", got, size)
 	}
 	if got := testutil.ToFloat64(metrics.UpstreamRequests.WithLabelValues(r.Name, "2xx")); got != 1 {
 		t.Errorf("upstream 2xx = %v, want 1", got)
@@ -67,6 +60,75 @@ func TestFetchCountsDeniedAndErrors(t *testing.T) {
 	}
 	if got := testutil.ToFloat64(metrics.UpstreamRequests.WithLabelValues(r.Name, "404")); got != 1 {
 		t.Errorf("upstream 404 = %v, want 1", got)
+	}
+}
+
+func TestFetchLabelsMutability(t *testing.T) {
+	requireStack(t)
+	ctx := context.Background()
+	r := genericRemote("met-mutable")
+	r.MutablePatterns = []string{`^blob\.bin$`}
+	r = seed(t, r)
+	res, err := testEngine.Fetch(ctx, r, "blob.bin", prov(t, models.PackageGeneric))
+	if err != nil {
+		t.Fatal(err)
+	}
+	readAll(t, res)
+	if res.Mutability != "mutable" {
+		t.Errorf("result mutability = %q, want mutable", res.Mutability)
+	}
+	if got := testutil.ToFloat64(metrics.CacheResults.WithLabelValues(r.Name, string(models.PackageGeneric), "mutable", cacheMiss)); got != 1 {
+		t.Errorf("mutable miss = %v, want 1", got)
+	}
+	if got := cacheCount(r.Name, cacheMiss); got != 0 {
+		t.Errorf("immutable miss = %v, want 0", got)
+	}
+
+	denied := genericRemote("met-deny-mut")
+	denied.Blocklist = []string{`^pkg$`}
+	_, _ = testEngine.Fetch(ctx, denied, "pkg", prov(t, models.PackageNPM))
+	if got := testutil.ToFloat64(metrics.CacheResults.WithLabelValues(denied.Name, string(models.PackageGeneric), "mutable", cacheDenied)); got != 1 {
+		t.Errorf("denied npm metadata = %v mutable, want 1", got)
+	}
+}
+
+func TestFetchCountsCanceled(t *testing.T) {
+	requireStack(t)
+	r := seed(t, genericRemote("met-cancel"))
+	ctx, cancel := context.WithCancel(context.Background())
+	cancel()
+	if _, err := testEngine.Fetch(ctx, r, "blob.bin", prov(t, models.PackageGeneric)); err == nil {
+		t.Fatal("expected canceled fetch to fail")
+	}
+	if got := cacheCount(r.Name, cacheCanceled); got != 1 {
+		t.Errorf("canceled = %v, want 1", got)
+	}
+	if got := cacheCount(r.Name, cacheError); got != 0 {
+		t.Errorf("error = %v, want 0", got)
+	}
+}
+
+func TestPruneRemoteClients(t *testing.T) {
+	a := clientForRemote(models.Remote{Name: "prune-a"})
+	clientForRemote(models.Remote{Name: "prune-b"})
+	PruneRemoteClients(map[string]bool{"prune-a": true})
+	ForgetRemoteClients("prune-c")
+	var names []string
+	remoteClients.Range(func(k, _ any) bool {
+		if n := k.(remoteClientKey).remote; n == "prune-a" || n == "prune-b" {
+			names = append(names, n)
+		}
+		return true
+	})
+	if len(names) != 1 || names[0] != "prune-a" {
+		t.Errorf("clients left = %v, want [prune-a]", names)
+	}
+	if clientForRemote(models.Remote{Name: "prune-a"}) != a {
+		t.Error("kept client was rebuilt")
+	}
+	ForgetRemoteClients("prune-a")
+	if clientForRemote(models.Remote{Name: "prune-a"}) == a {
+		t.Error("forgotten client was reused")
 	}
 }
 

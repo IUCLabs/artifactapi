@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"log/slog"
+	"sync"
 	"time"
 
 	"github.com/jackc/pgx/v5/pgxpool"
@@ -56,6 +57,13 @@ func (c *poolCollector) Collect(ch chan<- prometheus.Metric) {
 	ch <- prometheus.MustNewConstMetric(c.empty, k, float64(s.EmptyAcquireCount()))
 }
 
+// RegisterPool exposes stat on Registry, replacing any pool registered earlier.
+func RegisterPool(stat func() *pgxpool.Stat) error {
+	c := NewPoolCollector(stat)
+	Registry.Unregister(c)
+	return Registry.Register(c)
+}
+
 // RemoteStorage is one remote's cached object count and size.
 type RemoteStorage struct {
 	Remote  string
@@ -63,30 +71,42 @@ type RemoteStorage struct {
 	Bytes   int64
 }
 
-// SetStorage replaces the per-remote storage gauges, dropping remotes that are gone.
+var (
+	storedMu      sync.Mutex
+	storedRemotes = map[string]bool{}
+)
+
+// SetStorage replaces the per-remote storage gauges, dropping remotes that are
+// gone. Live series are updated in place so a scrape never sees them missing.
 func SetStorage(rows []RemoteStorage) {
-	StoredObjects.Reset()
-	StoredBytes.Reset()
+	storedMu.Lock()
+	defer storedMu.Unlock()
+	next := make(map[string]bool, len(rows))
 	for _, r := range rows {
+		next[r.Remote] = true
 		StoredObjects.WithLabelValues(r.Remote).Set(float64(r.Objects))
 		StoredBytes.WithLabelValues(r.Remote).Set(float64(r.Bytes))
 	}
+	for name := range storedRemotes {
+		if !next[name] {
+			StoredObjects.DeleteLabelValues(name)
+			StoredBytes.DeleteLabelValues(name)
+		}
+	}
+	storedRemotes = next
 }
 
-// RunStorageRefresh loads per-remote storage totals now and every interval
-// until ctx ends, so scrapes never hit the database.
-func RunStorageRefresh(ctx context.Context, interval time.Duration, load func(context.Context) ([]RemoteStorage, error)) {
-	refresh := func() {
-		lctx, cancel := context.WithTimeout(ctx, time.Minute)
+// RunRefresh calls refresh now and every interval until ctx ends, so scrapes
+// never hit the database.
+func RunRefresh(ctx context.Context, interval time.Duration, refresh func(context.Context) error) {
+	run := func() {
+		rctx, cancel := context.WithTimeout(ctx, time.Minute)
 		defer cancel()
-		rows, err := load(lctx)
-		if err != nil {
-			slog.Warn("storage metrics refresh failed", "error", err)
-			return
+		if err := refresh(rctx); err != nil {
+			slog.Warn("metrics refresh failed", "error", err)
 		}
-		SetStorage(rows)
 	}
-	refresh()
+	run()
 	t := time.NewTicker(interval)
 	defer t.Stop()
 	for {
@@ -94,7 +114,7 @@ func RunStorageRefresh(ctx context.Context, interval time.Duration, load func(co
 		case <-ctx.Done():
 			return
 		case <-t.C:
-			refresh()
+			run()
 		}
 	}
 }

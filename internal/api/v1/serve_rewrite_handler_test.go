@@ -10,6 +10,9 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -49,6 +52,10 @@ func TestHelmIndexRewrittenAtServe(t *testing.T) {
 	repo := remoteRepo(t, h, models.PackageHelm, upstream.URL, "")
 
 	body := servedGet(t, h, "/remote/"+repo+"/index.yaml").Body.String()
+	served := testutil.ToFloat64(metrics.ServedBytes.WithLabelValues(repo, string(models.PackageHelm), "mutable", "upstream"))
+	if served != float64(len(body)) {
+		t.Errorf("served bytes = %v, want rewritten body length %d", served, len(body))
+	}
 	if want := "- https://aa.example/api/v1/remote/" + repo + "/charts/demo-1.0.0.tgz"; !strings.Contains(body, want) {
 		t.Errorf("index.yaml missing %q:\n%s", want, body)
 	}

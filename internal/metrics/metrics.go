@@ -44,12 +44,17 @@ var (
 
 	CacheResults = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "cache_results_total",
-		Help: "Proxy fetch outcomes: hit, coalesced, revalidated, stale, miss, denied, error.",
-	}, []string{"remote", "package_type", "result"})
+		Help: "Proxy fetch outcomes by remote, package type and mutability: hit, coalesced, revalidated, stale, miss, denied, canceled, error.",
+	}, []string{"remote", "package_type", "mutability", "result"})
 	ServedBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "served_bytes_total",
-		Help: "Proxied artifact bytes streamed to clients, by source (cache or upstream).",
-	}, []string{"remote", "source"})
+		Help: "Remote proxy response body bytes written to clients after any serve-time rewrite, by source (cache or upstream).",
+	}, []string{"remote", "package_type", "mutability", "source"})
+	ArtifactSize = prometheus.NewHistogramVec(prometheus.HistogramOpts{
+		Namespace: ns, Name: "artifact_size_bytes",
+		Help:    "Body bytes of each completed remote proxy response, after any serve-time rewrite.",
+		Buckets: []float64{1 << 10, 16 << 10, 256 << 10, 1 << 20, 4 << 20, 16 << 20, 64 << 20, 256 << 20, 1 << 30, 4 << 30, 16 << 30},
+	}, []string{"package_type", "mutability", "source"})
 
 	UpstreamRequests = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "upstream_requests_total",
@@ -102,7 +107,7 @@ var (
 	}, []string{"remote"})
 	StoredBytes = prometheus.NewGaugeVec(prometheus.GaugeOpts{
 		Namespace: ns, Name: "stored_bytes",
-		Help: "Cached artifact bytes per remote, refreshed periodically from the database.",
+		Help: "Bytes of the distinct blobs a remote's cached artifacts reference (a blob shared across remotes counts under each), refreshed periodically from the database.",
 	}, []string{"remote"})
 
 	RedisErrors = prometheus.NewCounterVec(prometheus.CounterOpts{
@@ -143,7 +148,7 @@ func init() {
 		collectors.NewGoCollector(),
 		collectors.NewProcessCollector(collectors.ProcessCollectorOpts{}),
 		HTTPRequests, HTTPDuration, HTTPResponseBytes, HTTPInFlight,
-		CacheResults, ServedBytes,
+		CacheResults, ServedBytes, ArtifactSize,
 		UpstreamRequests, UpstreamDuration, UpstreamErrors,
 		GitHubRateLimitRemaining, SyncScans, SyncDuration, SyncLastSuccess, GitHubTokenMints,
 		S3Duration, S3Errors, StoredObjects, StoredBytes,
@@ -151,6 +156,47 @@ func init() {
 		AuthAccepted, AuthRejected,
 		DockerManifestPushes, DockerBlobUploads,
 	)
+}
+
+// remoteVecs are the collectors labelled by remote.
+var remoteVecs = []interface {
+	DeletePartialMatch(prometheus.Labels) int
+}{
+	CacheResults, ServedBytes,
+	UpstreamRequests, UpstreamDuration, UpstreamErrors,
+	SyncScans, SyncLastSuccess,
+	StoredObjects, StoredBytes,
+	DockerManifestPushes, DockerBlobUploads,
+}
+
+// ForgetRemote drops every series labelled with remote name.
+func ForgetRemote(name string) {
+	storedMu.Lock()
+	delete(storedRemotes, name)
+	storedMu.Unlock()
+	for _, v := range remoteVecs {
+		v.DeletePartialMatch(prometheus.Labels{"remote": name})
+	}
+}
+
+// KnownRemotes lists the remote label values currently exposed.
+func KnownRemotes() []string {
+	families, _ := Registry.Gather()
+	seen := map[string]bool{}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() == "remote" {
+					seen[l.GetValue()] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	return out
 }
 
 // Handler serves the registry in the Prometheus exposition format.
@@ -221,6 +267,27 @@ func ObserveGitHubRateLimit(credential string, h http.Header) {
 	}
 	if n, err := strconv.ParseFloat(v, 64); err == nil {
 		GitHubRateLimitRemaining.WithLabelValues(credential).Set(n)
+	}
+}
+
+// Mutability labels a classification as mutable or immutable.
+func Mutability(mutable bool) string {
+	if mutable {
+		return "mutable"
+	}
+	return "immutable"
+}
+
+// ObserveServed counts n response bytes written to a client for remote and,
+// when the response completed (err nil), observes n as one artifact size. A
+// fetch source of "cache" stays cache and anything else is upstream.
+func ObserveServed(remote, packageType, mutability, source string, n int64, err error) {
+	if source != "cache" {
+		source = "upstream"
+	}
+	ServedBytes.WithLabelValues(remote, packageType, mutability, source).Add(float64(n))
+	if err == nil {
+		ArtifactSize.WithLabelValues(packageType, mutability, source).Observe(float64(n))
 	}
 }
 

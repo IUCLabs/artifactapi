@@ -47,18 +47,28 @@ func Middleware(next http.Handler) http.Handler {
 	})
 }
 
-// Serve exposes /metrics on ln until ctx ends.
+// Serve exposes /metrics on ln until ctx ends and returns once shutdown completes.
 func Serve(ctx context.Context, ln net.Listener) error {
 	mux := http.NewServeMux()
 	mux.Handle("/metrics", Handler())
 	srv := &http.Server{Handler: mux, ReadHeaderTimeout: 10 * time.Second}
+	stop := make(chan struct{})
+	shutdown := make(chan struct{})
 	go func() {
-		<-ctx.Done()
+		defer close(shutdown)
+		select {
+		case <-ctx.Done():
+		case <-stop:
+			return
+		}
 		sctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
 		defer cancel()
 		_ = srv.Shutdown(sctx)
 	}()
-	if err := srv.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err := srv.Serve(ln)
+	close(stop)
+	<-shutdown
+	if err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return err
 	}
 	return nil

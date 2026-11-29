@@ -775,7 +775,7 @@ func TestStoreDownServesUncached(t *testing.T) {
 	if n := blobHits.Load() - hits; n != 1 {
 		t.Errorf("upstream GETs for a store-down blob = %d, want 1", n)
 	}
-	spool := res.Reader.(*meteredReader).ReadCloser.(interface{ Name() string }).Name()
+	spool := res.Reader.(interface{ Name() string }).Name()
 	if body := readAll(t, res); res.Source != "remote" || res.Size != int64(len("immutable blob")) || body != "immutable blob" {
 		t.Errorf("blob: source=%s size=%d body=%q", res.Source, res.Size, body)
 	}

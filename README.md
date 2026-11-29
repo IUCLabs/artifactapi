@@ -293,8 +293,9 @@ additive and idempotent for the same reason; a test enforces it.
 | `artifactapi_http_request_duration_seconds` | histogram | `route`, `method` |
 | `artifactapi_http_response_bytes_total` | counter | `route` |
 | `artifactapi_http_requests_in_flight` | gauge | |
-| `artifactapi_cache_results_total` | counter | `remote`, `package_type`, `result` (`hit`, `coalesced`, `revalidated`, `stale`, `miss`, `denied`, `error`) |
-| `artifactapi_served_bytes_total` | counter | `remote`, `source` (`cache`, `upstream`) |
+| `artifactapi_cache_results_total` | counter | `remote`, `package_type`, `mutability` (`mutable`, `immutable`), `result` (`hit`, `coalesced`, `revalidated`, `stale`, `miss`, `denied`, `canceled`, `error`) |
+| `artifactapi_served_bytes_total` | counter | `remote`, `package_type`, `mutability`, `source` (`cache`, `upstream`) |
+| `artifactapi_artifact_size_bytes` | histogram | `package_type`, `mutability`, `source`; buckets 1KiB, 16KiB, 256KiB, 1MiB, 4MiB, 16MiB, 64MiB, 256MiB, 1GiB, 4GiB, 16GiB |
 | `artifactapi_upstream_requests_total` | counter | `remote`, `code` (`2xx`, `3xx`, `401`, `403`, `404`, `429`, `4xx`, `5xx`) |
 | `artifactapi_upstream_request_duration_seconds` | histogram | `remote` |
 | `artifactapi_upstream_errors_total` | counter | `remote`, `kind` (`timeout`, `dns`, `connection_refused`, `connection_reset`, `connection`, `tls`, `canceled`, `other`) |
@@ -324,7 +325,7 @@ additive and idempotent for the same reason; a test enforces it.
 | `artifactapi_docker_manifest_pushes_total` | counter | `remote` |
 | `artifactapi_docker_blob_uploads_total` | counter | `remote` |
 
-Cache results and served bytes cover proxied fetches (`GET`), including those a virtual repo makes on a client's behalf. `get` S3 latency is the time to object metadata; not-found is a miss, not an error. GitHub syncer scans count under `syncer` `github_rpm`, `github_deb` or `github_alpine`, and their GitHub calls also count as upstream requests of the remote. `stored_*` gauges are refreshed from the database every 5 minutes, never per scrape. Redis errors exclude nil replies.
+`package_type` is the remote's package type and `mutability` the path's cache classification (the one that picks its TTL). Cache results cover proxied fetches (`GET`), including those a virtual repo makes on a client's behalf; `canceled` is a fetch whose client went away. Served bytes count remote proxy response bodies as written to the client, after any serve-time rewrite; virtual responses count only under `http_response_bytes_total`. Artifact size observes the bytes written once per completed remote proxy response, so aborted transfers add to served bytes but not to the histogram. `get` S3 latency is the time to object metadata; not-found is a miss, not an error. GitHub syncer scans count under `syncer` `github_rpm`, `github_deb` or `github_alpine`, and their GitHub calls also count as upstream requests of the remote. `stored_*` gauges are refreshed from the database every 5 minutes, never per scrape; `stored_bytes` sums the distinct blobs a remote references, so a blob shared across remotes counts under each. Series labelled with a remote are dropped when it is deleted, and on each refresh for any remote no longer configured. Redis errors exclude nil replies.
 
 ## Environment Variables
 

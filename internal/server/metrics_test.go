@@ -66,3 +66,29 @@ func TestRemoteStorage(t *testing.T) {
 	}
 	t.Errorf("remote %s missing from %+v", r.Name, rows)
 }
+
+func TestRefreshMetricsForgetsUnconfiguredRemotes(t *testing.T) {
+	requireStack(t)
+	ctx := context.Background()
+	r := models.Remote{Name: "met-configured", PackageType: models.PackageGeneric, RepoType: models.RepoTypeRemote, BaseURL: upstream.URL}
+	if err := testSrv.db.CreateRemote(ctx, &r); err != nil {
+		t.Fatal(err)
+	}
+	metrics.SyncLastSuccess.WithLabelValues("github_rpm", r.Name).SetToCurrentTime()
+	metrics.SyncLastSuccess.WithLabelValues("github_rpm", "met-deleted").SetToCurrentTime()
+	metrics.UpstreamRequests.WithLabelValues("met-deleted", "2xx").Inc()
+
+	if err := testSrv.refreshMetrics(ctx); err != nil {
+		t.Fatal(err)
+	}
+	known := map[string]bool{}
+	for _, name := range metrics.KnownRemotes() {
+		known[name] = true
+	}
+	if known["met-deleted"] {
+		t.Error("series of an unconfigured remote survived refresh")
+	}
+	if !known[r.Name] {
+		t.Error("series of a configured remote were dropped")
+	}
+}

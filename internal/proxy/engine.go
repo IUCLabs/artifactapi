@@ -109,18 +109,35 @@ type FetchResult struct {
 	ContentType string
 	Size        int64
 	Source      string // "cache" or "remote"
+	Mutability  string // "mutable" or "immutable"
+	outcome     string
 }
 
 func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, prov provider.Provider, clientHeaders ...http.Header) (*FetchResult, error) {
-	result, err := e.fetch(ctx, remote, path, prov, clientHeaders...)
-	if err != nil {
-		outcome := cacheError
-		if errors.Is(err, errDenied) {
-			outcome = cacheDenied
-		}
-		metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), outcome).Inc()
+	class := NewClassifier(prov).Classify(remote, path)
+	mutability := mutabilityOf(class, prov, path)
+	result, err := e.fetch(ctx, remote, path, prov, class, clientHeaders...)
+	outcome := cacheError
+	switch {
+	case err == nil:
+		result.Mutability = mutability
+		outcome = result.outcome
+	case errors.Is(err, errDenied):
+		outcome = cacheDenied
+	case errors.Is(err, context.Canceled), errors.Is(ctx.Err(), context.Canceled):
+		outcome = cacheCanceled
 	}
+	metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), mutability, outcome).Inc()
 	return result, err
+}
+
+// mutabilityOf labels a fetch; a denied path keeps its provider verdict.
+func mutabilityOf(class Classification, prov provider.Provider, path string) string {
+	if class == ClassDenied {
+		bare, _, _ := strings.Cut(path, "?")
+		return metrics.Mutability(prov.Classify(bare) == provider.Mutable)
+	}
+	return metrics.Mutability(class == ClassMutable)
 }
 
 const (
@@ -130,50 +147,24 @@ const (
 	cacheStale       = "stale"
 	cacheMiss        = "miss"
 	cacheDenied      = "denied"
+	cacheCanceled    = "canceled"
 	cacheError       = "error"
 )
 
 var errDenied = &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
 
-// served logs the access, counts the cache outcome and meters the bytes read
-// from result.
+// served logs the access and records the cache outcome for Fetch to count.
 func (e *Engine) served(remote models.Remote, path string, result *FetchResult, outcome string, upstreamMS int) *FetchResult {
-	source := "upstream"
-	if outcome != cacheMiss {
+	cached := outcome != cacheMiss
+	if cached {
 		result.Source = "cache"
-		source = "cache"
 	}
-	e.logAccess(remote.Name, path, source == "cache", result.Size, upstreamMS)
-	metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), outcome).Inc()
-	result.Reader = &meteredReader{ReadCloser: result.Reader, counter: metrics.ServedBytes.WithLabelValues(remote.Name, source)}
+	e.logAccess(remote.Name, path, cached, result.Size, upstreamMS)
+	result.outcome = outcome
 	return result
 }
 
-type meteredReader struct {
-	io.ReadCloser
-	counter interface{ Add(float64) }
-	n       int64
-	done    bool
-}
-
-func (m *meteredReader) Read(p []byte) (int, error) {
-	n, err := m.ReadCloser.Read(p)
-	m.n += int64(n)
-	return n, err
-}
-
-func (m *meteredReader) Close() error {
-	if !m.done {
-		m.done = true
-		m.counter.Add(float64(m.n))
-	}
-	return m.ReadCloser.Close()
-}
-
-func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, prov provider.Provider, clientHeaders ...http.Header) (*FetchResult, error) {
-	classifier := NewClassifier(prov)
-	class := classifier.Classify(remote, path)
-
+func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, prov provider.Provider, class Classification, clientHeaders ...http.Header) (*FetchResult, error) {
 	if class == ClassDenied {
 		return nil, errDenied
 	}

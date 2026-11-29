@@ -15,7 +15,9 @@ import (
 
 	"github.com/go-chi/chi/v5"
 	"github.com/jackc/pgx/v5/pgxpool"
+	"github.com/prometheus/client_golang/prometheus"
 	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
 	"github.com/prometheus/common/expfmt"
 )
 
@@ -186,17 +188,154 @@ func TestSetStorageDropsRemovedRemotes(t *testing.T) {
 	}
 }
 
-func TestRunStorageRefreshLoadsImmediately(t *testing.T) {
+func TestSetStorageKeepsLiveSeriesDuringUpdate(t *testing.T) {
+	rows := []RemoteStorage{{Remote: "live", Objects: 1, Bytes: 1}}
+	SetStorage(rows)
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for range 200 {
+			SetStorage(rows)
+		}
+	}()
+	for {
+		select {
+		case <-done:
+			return
+		default:
+		}
+		if got := testutil.CollectAndCount(StoredObjects); got != 1 {
+			t.Fatalf("series during update = %d, want 1", got)
+		}
+	}
+}
+
+func TestRunRefreshRunsImmediately(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
-	loaded := make(chan struct{}, 1)
-	go RunStorageRefresh(ctx, time.Hour, func(context.Context) ([]RemoteStorage, error) {
-		defer func() { loaded <- struct{}{} }()
-		return []RemoteStorage{{Remote: "refresh", Objects: 7}}, nil
+	ran := make(chan struct{}, 1)
+	go RunRefresh(ctx, time.Hour, func(context.Context) error {
+		ran <- struct{}{}
+		return errors.New("ignored")
 	})
-	<-loaded
+	select {
+	case <-ran:
+	case <-time.After(5 * time.Second):
+		t.Fatal("refresh did not run")
+	}
 	cancel()
-	if got := testutil.ToFloat64(StoredObjects.WithLabelValues("refresh")); got != 7 {
-		t.Errorf("objects = %v, want 7", got)
+}
+
+func TestForgetRemoteDropsAllRemoteSeries(t *testing.T) {
+	const gone, kept = "forget-gone", "forget-kept"
+	for _, r := range []string{gone, kept} {
+		CacheResults.WithLabelValues(r, "generic", "immutable", "hit").Inc()
+		ObserveServed(r, "generic", "immutable", "cache", 5, nil)
+		ObserveUpstream(r, time.Now(), &http.Response{StatusCode: 200}, nil)
+		ObserveUpstream(r, time.Now(), nil, errors.New("boom"))
+		ObserveSync("github_rpm", r, time.Now(), false, nil)
+		DockerManifestPushes.WithLabelValues(r).Inc()
+		DockerBlobUploads.WithLabelValues(r).Inc()
+	}
+	SetStorage([]RemoteStorage{{Remote: gone, Objects: 1}, {Remote: kept, Objects: 1}})
+
+	ForgetRemote(gone)
+
+	known := map[string]bool{}
+	for _, r := range KnownRemotes() {
+		known[r] = true
+	}
+	if known[gone] {
+		t.Errorf("%s still exposed after ForgetRemote", gone)
+	}
+	if !known[kept] {
+		t.Errorf("%s dropped by forgetting %s", kept, gone)
+	}
+	for _, v := range remoteVecs {
+		if n := v.DeletePartialMatch(map[string]string{"remote": gone}); n != 0 {
+			t.Errorf("%d series left for %s", n, gone)
+		}
+	}
+	SetStorage([]RemoteStorage{{Remote: kept, Objects: 2}})
+	if got := testutil.ToFloat64(StoredObjects.WithLabelValues(kept)); got != 2 {
+		t.Errorf("kept objects = %v, want 2", got)
+	}
+}
+
+func TestObserveServed(t *testing.T) {
+	ObserveServed("served-src", "rpm", "immutable", "cache", 3, nil)
+	ObserveServed("served-src", "rpm", "mutable", "remote", 2048, nil)
+	ObserveServed("served-src", "rpm", "mutable", "remote", 7, errors.New("client went away"))
+	if got := testutil.ToFloat64(ServedBytes.WithLabelValues("served-src", "rpm", "immutable", "cache")); got != 3 {
+		t.Errorf("cache bytes = %v, want 3", got)
+	}
+	if got := testutil.ToFloat64(ServedBytes.WithLabelValues("served-src", "rpm", "mutable", "upstream")); got != 2055 {
+		t.Errorf("upstream bytes = %v, want 2055", got)
+	}
+	m := &dto.Metric{}
+	if err := ArtifactSize.WithLabelValues("rpm", "mutable", "upstream").(prometheus.Metric).Write(m); err != nil {
+		t.Fatal(err)
+	}
+	h := m.GetHistogram()
+	if h.GetSampleCount() != 1 || h.GetSampleSum() != 2048 {
+		t.Errorf("size count/sum = %d/%v, want 1/2048 (incomplete responses are not observed)", h.GetSampleCount(), h.GetSampleSum())
+	}
+	for _, b := range h.GetBucket() {
+		want := uint64(1)
+		if b.GetUpperBound() < 2048 {
+			want = 0
+		}
+		if b.GetCumulativeCount() != want {
+			t.Errorf("bucket le=%v = %d, want %d", b.GetUpperBound(), b.GetCumulativeCount(), want)
+		}
+	}
+	if n := len(h.GetBucket()); n != 11 {
+		t.Errorf("buckets = %d, want 11", n)
+	}
+}
+
+func TestMutability(t *testing.T) {
+	if Mutability(true) != "mutable" || Mutability(false) != "immutable" {
+		t.Error("unexpected mutability labels")
+	}
+}
+
+func TestRegisterPoolReplacesEarlierPool(t *testing.T) {
+	for _, n := range []string{"2", "6"} {
+		pool, err := pgxpool.New(context.Background(), "postgres://u@127.0.0.1:1/db?pool_max_conns="+n)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer pool.Close()
+		if err := RegisterPool(pool.Stat); err != nil {
+			t.Fatal(err)
+		}
+	}
+	want := "# HELP artifactapi_db_pool_max_connections Maximum pool size.\n# TYPE artifactapi_db_pool_max_connections gauge\nartifactapi_db_pool_max_connections 6\n"
+	if err := testutil.GatherAndCompare(Registry, strings.NewReader(want), "artifactapi_db_pool_max_connections"); err != nil {
+		t.Error(err)
+	}
+}
+
+func TestServeWaitsForShutdown(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() { done <- Serve(ctx, ln) }()
+	resp, err := http.Get("http://" + ln.Addr().String() + "/metrics")
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = resp.Body.Close()
+	cancel()
+	if err := <-done; err != nil {
+		t.Fatal(err)
+	}
+	if c, err := net.DialTimeout("tcp", ln.Addr().String(), time.Second); err == nil {
+		_ = c.Close()
+		t.Error("listener still accepting after Serve returned")
 	}
 }
 

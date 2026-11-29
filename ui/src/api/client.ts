@@ -42,21 +42,79 @@ export class APIError extends Error {
   }
 }
 
+// The API could not be reached at all: network failure, a gateway 5xx or a non-JSON (HTML) response.
+export class UnreachableError extends Error {
+  constructor(message: string) {
+    super(message);
+    this.name = 'UnreachableError';
+  }
+}
+
+export function isUnreachable(e: unknown): boolean {
+  return e instanceof UnreachableError;
+}
+
+type ReachabilityListener = (reachable: boolean) => void;
+const reachabilityListeners = new Set<ReachabilityListener>();
+
+export function onReachability(fn: ReachabilityListener): () => void {
+  reachabilityListeners.add(fn);
+  return () => reachabilityListeners.delete(fn);
+}
+
+function report(reachable: boolean) {
+  reachabilityListeners.forEach((fn) => fn(reachable));
+}
+
+const GATEWAY_STATUSES = new Set([502, 503, 504]);
+
+function isJSON(resp: Response): boolean {
+  return (resp.headers.get('Content-Type') ?? '').includes('json');
+}
+
 async function fetchJSON<T>(path: string, init?: RequestInit): Promise<T> {
-  const resp = await fetch(`${BASE}${path}`, {
-    ...init,
-    headers: {
-      'Content-Type': 'application/json',
-      ...authHeader(path, (init?.method ?? 'GET').toUpperCase()),
-      ...init?.headers,
-    },
-  });
+  let resp: Response;
+  try {
+    resp = await fetch(`${BASE}${path}`, {
+      redirect: 'manual',
+      ...init,
+      headers: {
+        'Content-Type': 'application/json',
+        ...authHeader(path, (init?.method ?? 'GET').toUpperCase()),
+        ...init?.headers,
+      },
+    });
+  } catch (e) {
+    report(false);
+    throw new UnreachableError(e instanceof Error ? e.message : 'network error');
+  }
+  // An auth proxy redirecting to its login page means the session expired, not that the API is down.
+  if (resp.type === 'opaqueredirect') {
+    report(true);
+    throw new APIError(401, '401: session expired, reload the page to sign in again');
+  }
   if (!resp.ok) {
+    if (GATEWAY_STATUSES.has(resp.status) && !isJSON(resp)) {
+      report(false);
+      throw new UnreachableError(`${resp.status} from gateway`);
+    }
+    report(true);
     const text = (await resp.text()).trim();
     throw new APIError(resp.status, `${resp.status}: ${text}`);
   }
-  if (resp.status === 204) return undefined as T;
-  return resp.json();
+  if (resp.status === 204) {
+    report(true);
+    return undefined as T;
+  }
+  let body: T;
+  try {
+    body = await resp.json();
+  } catch {
+    report(false);
+    throw new UnreachableError('non-JSON response');
+  }
+  report(true);
+  return body;
 }
 
 export const api = {

@@ -1,0 +1,104 @@
+.api-down {
+  min-height: 100vh;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  justify-content: center;
+  gap: 16px;
+  padding: 32px 16px;
+  text-align: center;
+  background: var(--bg);
+}
+
+.api-down-cogs {
+  position: relative;
+  width: 140px;
+  height: 120px;
+  margin-bottom: 8px;
+}
+
+.api-down-cog {
+  position: absolute;
+  fill: var(--bg-elevated);
+  stroke: var(--accent);
+  stroke-width: 2;
+  animation: api-down-spin 6s linear infinite;
+}
+
+.api-down-cog circle {
+  fill: var(--bg);
+}
+
+.api-down-cog-big {
+  width: 96px;
+  height: 96px;
+  left: 0;
+  top: 0;
+}
+
+.api-down-cog-small {
+  width: 56px;
+  height: 56px;
+  right: 0;
+  bottom: 0;
+  stroke: var(--text-muted);
+  animation-direction: reverse;
+  animation-duration: 3.4s;
+}
+
+@keyframes api-down-spin {
+  to {
+    transform: rotate(360deg);
+  }
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .api-down-cog {
+    animation: none;
+  }
+}
+
+.api-down-title {
+  font-size: 1.6em;
+  font-weight: 700;
+  color: var(--text-bright);
+}
+
+.api-down-text {
+  max-width: 460px;
+  color: var(--text-muted);
+}
+
+.api-down-actions {
+  display: flex;
+  align-items: center;
+  gap: 14px;
+  margin-top: 8px;
+}
+
+.api-down-status {
+  font-family: var(--font-mono);
+  font-size: 0.85em;
+  color: var(--text-muted);
+  min-width: 120px;
+}
+
+.api-down-retry {
+  padding: 8px 16px;
+  border: none;
+  border-radius: var(--radius);
+  background: var(--accent);
+  color: #fff;
+  font: inherit;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.api-down-retry:hover:not(:disabled) {
+  background: var(--accent-hover);
+}
+
+.api-down-retry:disabled {
+  opacity: 0.6;
+  cursor: default;
+}

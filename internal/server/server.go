@@ -51,6 +51,7 @@ type Server struct {
 	syncer       *rpm.Syncer
 	debSyncer    *deb.Syncer
 	alpineSyncer *alpine.Syncer
+	vaultHealth  *keycrypt.Health
 }
 
 func New(cfg *config.Config, version string) (*Server, error) {
@@ -84,7 +85,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		return nil, fmt.Errorf("github auth: %w", err)
 	}
 	githubauth.SetServer(ghCred)
-	apps, err := loadGitHubApps(db, cfg)
+	apps, keys, err := loadGitHubApps(db, cfg)
 	if err != nil {
 		return nil, err
 	}
@@ -149,6 +150,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		syncer:       syncer,
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
+		vaultHealth:  keycrypt.NewHealth(keys, keycrypt.DefaultHealthInterval, keycrypt.DefaultHealthTimeout),
 	}
 
 	s.router = s.routes()
@@ -157,17 +159,17 @@ func New(cfg *config.Config, version string) (*Server, error) {
 
 // loadGitHubApps installs the key cipher, decrypts (and, when encryption is
 // on, seals legacy) GitHub App keys, and primes the credential cache.
-func loadGitHubApps(db *database.DB, cfg *config.Config) (*githubauth.Apps, error) {
+func loadGitHubApps(db *database.DB, cfg *config.Config) (*githubauth.Apps, keycrypt.Cipher, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 	defer cancel()
 	keys, err := keycrypt.New(ctx, cfg.GitHubAppKeyEncryption)
 	if err != nil {
-		return nil, fmt.Errorf("github app key encryption: %w", err)
+		return nil, nil, fmt.Errorf("github app key encryption: %w", err)
 	}
 	db.SetKeyCipher(keys)
 	stored, err := db.LoadGitHubApps(ctx)
 	if err != nil {
-		return nil, fmt.Errorf("github app keys: %w", err)
+		return nil, nil, fmt.Errorf("github app keys: %w", err)
 	}
 	apps := githubauth.NewApps(db, cfg.GitHubAppAPIHosts)
 	apps.Prime(stored)
@@ -175,7 +177,7 @@ func loadGitHubApps(db *database.DB, cfg *config.Config) (*githubauth.Apps, erro
 		stored[i].PrivateKey = ""
 	}
 	slog.Info("github app keys loaded", "apps", len(stored), "encryption", keys.Mode())
-	return apps, nil
+	return apps, keys, nil
 }
 
 func (s *Server) routes() chi.Router {
@@ -222,6 +224,9 @@ func (s *Server) routes() chi.Router {
 	})
 	virtualsHandler := v2.NewVirtualsHandler(s.db)
 	healthHandler := v2.NewHealthHandler(s.db, s.cache, s.store)
+	if s.vaultHealth != nil {
+		healthHandler.WithVault(s.vaultHealth)
+	}
 	statsHandler := v2.NewStatsHandler(s.db)
 	eventsHandler := v2.NewEventsHandler()
 	probeHandler := v2.NewProbeHandler(s.engine, s.db)

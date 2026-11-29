@@ -49,7 +49,13 @@ export function ApiDown() {
         <span className="api-down-status" aria-hidden="true">
           {retrying || secs === 0 ? 'Retrying…' : `Retrying in ${secs}s`}
         </span>
-        <button className="api-down-retry" onClick={retryNow} disabled={retrying}>
+        <button
+          className="api-down-retry"
+          onClick={() => {
+            if (!retrying) retryNow();
+          }}
+          aria-disabled={retrying}
+        >
           Retry now
         </button>
         <button className="api-down-reload" onClick={() => window.location.reload()}>

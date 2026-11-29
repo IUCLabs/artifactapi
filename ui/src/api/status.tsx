@@ -95,8 +95,9 @@ export function ApiStatusProvider({ children }: { children: ReactNode }) {
   useEffect(() => {
     mounted.current = true;
     const off = onReachability((reachable) => {
-      if (!reachable) enterDown();
-      else if (!down.current) setReachability((r) => (r === 'checking' ? 'up' : r));
+      if (!reachable) {
+        if (!down.current) check.current();
+      } else if (!down.current) setReachability((r) => (r === 'checking' ? 'up' : r));
     });
     check.current();
     return () => {

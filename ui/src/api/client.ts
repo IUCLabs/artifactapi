@@ -54,6 +54,7 @@ export function isUnreachable(e: unknown): boolean {
   return e instanceof UnreachableError;
 }
 
+// `false` only means a request looked unreachable; the health probe decides whether the API is down.
 type ReachabilityListener = (reachable: boolean) => void;
 const reachabilityListeners = new Set<ReachabilityListener>();
 
@@ -84,6 +85,16 @@ function isAbort(e: unknown): boolean {
 
 function isTimeout(e: unknown): boolean {
   return e instanceof DOMException && e.name === 'TimeoutError';
+}
+
+// A body read that times out means the API stalled mid-response; a caller abort propagates as-is.
+function bodyReadError(e: unknown): Error | null {
+  if (isAbort(e)) return e as Error;
+  if (isTimeout(e)) {
+    report(false);
+    return new UnreachableError('response timed out');
+  }
+  return null;
 }
 
 async function fetchJSON<T>(path: string, init?: RequestInit): Promise<T> {
@@ -118,7 +129,12 @@ async function fetchJSON<T>(path: string, init?: RequestInit): Promise<T> {
     if ((resp.status === 401 || resp.status === 403) && isHTML(resp)) {
       throw new APIError(401, SESSION_EXPIRED);
     }
-    const text = (await resp.text()).trim();
+    let text: string;
+    try {
+      text = (await resp.text()).trim();
+    } catch (e) {
+      throw bodyReadError(e) ?? new APIError(resp.status, `${resp.status}: unreadable response`);
+    }
     throw new APIError(resp.status, `${resp.status}: ${text}`);
   }
   report(true);
@@ -126,8 +142,8 @@ async function fetchJSON<T>(path: string, init?: RequestInit): Promise<T> {
   if (isHTML(resp)) throw new APIError(401, SESSION_EXPIRED);
   try {
     return await resp.json();
-  } catch {
-    throw new APIError(resp.status, `${resp.status}: invalid JSON response`);
+  } catch (e) {
+    throw bodyReadError(e) ?? new APIError(resp.status, `${resp.status}: invalid JSON response`);
   }
 }
 

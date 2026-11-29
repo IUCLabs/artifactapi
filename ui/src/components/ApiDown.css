@@ -71,7 +71,7 @@
 
 .api-down-text {
   max-width: 460px;
-  color: var(--text-muted);
+  color: var(--text);
 }
 
 .api-down-actions {
@@ -86,7 +86,7 @@
 .api-down-status {
   font-family: var(--font-mono);
   font-size: 0.85em;
-  color: var(--text-muted);
+  color: var(--text);
   min-width: 120px;
 }
 

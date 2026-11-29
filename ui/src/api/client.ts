@@ -94,6 +94,10 @@ function bodyReadError(e: unknown): Error | null {
     report(false);
     return new UnreachableError('response timed out');
   }
+  if (e instanceof TypeError) {
+    report(false);
+    return new UnreachableError(`connection lost: ${e.message}`);
+  }
   return null;
 }
 

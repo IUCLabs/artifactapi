@@ -48,11 +48,15 @@ func (m *PyPIMerger) MergeIndexes(members []MemberIndex, proxyBaseURL string) ([
 			if l.text == "" {
 				continue
 			}
-			if _, exists := links[l.text]; exists {
+			key := l.text
+			if pypiIsProjectLink(l.href) {
+				key = pypiNormalize(html.UnescapeString(l.text)) + "/"
+			}
+			if _, exists := links[key]; exists {
 				continue
 			}
 			l.href = pypiMemberHref(member, l, proxyBaseURL)
-			links[l.text] = l
+			links[key] = l
 		}
 	}
 
@@ -73,29 +77,64 @@ func (m *PyPIMerger) MergeIndexes(members []MemberIndex, proxyBaseURL string) ([
 	return []byte(sb.String()), nil
 }
 
+func pypiNormalize(name string) string {
+	return strings.ToLower(pypiNormalizeRe.ReplaceAllString(name, "-"))
+}
+
+func pypiIsProjectLink(href string) bool {
+	pathPart, _, _ := strings.Cut(href, "#")
+	return href != "" && strings.HasSuffix(pathPart, "/")
+}
+
+// pypiMemberHref maps a member's file link onto that member's route. Relative
+// links resolve against the member page (local generated pages are repo-root
+// relative); absolute links under the member's BaseURL are routed through it,
+// and links to any other host are left alone.
 func pypiMemberHref(member MemberIndex, l pypiLink, proxyBaseURL string) string {
 	if l.href == "" {
 		return ""
 	}
-	pathPart, _, _ := strings.Cut(l.href, "#")
-	if strings.HasSuffix(pathPart, "/") {
-		return strings.ToLower(pypiNormalizeRe.ReplaceAllString(html.UnescapeString(l.text), "-")) + "/"
+	if pypiIsProjectLink(l.href) {
+		return pypiNormalize(html.UnescapeString(l.text)) + "/"
 	}
 	if proxyBaseURL == "" {
-		return l.href
-	}
-	if u, err := url.Parse(l.href); err == nil && u.IsAbs() {
 		return l.href
 	}
 	routePrefix := string(models.RepoTypeRemote)
 	if member.RepoType == models.RepoTypeLocal {
 		routePrefix = string(models.RepoTypeLocal)
 	}
-	return fmt.Sprintf("%s/api/v1/%s/%s/%s",
-		strings.TrimRight(proxyBaseURL, "/"),
-		routePrefix,
-		url.PathEscape(member.RemoteName),
-		strings.TrimLeft(l.href, "/"))
+	memberRoot := fmt.Sprintf("%s/api/v1/%s/%s/",
+		strings.TrimRight(proxyBaseURL, "/"), routePrefix, url.PathEscape(member.RemoteName))
+
+	ref, err := url.Parse(l.href)
+	if err != nil {
+		return l.href
+	}
+	if ref.IsAbs() || ref.Host != "" {
+		if strings.HasPrefix(l.href, memberRoot) {
+			return l.href
+		}
+		base := strings.TrimRight(member.BaseURL, "/") + "/"
+		if member.RepoType != models.RepoTypeLocal && member.BaseURL != "" && strings.HasPrefix(l.href, base) {
+			return memberRoot + strings.TrimPrefix(l.href, base)
+		}
+		return l.href
+	}
+
+	page := "/"
+	if member.RepoType != models.RepoTypeLocal {
+		page += strings.TrimLeft(member.Path, "/")
+	}
+	resolved := (&url.URL{Path: page}).ResolveReference(ref)
+	out := memberRoot + strings.TrimLeft(resolved.EscapedPath(), "/")
+	if resolved.RawQuery != "" {
+		out += "?" + resolved.RawQuery
+	}
+	if resolved.Fragment != "" {
+		out += "#" + resolved.EscapedFragment()
+	}
+	return out
 }
 
 func parsePyPILinks(body []byte) []pypiLink {
@@ -165,10 +204,10 @@ func parsePyPIJSON(body []byte) []pypiLink {
 			fmt.Fprintf(&attrs, ` data-requires-python="%s"`, html.EscapeString(*f.RequiresPython))
 		}
 		meta := f.CoreMetadata
-		if len(meta) == 0 {
+		if pypiJSONAbsent(meta) {
 			meta = f.DistInfoMetadata
 		}
-		if len(meta) == 0 {
+		if pypiJSONAbsent(meta) {
 			meta = f.DataDistInfoMetadata
 		}
 		if v, ok := pypiMetadataAttr(meta); ok {
@@ -180,6 +219,11 @@ func parsePyPIJSON(body []byte) []pypiLink {
 		out = append(out, pypiLink{href: href, attrs: attrs.String(), text: html.EscapeString(f.Filename)})
 	}
 	return out
+}
+
+func pypiJSONAbsent(raw json.RawMessage) bool {
+	t := bytes.TrimSpace(raw)
+	return len(t) == 0 || bytes.Equal(t, []byte("null"))
 }
 
 func pypiMetadataAttr(raw json.RawMessage) (string, bool) {

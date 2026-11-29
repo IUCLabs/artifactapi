@@ -179,3 +179,124 @@ func TestPyPIMerger_JSONMember(t *testing.T) {
 		t.Errorf("missing %s in:\n%s", want, out)
 	}
 }
+
+func TestPyPIMerger_HTMLFileHrefs(t *testing.T) {
+	const proxy = "https://aa.example.com"
+	remote := func(base, body string) virtual.MemberIndex {
+		return virtual.MemberIndex{RemoteName: "up", RepoType: models.RepoTypeRemote, BaseURL: base, Path: "simple/x/", Body: []byte(body)}
+	}
+	cases := []struct {
+		name   string
+		member virtual.MemberIndex
+		want   string
+	}{
+		{
+			name:   "absolute under member base url",
+			member: remote("https://nexus.example.com/repository/pypi/", `<a href="https://nexus.example.com/repository/pypi/packages/x-1.whl#sha256=ab">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl#sha256=ab">x-1.whl</a>`,
+		},
+		{
+			name:   "absolute off host left alone",
+			member: remote("https://nexus.example.com/repository/pypi", `<a href="https://elsewhere.example.org/x-1.whl">x-1.whl</a>`),
+			want:   `<a href="https://elsewhere.example.org/x-1.whl">x-1.whl</a>`,
+		},
+		{
+			name:   "absolute same host outside base path left alone",
+			member: remote("https://nexus.example.com/repository/pypi", `<a href="https://nexus.example.com/repository/other/x-1.whl">x-1.whl</a>`),
+			want:   `<a href="https://nexus.example.com/repository/other/x-1.whl">x-1.whl</a>`,
+		},
+		{
+			name:   "parent-relative resolves against project page",
+			member: remote("https://devpi.example.com", `<a href="../../packages/x-1.whl#sha256=ab">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl#sha256=ab">x-1.whl</a>`,
+		},
+		{
+			name:   "artifactapi servePackageFiles layout",
+			member: remote("https://other-aa.example.com/api/v1/local/pypi", `<a href="../../x/x-1.whl#sha256=ab">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/x/x-1.whl#sha256=ab">x-1.whl</a>`,
+		},
+		{
+			name:   "page-relative stays under project page",
+			member: remote("https://devpi.example.com", `<a href="x-1.whl">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/simple/x/x-1.whl">x-1.whl</a>`,
+		},
+		{
+			name:   "root-relative maps onto member root",
+			member: remote("https://devpi.example.com", `<a href="/packages/ab/x-1.whl#sha256=ab">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/ab/x-1.whl#sha256=ab">x-1.whl</a>`,
+		},
+		{
+			name:   "single-quoted href",
+			member: remote("https://devpi.example.com", `<a href='/packages/x-1.whl'>x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl">x-1.whl</a>`,
+		},
+		{
+			name:   "href not first attribute",
+			member: remote("https://devpi.example.com", `<a data-requires-python="&gt;=3.8" href="/packages/x-1.whl">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl" data-requires-python="&gt;=3.8">x-1.whl</a>`,
+		},
+		{
+			name:   "data-yanked and data-gpg-sig kept",
+			member: remote("https://devpi.example.com", `<a href="/packages/x-1.whl" data-yanked="bad build" data-gpg-sig="false">x-1.whl</a>`),
+			want:   `<a href="https://aa.example.com/api/v1/remote/up/packages/x-1.whl" data-yanked="bad build" data-gpg-sig="false">x-1.whl</a>`,
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			out, err := (&virtual.PyPIMerger{}).MergeIndexes([]virtual.MemberIndex{tc.member}, proxy)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(out), tc.want) {
+				t.Errorf("missing %s\nin:\n%s", tc.want, out)
+			}
+		})
+	}
+}
+
+func TestPyPIMerger_JSONFileAttrs(t *testing.T) {
+	const href = `https://aa.example.com/api/v1/remote/pypi/packages/x-1.whl#sha256=ab`
+	cases := []struct {
+		name  string
+		extra string
+		want  string
+	}{
+		{"dist-info-metadata hash", `"dist-info-metadata":{"sha256":"dd"}`, ` data-dist-info-metadata="sha256=dd" data-core-metadata="sha256=dd"`},
+		{"data-dist-info-metadata true", `"data-dist-info-metadata":true`, ` data-dist-info-metadata="true" data-core-metadata="true"`},
+		{"core-metadata null falls back", `"core-metadata":null,"dist-info-metadata":true`, ` data-dist-info-metadata="true" data-core-metadata="true"`},
+		{"core-metadata null alone", `"core-metadata":null`, ``},
+		{"core-metadata false", `"core-metadata":false`, ``},
+		{"requires-python null", `"requires-python":null`, ``},
+		{"requires-python empty", `"requires-python":""`, ``},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			member := virtual.MemberIndex{
+				RemoteName: "pypi",
+				RepoType:   models.RepoTypeRemote,
+				Body:       []byte(`{"meta":{"api-version":"1.1"},"files":[{"filename":"x-1.whl","url":"https://files.pythonhosted.org/packages/x-1.whl","hashes":{"sha256":"ab"},` + tc.extra + `}]}`),
+			}
+			out, err := (&virtual.PyPIMerger{}).MergeIndexes([]virtual.MemberIndex{member}, "https://aa.example.com")
+			if err != nil {
+				t.Fatal(err)
+			}
+			if want := `<a href="` + href + `"` + tc.want + `>x-1.whl</a>`; !strings.Contains(string(out), want) {
+				t.Errorf("missing %s\nin:\n%s", want, out)
+			}
+		})
+	}
+}
+
+func TestPyPIMerger_ProjectDedupNormalized(t *testing.T) {
+	members := []virtual.MemberIndex{
+		{RemoteName: "a", Body: []byte(`<a href="/simple/foo-bar/">foo-bar</a>`)},
+		{RemoteName: "b", Body: []byte(`<a href="/simple/Foo_Bar/">Foo_Bar</a>`)},
+	}
+	out, err := (&virtual.PyPIMerger{}).MergeIndexes(members, "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n := strings.Count(string(out), "<a "); n != 1 {
+		t.Errorf("expected 1 project link, got %d:\n%s", n, out)
+	}
+}

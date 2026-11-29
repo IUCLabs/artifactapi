@@ -154,7 +154,10 @@ func withPyPIVirtual(t *testing.T, prefix string) (string, string) {
 	t.Cleanup(func() { deleteRemote(t, local) })
 
 	const whl = "aa_internal_pkg-0.1.0-py3-none-any.whl"
-	req, _ := http.NewRequest(http.MethodPut, apiURL("/api/v2/remotes/"+local+"/files/"+whl), bytes.NewReader(internalWheel(t)))
+	req, err := http.NewRequest(http.MethodPut, apiURL("/api/v2/remotes/"+local+"/files/"+whl), bytes.NewReader(internalWheel(t)))
+	if err != nil {
+		t.Fatalf("build upload request: %v", err)
+	}
 	resp, err := http.DefaultClient.Do(req)
 	if err != nil {
 		t.Fatalf("upload %s: %v", whl, err)

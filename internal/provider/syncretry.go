@@ -49,6 +49,17 @@ func NewUpstreamStatusError(url string, resp *http.Response) *UpstreamStatusErro
 // permanent, so a scan skips the asset instead of failing and retrying.
 var ErrInvalidPackage = errors.New("invalid package")
 
+// Recover runs fn and turns a panic into an ErrInvalidPackage error, so one
+// malformed asset or remote is skipped instead of killing the process.
+func Recover(fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			err = fmt.Errorf("%w: panic: %v", ErrInvalidPackage, r)
+		}
+	}()
+	return fn()
+}
+
 // AssetStatusError classifies a non-success asset download. A missing or
 // unsatisfiable asset is permanent; anything else (403/429 rate limits, 5xx) is
 // transient.

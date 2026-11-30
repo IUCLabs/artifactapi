@@ -357,7 +357,11 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 				_ = store.DeleteDebMetadata(ctx, remote.Name, fp)
 			}
 
-			meta, err := p.deriveAsset(ctx, remote, asset, fp)
+			var meta *provider.DebMetadata
+			err := provider.Recover(func() (err error) {
+				meta, err = p.deriveAsset(ctx, remote, asset, fp)
+				return err
+			})
 			if err != nil {
 				slog.Warn("github_deb: derive asset failed", "remote", remote.Name, "asset", asset.Name, "error", err)
 				if !errors.Is(err, provider.ErrInvalidPackage) {

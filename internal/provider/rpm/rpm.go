@@ -226,6 +226,9 @@ func rpmFiles(h *rpmlib.Header) []provider.RPMFile {
 		}
 		files = append(files, f)
 	}
+	if skipped := len(names) - len(files); skipped > 0 {
+		slog.Debug("rpm metadata: skipped file entries with inconsistent indexes", "skipped", skipped, "total", len(names))
+	}
 	return files
 }
 

@@ -281,7 +281,7 @@ func (p *GitHubProvider) runScan(remote models.Remote, store provider.RemoteMeta
 	ctx, cancel := context.WithTimeout(context.Background(), p.scanTimeout)
 	defer cancel()
 
-	if err := p.scan(ctx, remote, store); err != nil {
+	if err := provider.Recover(func() error { return p.scan(ctx, remote, store) }); err != nil {
 		slog.Error("github_deb: release scan failed", "remote", remote.Name, "error", err)
 		return
 	}

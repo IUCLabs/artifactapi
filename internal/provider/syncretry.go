@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -54,6 +56,7 @@ var ErrInvalidPackage = errors.New("invalid package")
 func Recover(fn func() error) (err error) {
 	defer func() {
 		if r := recover(); r != nil {
+			slog.Error("recovered panic", "panic", r, "stack", string(debug.Stack()))
 			err = fmt.Errorf("%w: panic: %v", ErrInvalidPackage, r)
 		}
 	}()

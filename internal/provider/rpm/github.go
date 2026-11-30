@@ -420,7 +420,7 @@ func (p *GitHubProvider) runScan(remote models.Remote, store provider.RemoteMeta
 	ctx, cancel := context.WithTimeout(context.Background(), p.scanTimeout)
 	defer cancel()
 
-	if err := p.scan(ctx, remote, store); err != nil {
+	if err := provider.Recover(func() error { return p.scan(ctx, remote, store) }); err != nil {
 		// Keep serving whatever metadata is already cached rather than 500ing.
 		slog.Error("github_rpm: release scan failed", "remote", remote.Name, "error", err)
 		return

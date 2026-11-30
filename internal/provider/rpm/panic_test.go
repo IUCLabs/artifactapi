@@ -44,6 +44,45 @@ func TestRPMFilesLongFileSizesHeader(t *testing.T) {
 	}
 }
 
+// On a header with the full per-file tag set, rpmFiles agrees with rpmlib's
+// Files(), and so does the generated filelists.xml.
+func TestRPMFilesMatchesRPMLibFiles(t *testing.T) {
+	pkg, err := rpmlib.Read(bytes.NewReader(testsupport.BuildRPM("demo", append(testsupport.NEVRATags("demo", "1", "1", "x86_64"),
+		testsupport.IntTag(1116, 4, 0, 1, 1, 2, 0),
+		testsupport.StringArrayTag(1117, "demo", "bin", "demo.conf", "README", "lib"),
+		testsupport.StringArrayTag(1118, "/etc/", "/etc/demo/", "/usr/share/doc/demo/"),
+		testsupport.IntTag(1030, 2, 0o40755, 0o100755, 0o100644, 0o100644, 0o40755),
+		testsupport.IntTag(1028, 4, 4096, 1024, 12, 99, 4096),
+		testsupport.IntTag(1034, 4, 1, 2, 3, 4, 5),
+		testsupport.IntTag(1037, 4, 0, 0, 1, 2, 0),
+		testsupport.StringArrayTag(1035, "", "aa", "bb", "cc", ""),
+		testsupport.StringArrayTag(1036, "", "", "", "", ""),
+		testsupport.StringArrayTag(1039, "root", "root", "root", "root", "root"),
+		testsupport.StringArrayTag(1040, "root", "root", "root", "root", "root"),
+	))))
+	if err != nil {
+		t.Fatalf("read: %v", err)
+	}
+	var want []provider.RPMFile
+	for _, f := range pkg.Files() {
+		rf := provider.RPMFile{Path: f.Name()}
+		if f.IsDir() {
+			rf.Type = "dir"
+		}
+		want = append(want, rf)
+	}
+	got := rpmFiles(&pkg.Header)
+	if len(want) != 5 || !reflect.DeepEqual(got, want) {
+		t.Fatalf("rpmFiles = %+v, want %+v", got, want)
+	}
+	meta := func(files []provider.RPMFile) []provider.RPMMetadata {
+		return []provider.RPMMetadata{{Name: "demo", Version: "1", Release: "1", Arch: "x86_64", Files: files}}
+	}
+	if !bytes.Equal(generateFilelistsXMLGZ(meta(got)), generateFilelistsXMLGZ(meta(want))) {
+		t.Fatal("filelists.xml differs between rpmFiles and rpmlib Files()")
+	}
+}
+
 func TestRPMFilesInconsistentHeader(t *testing.T) {
 	h := &rpmlib.Header{Tags: map[int]*rpmlib.Tag{
 		1116: {Value: []int64{0, 5}},

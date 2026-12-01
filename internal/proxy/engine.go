@@ -247,10 +247,10 @@ func (e *Engine) serveStale(ctx context.Context, remote models.Remote, path stri
 	return stale
 }
 
-// upstreamStatus is the HTTP status carried by err, or 0.
+// upstreamStatus is the HTTP status of an upstream reply carried by err, or 0.
 func upstreamStatus(err error) int {
 	var pe *ProxyError
-	if errors.As(err, &pe) {
+	if errors.As(err, &pe) && pe.Upstream {
 		return pe.Status
 	}
 	return 0
@@ -443,7 +443,7 @@ func (e *Engine) headUpstreamOnce(ctx context.Context, remote models.Remote, pat
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
 		token, _, terr := fetchBearerToken(ctx, resp.Header.Get("Www-Authenticate"), remote)
-		if upstreamStatus(terr) != 0 {
+		if upstreamStatus(terr) != 0 || isNetworkError(terr) {
 			return nil, terr
 		}
 		if terr == nil && token != "" {
@@ -452,13 +452,13 @@ func (e *Engine) headUpstreamOnce(ctx context.Context, remote models.Remote, pat
 				return nil, &UpstreamError{Err: err}
 			}
 		} else {
-			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401"}
+			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401", Upstream: true}
 		}
 	}
 	_ = resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode)}
+		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode), Upstream: true}
 	}
 	if class == ClassImmutable {
 		if err := e.checkQuarantine(ctx, remote, path, resp.Header); err != nil {
@@ -530,7 +530,7 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
 		token, err := e.cachedBearerToken(ctx, resp.Header.Get("Www-Authenticate"), remote)
-		if upstreamStatus(err) != 0 {
+		if upstreamStatus(err) != 0 || isNetworkError(err) {
 			return nil, err
 		}
 		if err == nil && token != "" {
@@ -546,13 +546,13 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 				return nil, &UpstreamError{Err: err}
 			}
 		} else {
-			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401"}
+			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401", Upstream: true}
 		}
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode)}
+		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode), Upstream: true}
 	}
 
 	contentType := prov.ContentType(path)
@@ -928,12 +928,12 @@ func fetchBearerToken(ctx context.Context, wwwAuth string, remote models.Remote)
 
 	resp, err := clientForRemote(remote).Do(req)
 	if err != nil {
-		return "", 0, err
+		return "", 0, &UpstreamError{Err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
 	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
-		return "", 0, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream token endpoint returned %d", resp.StatusCode)}
+		return "", 0, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream token endpoint returned %d", resp.StatusCode), Upstream: true}
 	}
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, fmt.Errorf("token endpoint returned %d", resp.StatusCode)
@@ -963,6 +963,8 @@ type ProxyError struct {
 	Available time.Time
 	// RetryAfter, in seconds, is sent as Retry-After when set.
 	RetryAfter int
+	// Upstream marks a status relayed from an upstream reply.
+	Upstream bool
 }
 
 func (e *ProxyError) Error() string { return e.Message }

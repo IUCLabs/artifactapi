@@ -1,10 +1,12 @@
 package models
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net/url"
 	"regexp"
+	"strings"
 	"time"
 )
 
@@ -56,6 +58,9 @@ type Remote struct {
 	// remote's GitHub requests, overriding username/password and the server
 	// credential.
 	GitHubApp string `json:"github_app,omitempty"`
+	// VaultCredentialsPath is the Vault logical path (after /v1/) of a secret
+	// whose username and password fields authenticate upstream requests.
+	VaultCredentialsPath string `json:"vault_credentials_path,omitempty"`
 
 	ImmutableTTL int  `json:"immutable_ttl"`
 	MutableTTL   int  `json:"mutable_ttl"`
@@ -258,6 +263,39 @@ func (r *Remote) ValidatePatterns() error {
 		}
 	}
 	return nil
+}
+
+// ValidateVaultCredentials checks vault_credentials_path is a plain Vault
+// path on a remote repository that sets no other upstream credential.
+func (r *Remote) ValidateVaultCredentials() error {
+	p := r.VaultCredentialsPath
+	if p == "" {
+		return nil
+	}
+	if r.RepoType != RepoTypeRemote {
+		return errors.New("vault_credentials_path is only allowed on remote repositories")
+	}
+	if r.GitHubApp != "" || r.Username != "" || r.Password != "" {
+		return errors.New("vault_credentials_path cannot be combined with github_app or a username/password")
+	}
+	if !ValidVaultPath(p) {
+		return fmt.Errorf("invalid vault_credentials_path %q: want a Vault path such as kv/data/artifactapi/dockerhub", p)
+	}
+	return nil
+}
+
+// ValidVaultPath reports whether p is a relative Vault logical path with
+// non-empty segments and no traversal, query or fragment.
+func ValidVaultPath(p string) bool {
+	if p == "" || strings.ContainsAny(p, "?#%\\ ") {
+		return false
+	}
+	for _, seg := range strings.Split(p, "/") {
+		if seg == "" || seg == "." || seg == ".." {
+			return false
+		}
+	}
+	return true
 }
 
 type RemoteWithStats struct {

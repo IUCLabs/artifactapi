@@ -94,17 +94,28 @@ func (c Config) Validate() error {
 }
 
 func (v VaultConfig) validate() error {
+	return v.validateFor("vault transit", []struct{ name, val string }{
+		{"VAULT_TRANSIT_MOUNT", v.TransitMount}, {"VAULT_TRANSIT_KEY", v.TransitKey},
+	})
+}
+
+// HasAuth reports whether Vault Kubernetes auth is configured.
+func (v VaultConfig) HasAuth() bool {
+	return strings.TrimSpace(v.Addr) != "" && strings.TrimSpace(v.Role) != ""
+}
+
+func (v VaultConfig) validateFor(use string, extra []struct{ name, val string }) error {
 	var missing []string
-	for _, f := range []struct{ name, val string }{
+	for _, f := range append([]struct{ name, val string }{
 		{"VAULT_ADDR", v.Addr}, {"VAULT_K8S_ROLE", v.Role}, {"VAULT_K8S_MOUNT", v.K8sMount},
-		{"VAULT_K8S_TOKEN_PATH", v.TokenPath}, {"VAULT_TRANSIT_MOUNT", v.TransitMount}, {"VAULT_TRANSIT_KEY", v.TransitKey},
-	} {
+		{"VAULT_K8S_TOKEN_PATH", v.TokenPath},
+	}, extra...) {
 		if strings.TrimSpace(f.val) == "" {
 			missing = append(missing, f.name)
 		}
 	}
 	if len(missing) > 0 {
-		return fmt.Errorf("vault transit requires %s", strings.Join(missing, ", "))
+		return fmt.Errorf("%s requires %s", use, strings.Join(missing, ", "))
 	}
 	u, err := url.Parse(v.Addr)
 	if err != nil || (u.Scheme != "https" && u.Scheme != "http") || u.Host == "" || u.Opaque != "" {

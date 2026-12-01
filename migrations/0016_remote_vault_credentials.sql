@@ -1,0 +1,1 @@
+ALTER TABLE remotes ADD COLUMN IF NOT EXISTS vault_credentials_path TEXT NOT NULL DEFAULT '';

@@ -41,6 +41,10 @@ func NewTransit(cfg VaultConfig) (*Transit, error) {
 	if err := cfg.validate(); err != nil {
 		return nil, err
 	}
+	return newTransit(cfg)
+}
+
+func newTransit(cfg VaultConfig) (*Transit, error) {
 	tr := http.DefaultTransport.(*http.Transport).Clone()
 	if cfg.CACert != "" {
 		pemBytes, err := os.ReadFile(cfg.CACert)
@@ -318,11 +322,17 @@ func (t *Transit) setAuth(resp []byte, op string) (string, error) {
 }
 
 func (t *Transit) post(ctx context.Context, path, token string, body []byte) (int, []byte, error) {
-	req, err := http.NewRequestWithContext(ctx, http.MethodPost, t.cfg.Addr+path, bytes.NewReader(body))
+	return t.do(ctx, http.MethodPost, path, token, body)
+}
+
+func (t *Transit) do(ctx context.Context, method, path, token string, body []byte) (int, []byte, error) {
+	req, err := http.NewRequestWithContext(ctx, method, t.cfg.Addr+path, bytes.NewReader(body))
 	if err != nil {
 		return 0, nil, err
 	}
-	req.Header.Set("Content-Type", "application/json")
+	if body != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
 	if token != "" {
 		req.Header.Set("X-Vault-Token", token)
 	}

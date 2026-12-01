@@ -199,6 +199,24 @@ which also proves auth and policy but is a billed operation on Vault Enterprise.
 Each replica checks at most once per `VAULT_HEALTH_INTERVAL` (5s timeout) and
 serves the cached result in between.
 
+### Upstream credentials from Vault
+
+A remote's `vault_credentials_path` names a Vault secret (the logical path
+after `/v1/`, e.g. `kv/data/artifactapi/dockerhub` for KV v2) whose `username`
+and `password` fields authenticate upstream requests; for docker remotes they
+are sent to the registry's token endpoint, so a Docker Hub username + access
+token gets authenticated rate limits. It needs `VAULT_ADDR` and
+`VAULT_K8S_ROLE` (plus the other `VAULT_K8S_*`/`VAULT_CACERT` settings) and a
+policy granting `read` on the path; it cannot be combined with `github_app`.
+Secrets are cached per replica for 5 minutes, and the last good copy is reused
+while Vault is unreachable.
+
+### Serving stale on upstream errors
+
+When upstream answers `429` (including from a docker token endpoint), a cached
+copy is served instead of the error, and its freshness is re-armed for the
+mutable TTL. With `stale_on_error`, network errors and `5xx` do the same.
+
 ## Terraform
 
 Remotes and virtuals are managed by Terraform. Each package type has its own resource; see `docs/<type>/` for examples.
@@ -328,8 +346,8 @@ additive and idempotent for the same reason; a test enforces it.
 | `GITHUB_APP_API_HOSTS` | | Comma-separated GHES hosts an API-managed GitHub App's `api_base_url` may use besides `api.github.com` (default port only). Each entry is a bare hostname (default port only) or `host:port`; schemes, paths and trailing dots fail startup. Other hosts are rejected with `400` on PUT and refused for stored apps |
 | `GITHUB_APP_KEY_ENCRYPTION` | `none` | Encryption at rest for API-managed GitHub App private keys: `none`, `static` or `transit`. Invalid or partial config fails startup. See [Private key encryption](#private-key-encryption) |
 | `GITHUB_APP_KEY_ENCRYPTION_KEY` | | Static key: base64 of exactly 32 bytes. Required for `static`; decrypt-only under `transit` |
-| `VAULT_ADDR` | | `transit` mode: Vault address |
-| `VAULT_K8S_ROLE` | | `transit` mode: Vault Kubernetes auth role (required) |
+| `VAULT_ADDR` | | Vault address for `transit` mode and `vault_credentials_path` |
+| `VAULT_K8S_ROLE` | | Vault Kubernetes auth role for `transit` mode (required) and `vault_credentials_path` |
 | `VAULT_K8S_MOUNT` | `kubernetes` | `transit` mode: Kubernetes auth mount |
 | `VAULT_K8S_TOKEN_PATH` | `/var/run/secrets/kubernetes.io/serviceaccount/token` | `transit` mode: service account JWT, re-read on every login |
 | `VAULT_TRANSIT_MOUNT` | `transit` | `transit` mode: transit engine mount |

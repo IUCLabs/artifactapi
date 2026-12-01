@@ -116,6 +116,10 @@ func (h *RemotesHandler) create(w http.ResponseWriter, r *http.Request) {
 	if !h.validateGitHubApp(w, r, &remote) {
 		return
 	}
+	if err := remote.ValidateVaultCredentials(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
 	if err := h.db.CreateRemote(r.Context(), &remote); err != nil {
 		writeRemoteWriteError(w, err)
 		return
@@ -180,6 +184,10 @@ func (h *RemotesHandler) update(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if !h.validateGitHubApp(w, r, &remote) {
+		return
+	}
+	if err := remote.ValidateVaultCredentials(); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
 		return
 	}
 	if err := h.db.UpdateRemote(r.Context(), &remote); err != nil {

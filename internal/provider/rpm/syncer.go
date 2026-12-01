@@ -228,7 +228,12 @@ func (s *Syncer) process(ctx context.Context, job syncJob) {
 	scanCtx, cancel := context.WithTimeout(ctx, s.prov.scanTimeout)
 	defer cancel()
 
-	newEtag, changed, scanErr := s.prov.scanWithState(scanCtx, job.remote, s.store, etag)
+	var newEtag string
+	var changed bool
+	scanErr := provider.Recover(func() (err error) {
+		newEtag, changed, err = s.prov.scanWithState(scanCtx, job.remote, s.store, etag)
+		return err
+	})
 	if scanErr != nil {
 		slog.Error("github_rpm syncer: scan failed", "remote", job.remote.Name, "error", scanErr)
 	}

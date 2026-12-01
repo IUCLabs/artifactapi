@@ -29,6 +29,7 @@ type fakeStore struct {
 	mu         sync.Mutex
 	rows       map[string]provider.RPMMetadata
 	insertFail map[string]int // package name -> inserts left to fail
+	panics     bool           // InsertRPMMetadata panics
 }
 
 func newFakeStore() *fakeStore {
@@ -38,6 +39,9 @@ func newFakeStore() *fakeStore {
 func (f *fakeStore) InsertRPMMetadata(_ context.Context, m *provider.RPMMetadata) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	if f.panics {
+		panic("insert exploded")
+	}
 	if f.insertFail[m.Name] > 0 {
 		f.insertFail[m.Name]--
 		return errors.New("insert failed")

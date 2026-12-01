@@ -420,7 +420,7 @@ func (p *GitHubProvider) runScan(remote models.Remote, store provider.RemoteMeta
 	ctx, cancel := context.WithTimeout(context.Background(), p.scanTimeout)
 	defer cancel()
 
-	if err := p.scan(ctx, remote, store); err != nil {
+	if err := provider.Recover(func() error { return p.scan(ctx, remote, store) }); err != nil {
 		// Keep serving whatever metadata is already cached rather than 500ing.
 		slog.Error("github_rpm: release scan failed", "remote", remote.Name, "error", err)
 		return
@@ -497,7 +497,11 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 				_ = store.DeleteRPMMetadata(ctx, remote.Name, fp)
 			}
 
-			meta, err := p.deriveAsset(ctx, remote, asset, fp)
+			var meta *provider.RPMMetadata
+			err := provider.Recover(func() (err error) {
+				meta, err = p.deriveAsset(ctx, remote, asset, fp)
+				return err
+			})
 			if err != nil {
 				slog.Warn("github_rpm: derive asset failed", "remote", remote.Name, "asset", asset.Name, "error", err)
 				if !errors.Is(err, provider.ErrInvalidPackage) {
@@ -637,13 +641,7 @@ func (p *GitHubProvider) deriveAsset(ctx context.Context, remote models.Remote, 
 	for _, d := range pkg.Obsoletes() {
 		meta.Obsoletes = append(meta.Obsoletes, rpmDepFromEntry(d))
 	}
-	for _, f := range pkg.Files() {
-		rf := provider.RPMFile{Path: f.Name()}
-		if f.IsDir() {
-			rf.Type = "dir"
-		}
-		meta.Files = append(meta.Files, rf)
-	}
+	meta.Files = rpmFiles(&pkg.Header)
 
 	if meta.Requires == nil {
 		meta.Requires = []provider.RPMDep{}
@@ -656,9 +654,6 @@ func (p *GitHubProvider) deriveAsset(ctx context.Context, remote models.Remote, 
 	}
 	if meta.Obsoletes == nil {
 		meta.Obsoletes = []provider.RPMDep{}
-	}
-	if meta.Files == nil {
-		meta.Files = []provider.RPMFile{}
 	}
 	meta.Changelogs = []provider.RPMChangelog{}
 

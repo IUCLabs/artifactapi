@@ -206,6 +206,32 @@ func firstGroup(groups []string) string {
 	return "Unspecified"
 }
 
+// rpmFiles lists installed paths from the dirindexes/basenames/dirnames/modes
+// tags. rpmlib's Files() indexes every per-file tag and panics on headers that
+// omit one (LONGFILESIZES-only RPMs carry no FILESIZES), so entries with
+// inconsistent indexes are skipped instead.
+func rpmFiles(h *rpmlib.Header) []provider.RPMFile {
+	ixs := h.GetTag(1116).Int64Slice()
+	names := h.GetTag(1117).StringSlice()
+	dirs := h.GetTag(1118).StringSlice()
+	modes := h.GetTag(1030).Int64Slice()
+	files := []provider.RPMFile{}
+	for i, name := range names {
+		if i >= len(ixs) || ixs[i] < 0 || ixs[i] >= int64(len(dirs)) {
+			continue
+		}
+		f := provider.RPMFile{Path: dirs[ixs[i]] + name}
+		if i < len(modes) && modes[i]&0o170000 == 0o040000 {
+			f.Type = "dir"
+		}
+		files = append(files, f)
+	}
+	if skipped := len(names) - len(files); skipped > 0 {
+		slog.Debug("rpm metadata: skipped file entries with inconsistent indexes", "skipped", skipped, "total", len(names))
+	}
+	return files
+}
+
 func (p *Provider) ServeLocalIndex(w http.ResponseWriter, r *http.Request, files provider.FileStore, repoName, path string) bool {
 	if !strings.HasPrefix(path, "repodata/") {
 		return false

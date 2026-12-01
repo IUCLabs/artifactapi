@@ -18,7 +18,10 @@ type SecretReader interface {
 	Read(ctx context.Context, path string) (map[string]string, error)
 }
 
-const credentialsTTL = 5 * time.Minute
+const (
+	credentialsTTL   = 5 * time.Minute
+	credentialsRetry = time.Minute
+)
 
 type credentialEntry struct {
 	username, password string
@@ -31,6 +34,7 @@ type credentialEntry struct {
 type credentials struct {
 	reader SecretReader
 	ttl    time.Duration
+	retry  time.Duration
 	now    func() time.Time
 
 	group   singleflight.Group
@@ -39,7 +43,7 @@ type credentials struct {
 }
 
 func newCredentials(reader SecretReader) *credentials {
-	return &credentials{reader: reader, ttl: credentialsTTL, now: time.Now, entries: map[string]credentialEntry{}}
+	return &credentials{reader: reader, ttl: credentialsTTL, retry: credentialsRetry, now: time.Now, entries: map[string]credentialEntry{}}
 }
 
 // SetSecretReader enables vault_credentials_path on remotes.
@@ -67,24 +71,26 @@ func (e *Engine) withCredentials(ctx context.Context, remote models.Remote) (mod
 }
 
 func (c *credentials) get(ctx context.Context, path string) (credentialEntry, error) {
-	c.mu.Lock()
-	cached, ok := c.entries[path]
-	c.mu.Unlock()
-	if ok && c.now().Sub(cached.fetched) < c.ttl {
+	cached, ok := c.lookup(path)
+	if ok && c.fresh(cached) {
 		return cached, nil
 	}
 	v, err, _ := c.group.Do(path, func() (any, error) {
-		fields, err := c.reader.Read(context.WithoutCancel(ctx), path)
+		if cur, ok := c.lookup(path); ok && c.fresh(cur) {
+			return cur, nil
+		}
+		ent, err := c.read(ctx, path)
+		c.mu.Lock()
+		defer c.mu.Unlock()
 		if err != nil {
+			// Retry a failing Vault at most once per c.retry instead of on every request.
+			if cur, ok := c.entries[path]; ok {
+				cur.fetched = c.now().Add(c.retry - c.ttl)
+				c.entries[path] = cur
+			}
 			return nil, err
 		}
-		if fields["username"] == "" || fields["password"] == "" {
-			return nil, fmt.Errorf("secret has no username and password fields")
-		}
-		ent := credentialEntry{username: fields["username"], password: fields["password"], fetched: c.now()}
-		c.mu.Lock()
 		c.entries[path] = ent
-		c.mu.Unlock()
 		return ent, nil
 	})
 	if err != nil {
@@ -95,4 +101,26 @@ func (c *credentials) get(ctx context.Context, path string) (credentialEntry, er
 		return credentialEntry{}, err
 	}
 	return v.(credentialEntry), nil
+}
+
+func (c *credentials) lookup(path string) (credentialEntry, bool) {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	ent, ok := c.entries[path]
+	return ent, ok
+}
+
+func (c *credentials) fresh(ent credentialEntry) bool {
+	return c.now().Sub(ent.fetched) < c.ttl
+}
+
+func (c *credentials) read(ctx context.Context, path string) (credentialEntry, error) {
+	fields, err := c.reader.Read(context.WithoutCancel(ctx), path)
+	if err != nil {
+		return credentialEntry{}, err
+	}
+	if fields["username"] == "" || fields["password"] == "" {
+		return credentialEntry{}, fmt.Errorf("secret has no username and password fields")
+	}
+	return credentialEntry{username: fields["username"], password: fields["password"], fetched: c.now()}, nil
 }

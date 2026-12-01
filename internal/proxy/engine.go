@@ -163,8 +163,11 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 
 	remote, err = e.withCredentials(ctx, remote)
 	if err != nil {
-		if stale := e.serveStale(ctx, remote, path, up, err); stale != nil {
-			return stale, nil
+		if remote.StaleOnError {
+			if stale := e.serveStale(ctx, remote, path, up, err); stale != nil {
+				_ = e.cache.SetTTL(ctx, remote.Name, path, ttl)
+				return stale, nil
+			}
 		}
 		return nil, err
 	}
@@ -858,9 +861,10 @@ func sha256Hash(data []byte) string {
 }
 
 // cachedBearerToken returns a bearer token for the given challenge, reusing a
-// Redis-cached token for the same remote+challenge while it is still valid.
+// Redis-cached token for the same remote, username and challenge while it is
+// still valid.
 func (e *Engine) cachedBearerToken(ctx context.Context, wwwAuth string, remote models.Remote) (string, error) {
-	key := remote.Name + ":" + sha256Hash([]byte(wwwAuth))
+	key := remote.Name + ":" + sha256Hash([]byte(remote.Username+"\x00"+wwwAuth))
 	if tok, err := e.cache.GetToken(ctx, key); err == nil && tok != "" {
 		return tok, nil
 	}

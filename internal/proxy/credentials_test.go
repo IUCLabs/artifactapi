@@ -4,15 +4,11 @@ import (
 	"context"
 	"errors"
 	"net/http"
-	"net/http/httptest"
 	"sync"
-	"sync/atomic"
 	"testing"
 	"time"
 
-	_ "github.com/IUCLabs/artifactapi/internal/provider/docker"
 	"github.com/IUCLabs/artifactapi/pkg/models"
-	goredis "github.com/redis/go-redis/v9"
 )
 
 type fakeSecrets struct {
@@ -20,9 +16,13 @@ type fakeSecrets struct {
 	fields map[string]string
 	err    error
 	reads  int
+	gate   chan struct{}
 }
 
 func (f *fakeSecrets) Read(_ context.Context, path string) (map[string]string, error) {
+	if f.gate != nil {
+		<-f.gate
+	}
 	f.mu.Lock()
 	defer f.mu.Unlock()
 	f.reads++
@@ -41,45 +41,105 @@ func (f *fakeSecrets) set(fields map[string]string, err error) {
 	f.mu.Unlock()
 }
 
+func (f *fakeSecrets) readCount() int {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.reads
+}
+
 func credRemote() models.Remote {
 	return models.Remote{Name: "creds", RepoType: models.RepoTypeRemote, VaultCredentialsPath: "kv/data/dockerhub"}
+}
+
+func fixedClock(e *Engine) *time.Time {
+	now := time.Unix(1_700_000_000, 0)
+	e.creds.now = func() time.Time { return now }
+	return &now
 }
 
 func TestWithCredentialsCachesAndRefreshes(t *testing.T) {
 	secrets := &fakeSecrets{fields: map[string]string{"username": "bot", "password": "pat1"}}
 	e := &Engine{}
 	e.SetSecretReader(secrets)
-	now := time.Unix(1_700_000_000, 0)
-	e.creds.now = func() time.Time { return now }
+	now := fixedClock(e)
 
 	r, err := e.withCredentials(context.Background(), credRemote())
 	if err != nil || r.Username != "bot" || r.Password != "pat1" {
 		t.Fatalf("first resolve = %q/%q, %v", r.Username, r.Password, err)
 	}
 	secrets.set(map[string]string{"username": "bot", "password": "pat2"}, nil)
-	if r, _ = e.withCredentials(context.Background(), credRemote()); r.Password != "pat1" || secrets.reads != 1 {
-		t.Errorf("within TTL: password=%q reads=%d, want cached pat1 and one read", r.Password, secrets.reads)
+	if r, _ = e.withCredentials(context.Background(), credRemote()); r.Password != "pat1" || secrets.readCount() != 1 {
+		t.Errorf("within TTL: password=%q reads=%d, want cached pat1 and one read", r.Password, secrets.readCount())
 	}
-	now = now.Add(credentialsTTL)
+	*now = now.Add(credentialsTTL)
 	if r, _ = e.withCredentials(context.Background(), credRemote()); r.Password != "pat2" {
 		t.Errorf("after TTL: password=%q, want rotated pat2", r.Password)
 	}
 }
 
-func TestWithCredentialsKeepsLastGoodOnVaultError(t *testing.T) {
+func TestWithCredentialsBacksOffWhileVaultDown(t *testing.T) {
 	secrets := &fakeSecrets{fields: map[string]string{"username": "bot", "password": "pat"}}
 	e := &Engine{}
 	e.SetSecretReader(secrets)
-	now := time.Unix(1_700_000_000, 0)
-	e.creds.now = func() time.Time { return now }
+	now := fixedClock(e)
 	if _, err := e.withCredentials(context.Background(), credRemote()); err != nil {
 		t.Fatal(err)
 	}
 	secrets.set(nil, errors.New("vault sealed"))
-	now = now.Add(2 * credentialsTTL)
-	r, err := e.withCredentials(context.Background(), credRemote())
-	if err != nil || r.Password != "pat" {
-		t.Errorf("vault down: %q, %v; want last good credentials", r.Password, err)
+	*now = now.Add(2 * credentialsTTL)
+
+	for i := 0; i < 20; i++ {
+		r, err := e.withCredentials(context.Background(), credRemote())
+		if err != nil || r.Password != "pat" {
+			t.Fatalf("vault down: %q, %v; want last good credentials", r.Password, err)
+		}
+	}
+	if n := secrets.readCount(); n != 2 {
+		t.Errorf("reads after 20 calls with Vault down = %d, want 2 (initial + one retry)", n)
+	}
+
+	*now = now.Add(credentialsRetry - time.Second)
+	_, _ = e.withCredentials(context.Background(), credRemote())
+	if n := secrets.readCount(); n != 2 {
+		t.Errorf("reads before the retry interval = %d, want 2", n)
+	}
+	*now = now.Add(time.Second)
+	secrets.set(map[string]string{"username": "bot", "password": "pat2"}, nil)
+	if r, _ := e.withCredentials(context.Background(), credRemote()); r.Password != "pat2" || secrets.readCount() != 3 {
+		t.Errorf("after the retry interval: password=%q reads=%d, want pat2 and a third read", r.Password, secrets.readCount())
+	}
+}
+
+func TestWithCredentialsConcurrentCallsReadOnce(t *testing.T) {
+	secrets := &fakeSecrets{fields: map[string]string{"username": "bot", "password": "pat"}, gate: make(chan struct{})}
+	e := &Engine{}
+	e.SetSecretReader(secrets)
+
+	const n = 50
+	var wg sync.WaitGroup
+	errs := make(chan error, n)
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			r, err := e.withCredentials(context.Background(), credRemote())
+			if err == nil && r.Password != "pat" {
+				err = errors.New("wrong password " + r.Password)
+			}
+			errs <- err
+		}()
+	}
+	time.Sleep(50 * time.Millisecond)
+	close(secrets.gate)
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got := secrets.readCount(); got != 1 {
+		t.Errorf("Vault reads for %d concurrent calls = %d, want 1", n, got)
 	}
 }
 
@@ -107,94 +167,31 @@ func TestWithCredentialsErrors(t *testing.T) {
 	}
 }
 
-// registry mimics Docker Hub: manifests need a bearer token, the token
-// endpoint only issues "authed" for the right basic credentials, and either
-// side can be switched to 429.
-type registry struct {
-	*httptest.Server
-	manifest429 atomic.Bool
-	token429    atomic.Bool
-	tokenAuths  atomic.Int64
-	manifestGET atomic.Int64
-}
-
-func newRegistry(t *testing.T) *registry {
-	reg := &registry{}
-	reg.Server = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		switch r.URL.Path {
-		case "/token":
-			if reg.token429.Load() {
-				w.WriteHeader(http.StatusTooManyRequests)
-				return
-			}
-			tok := "anonymous"
-			if u, p, ok := r.BasicAuth(); ok && u == "bot" && p == "pat" {
-				reg.tokenAuths.Add(1)
-				tok = "authed"
-			}
-			_, _ = w.Write([]byte(`{"token":"` + tok + `","expires_in":300}`))
-		case "/v2/library/alpine/manifests/latest":
-			if reg.manifest429.Load() {
-				w.WriteHeader(http.StatusTooManyRequests)
-				return
-			}
-			if r.Header.Get("Authorization") != "Bearer authed" {
-				w.Header().Set("Www-Authenticate", `Bearer realm="`+reg.URL+`/token",service="registry.docker.io",scope="repository:library/alpine:pull"`)
-				w.WriteHeader(http.StatusUnauthorized)
-				return
-			}
-			reg.manifestGET.Add(1)
-			w.Header().Set("Content-Type", "application/vnd.oci.image.index.v1+json")
-			_, _ = w.Write([]byte(`{"schemaVersion":2}`))
-		default:
-			http.NotFound(w, r)
-		}
-	}))
-	t.Cleanup(reg.Close)
-	return reg
-}
-
-func dropTokens(t *testing.T, remote string) {
-	t.Helper()
-	opts, err := goredis.ParseURL(testRedis)
-	if err != nil {
-		t.Fatal(err)
-	}
-	c := goredis.NewClient(opts)
-	defer func() { _ = c.Close() }()
-	keys, err := c.Keys(context.Background(), "token:"+remote+":*").Result()
-	if err != nil {
-		t.Fatal(err)
-	}
-	if len(keys) > 0 {
-		_ = c.Del(context.Background(), keys...).Err()
-	}
-}
-
-const alpineLatest = "library/alpine/manifests/latest"
-
-func dockerEngine(t *testing.T) *Engine {
-	t.Helper()
+func dockerEngine(secrets SecretReader) *Engine {
 	e := NewEngine(testDB, testCache, testEngine.store)
-	e.SetSecretReader(&fakeSecrets{fields: map[string]string{"username": "bot", "password": "pat"}})
+	e.SetSecretReader(secrets)
 	return e
 }
 
-func dockerRemote(t *testing.T, name, baseURL string) models.Remote {
-	t.Helper()
-	return seed(t, models.Remote{
-		Name: name, PackageType: models.PackageDocker, RepoType: models.RepoTypeRemote,
-		BaseURL: baseURL, MutableTTL: 60, VaultCredentialsPath: "kv/data/dockerhub",
-	})
+func goodSecrets() *fakeSecrets {
+	return &fakeSecrets{fields: map[string]string{"username": "bot", "password": "pat"}}
+}
+
+func credDockerRemote(name, baseURL string, staleOnError bool) models.Remote {
+	r := dockerRemote(name, baseURL, staleOnError)
+	r.VaultCredentialsPath = "kv/data/dockerhub"
+	return r
 }
 
 func TestDockerVaultCredentialsAuthenticateTokenRequest(t *testing.T) {
 	requireStack(t)
 	reg := newRegistry(t)
-	e := dockerEngine(t)
-	r := dockerRemote(t, "eng-docker-auth", reg.URL)
+	reg.requireAuth.Store(true)
+	e := dockerEngine(goodSecrets())
+	r := seed(t, credDockerRemote("eng-docker-auth", reg.URL, false))
+	p := prov(t, models.PackageDocker)
 
-	res, err := e.Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
+	res, err := e.Fetch(context.Background(), r, alpineLatest, p)
 	if err != nil {
 		t.Fatalf("authenticated fetch: %v", err)
 	}
@@ -205,55 +202,67 @@ func TestDockerVaultCredentialsAuthenticateTokenRequest(t *testing.T) {
 		t.Errorf("token requests with credentials = %d, want 1", reg.tokenAuths.Load())
 	}
 
-	anon := r
-	anon.Name, anon.VaultCredentialsPath = "eng-docker-anon", ""
-	seed(t, anon)
+	anon := seed(t, dockerRemote("eng-docker-anon", reg.URL, false))
 	var pe *ProxyError
-	if _, err := e.Fetch(context.Background(), anon, alpineLatest, prov(t, models.PackageDocker)); !errors.As(err, &pe) || pe.Status != http.StatusUnauthorized {
+	if _, err := e.Fetch(context.Background(), anon, alpineLatest, p); !errors.As(err, &pe) || pe.Status != http.StatusUnauthorized {
 		t.Errorf("anonymous token must be rejected by the fake registry: %v", err)
 	}
 }
 
-func TestDockerManifest429ServesCachedCopy(t *testing.T) {
+func TestDockerBearerTokenCacheIsPerUsername(t *testing.T) {
 	requireStack(t)
 	reg := newRegistry(t)
-	e := dockerEngine(t)
-	r := dockerRemote(t, "eng-docker-429", reg.URL)
+	e := dockerEngine(goodSecrets())
+	r := seed(t, dockerRemote("eng-docker-token-key", reg.URL, false))
 	p := prov(t, models.PackageDocker)
 
-	if res, err := e.Fetch(context.Background(), r, alpineLatest, p); err != nil {
-		t.Fatal(err)
-	} else {
-		_ = readAll(t, res)
+	res, err := e.Fetch(context.Background(), r, alpineLatest, p)
+	if err != nil {
+		t.Fatalf("anonymous fetch: %v", err)
 	}
+	_ = readAll(t, res)
 
-	for name, limit := range map[string]*atomic.Bool{"manifest": &reg.manifest429, "token": &reg.token429} {
-		limit.Store(true)
-		_ = testCache.ForgetPath(context.Background(), r.Name, alpineLatest)
-		dropTokens(t, r.Name)
-		res, err := e.Fetch(context.Background(), r, alpineLatest, p)
-		if err != nil {
-			t.Fatalf("%s 429 with a cached manifest: %v", name, err)
-		}
-		if body := readAll(t, res); body != `{"schemaVersion":2}` || res.Source != "cache" {
-			t.Errorf("%s 429: got %q from %s, want the cached manifest", name, body, res.Source)
-		}
-		limit.Store(false)
+	reg.requireAuth.Store(true)
+	_ = testCache.ForgetPath(context.Background(), r.Name, alpineLatest)
+	r.VaultCredentialsPath = "kv/data/dockerhub"
+	res, err = e.Fetch(context.Background(), r, alpineLatest, p)
+	if err != nil {
+		t.Fatalf("fetch after enabling credentials reused the anonymous token: %v", err)
 	}
-	if n := reg.manifestGET.Load(); n != 1 {
-		t.Errorf("upstream manifest GETs = %d, want only the initial fetch", n)
+	if res.Source != "remote" || reg.tokenAuths.Load() != 1 {
+		t.Errorf("source=%s authed token requests=%d, want a fresh authed token", res.Source, reg.tokenAuths.Load())
 	}
+	_ = readAll(t, res)
 }
 
-func TestDockerManifest429WithoutCacheFails(t *testing.T) {
+func TestDockerVaultFailureServesStaleOnlyWithStaleOnError(t *testing.T) {
 	requireStack(t)
-	reg := newRegistry(t)
-	reg.manifest429.Store(true)
-	r := dockerRemote(t, "eng-docker-429-cold", reg.URL)
+	for _, staleOnError := range []bool{true, false} {
+		reg := newRegistry(t)
+		name := "eng-docker-vault-down-off"
+		if staleOnError {
+			name = "eng-docker-vault-down-on"
+		}
+		r := seed(t, credDockerRemote(name, reg.URL, staleOnError))
+		p := prov(t, models.PackageDocker)
+		warmManifest(t, dockerEngine(goodSecrets()), r)
 
-	_, err := dockerEngine(t).Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
-	var pe *ProxyError
-	if !errors.As(err, &pe) || pe.Status != http.StatusTooManyRequests {
-		t.Errorf("cold 429 = %v, want a 429 ProxyError", err)
+		res, err := dockerEngine(&fakeSecrets{err: errors.New("vault sealed")}).Fetch(context.Background(), r, alpineLatest, p)
+		if !staleOnError {
+			var pe *ProxyError
+			if !errors.As(err, &pe) || pe.Status != http.StatusBadGateway {
+				t.Errorf("Vault down without stale_on_error = %v, want a 502 ProxyError", err)
+			}
+			continue
+		}
+		if err != nil {
+			t.Fatalf("Vault down with stale_on_error: %v", err)
+		}
+		if body := readAll(t, res); body != `{"schemaVersion":2}` || res.Source != "cache" {
+			t.Errorf("got %q from %s, want the cached manifest", body, res.Source)
+		}
+		if fresh, _ := testCache.CheckTTL(context.Background(), r.Name, alpineLatest); !fresh {
+			t.Error("serving stale on a Vault failure should re-arm the TTL")
+		}
 	}
 }

@@ -202,8 +202,9 @@ serves the cached result in between.
 ### Serving stale on upstream errors
 
 When upstream answers `429` (including from a docker token endpoint), a cached
-copy is served instead of the error and its TTL is re-armed. With `stale_on_error`, network errors and `5xx` (including from a
-docker token endpoint) do the same.
+copy is served instead of the error and its TTL is re-armed. With
+`stale_on_error`, network errors and `5xx` (including from a docker token
+endpoint) do the same.
 
 ## Terraform
 

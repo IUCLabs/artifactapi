@@ -15,7 +15,7 @@ Every proxied request on a remote is classified as **denied**, **immutable** or
 | `mutable_ttl` | Seconds a mutable path stays fresh. `0` also means never expires. Omitted on create, it defaults to `3600`; omitted on update, the stored value is kept. |
 | `sync_interval` | github_rpm/github_deb/github_alpine only. Seconds between background release re-scans, at a stable per-remote offset. Unset (`0`) re-scans no more often than `mutable_ttl`. |
 | `check_mutable` | When a mutable path's `mutable_ttl` expires, sends a conditional `HEAD` (`If-None-Match`) with the stored upstream ETag. A `304` re-arms the TTL and serves the stored copy; anything else refetches in full. The ETag is kept for `max(10 × mutable_ttl, 7 days)`, re-armed on each `304`, so idle paths age out. It is only stored when `check_mutable` is set and `mutable_ttl` is non-zero, and never for immutable paths. |
-| `stale_on_error` | On an upstream network error or `5xx`, serve the stored copy instead of failing. An upstream `429` always serves the stored copy when one exists. |
+| `stale_on_error` | On an upstream network error or `5xx`, serve the stored copy instead of failing. An upstream `429` always serves the stored copy when one exists. A copy served stale stays fresh for `min(TTL, 60s)`, then upstream is retried. |
 | `serve_stale` | rpm/deb/alpine virtual members only. When a virtual re-merges, use this member's previous index at once and refresh it in the background; the next merge picks up the refresh. The first merge still waits, and so does any merge once the previous index is over an hour old, so a member that keeps failing surfaces its error. Default `false`. |
 | `quarantine_enabled` / `quarantine_days` | Refuses immutable artifacts published less than `quarantine_days` (default `3`) ago. See [Quarantine](#quarantine). |
 | `mirrorlist` / `mirror_strategy` | rpm/deb/alpine only. Upstream pool is `[base_url] + mirrorlist`; `round_robin` (default) rotates the starting mirror, `least_conn` starts at the one with the fewest in-flight requests. Network errors and 5xx fail over to the next mirror; other statuses return as-is. |
@@ -49,7 +49,7 @@ So `blocklist` beats the allowlist, and `immutable_patterns` beats
 | Stored as | content-addressed blob (sha256), streamed | per-path index object, buffered; links may be rewritten to point back at the remote |
 | Fresh for | `immutable_ttl` (`0` = forever) | `mutable_ttl` |
 | After expiry | refetched from upstream | revalidated with `If-None-Match` when `check_mutable` is set and an ETag is stored, else refetched |
-| Upstream down | `stale_on_error` serves the stored copy and re-arms the TTL (a `429` does so regardless); an open circuit breaker always serves stale if a copy exists, else 503 | same |
+| Upstream down | `stale_on_error` serves the stored copy, fresh for `min(TTL, 60s)` before upstream is retried (a `429` does so regardless); an open circuit breaker always serves stale if a copy exists, else 503 | same |
 
 Concurrent misses on one path share a fetch lock. Waiters poll the store for
 up to 5s instead of all going upstream.

@@ -8,6 +8,7 @@ import (
 	"net/http/httptest"
 	"sync/atomic"
 	"testing"
+	"time"
 
 	_ "github.com/IUCLabs/artifactapi/internal/provider/docker"
 	"github.com/IUCLabs/artifactapi/pkg/models"
@@ -99,37 +100,126 @@ func warmManifest(t *testing.T, e *Engine, r models.Remote) {
 	dropTokens(t, r.Name)
 }
 
-func TestDocker429ServesCachedCopy(t *testing.T) {
+func freshnessTTL(t *testing.T, remote string) time.Duration {
+	t.Helper()
+	opts, err := goredis.ParseURL(testRedis)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c := goredis.NewClient(opts)
+	defer func() { _ = c.Close() }()
+	d, err := c.PTTL(context.Background(), "ttl:"+remote+":"+alpineLatest).Result()
+	if err != nil {
+		t.Fatal(err)
+	}
+	return d
+}
+
+func TestDocker429ServesCachedCopyForRetryWindow(t *testing.T) {
+	requireStack(t)
+	for _, side := range []string{"manifest", "token"} {
+		t.Run(side, func(t *testing.T) {
+			reg := newRegistry(t)
+			status := &reg.manifestStatus
+			if side == "token" {
+				status = &reg.tokenStatus
+			}
+			e := NewEngine(testDB, testCache, testEngine.store)
+			rm := dockerRemote("eng-docker-429-"+side, reg.URL, false)
+			rm.MutableTTL = 3600
+			r := seed(t, rm)
+			warmManifest(t, e, r)
+			p := prov(t, models.PackageDocker)
+
+			status.Store(http.StatusTooManyRequests)
+			res, err := e.Fetch(context.Background(), r, alpineLatest, p)
+			if err != nil {
+				t.Fatalf("429 with a cached manifest: %v", err)
+			}
+			if body := readAll(t, res); body != `{"schemaVersion":2}` || res.Source != "cache" {
+				t.Errorf("got %q from %s, want the cached manifest", body, res.Source)
+			}
+			if d := freshnessTTL(t, r.Name); d <= 0 || d > staleRetryWindow {
+				t.Errorf("freshness after serving stale = %v, want within (0, %v], not the 3600s mutable_ttl", d, staleRetryWindow)
+			}
+
+			hits := reg.manifestHits.Load()
+			res, err = e.Fetch(context.Background(), r, alpineLatest, p)
+			if err != nil {
+				t.Fatalf("refetch within the retry window: %v", err)
+			}
+			_ = readAll(t, res)
+			if n := reg.manifestHits.Load(); n != hits || res.Source != "cache" {
+				t.Errorf("refetch within the retry window went upstream (%d manifest hits, source %s), want the cache", n-hits, res.Source)
+			}
+
+			status.Store(0)
+			_ = testCache.ForgetPath(context.Background(), r.Name, alpineLatest)
+			res, err = e.Fetch(context.Background(), r, alpineLatest, p)
+			if err != nil {
+				t.Fatalf("refetch after the retry window: %v", err)
+			}
+			_ = readAll(t, res)
+			if res.Source != "remote" || reg.manifestGET.Load() != 2 {
+				t.Errorf("refetch after the retry window served %s with %d manifest GETs, want a revalidation upstream", res.Source, reg.manifestGET.Load())
+			}
+		})
+	}
+}
+
+func TestStaleTTLCapsAtRetryWindow(t *testing.T) {
+	cases := []struct{ ttl, want time.Duration }{
+		{0, staleRetryWindow},
+		{time.Second, time.Second},
+		{staleRetryWindow, staleRetryWindow},
+		{time.Hour, staleRetryWindow},
+	}
+	for _, c := range cases {
+		if got := staleTTL(c.ttl); got != c.want {
+			t.Errorf("staleTTL(%v) = %v, want %v", c.ttl, got, c.want)
+		}
+	}
+}
+
+func TestDockerNetworkErrorServesStaleOnlyWithStaleOnError(t *testing.T) {
+	requireStack(t)
+	for _, staleOnError := range []bool{true, false} {
+		t.Run(fmt.Sprintf("stale_on_error=%v", staleOnError), func(t *testing.T) {
+			reg := newRegistry(t)
+			e := NewEngine(testDB, testCache, testEngine.store)
+			r := seed(t, dockerRemote(fmt.Sprintf("eng-docker-down-%v", staleOnError), reg.URL, staleOnError))
+			warmManifest(t, e, r)
+			reg.Close()
+
+			res, err := e.Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
+			if !staleOnError {
+				if err == nil || !isNetworkError(err) {
+					t.Errorf("unreachable registry without stale_on_error = %v, want the network error", err)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatalf("unreachable registry with stale_on_error: %v", err)
+			}
+			if body := readAll(t, res); body != `{"schemaVersion":2}` || res.Source != "cache" {
+				t.Errorf("got %q from %s, want the cached manifest", body, res.Source)
+			}
+		})
+	}
+}
+
+func TestFetchLocalErrorNeverServesStale(t *testing.T) {
 	requireStack(t)
 	reg := newRegistry(t)
 	e := NewEngine(testDB, testCache, testEngine.store)
-	r := seed(t, dockerRemote("eng-docker-429", reg.URL, false))
+	r := seed(t, dockerRemote("eng-docker-no-base-url", reg.URL, true))
 	warmManifest(t, e, r)
+	r.BaseURL = ""
 
-	for name, status := range map[string]*atomic.Int32{"manifest": &reg.manifestStatus, "token": &reg.tokenStatus} {
-		status.Store(http.StatusTooManyRequests)
-		res, err := e.Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
-		if err != nil {
-			t.Fatalf("%s 429 with a cached manifest: %v", name, err)
-		}
-		if body := readAll(t, res); body != `{"schemaVersion":2}` || res.Source != "cache" {
-			t.Errorf("%s 429: got %q from %s, want the cached manifest", name, body, res.Source)
-		}
-		hits := reg.manifestHits.Load()
-		res, err = e.Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
-		if err != nil {
-			t.Fatalf("%s refetch after serving stale: %v", name, err)
-		}
-		_ = readAll(t, res)
-		if n := reg.manifestHits.Load(); n != hits || res.Source != "cache" {
-			t.Errorf("%s refetch within mutable_ttl went upstream (%d manifest hits, source %s), want the re-armed TTL to serve the cache", name, n-hits, res.Source)
-		}
-		status.Store(0)
-		_ = testCache.ForgetPath(context.Background(), r.Name, alpineLatest)
-		dropTokens(t, r.Name)
-	}
-	if n := reg.manifestGET.Load(); n != 1 {
-		t.Errorf("upstream manifest GETs = %d, want only the initial fetch", n)
+	_, err := e.Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
+	var pe *ProxyError
+	if !errors.As(err, &pe) || pe.Status != http.StatusBadGateway || pe.Upstream {
+		t.Errorf("missing base_url on a cached path = %v, want the local 502, not the cached copy", err)
 	}
 }
 

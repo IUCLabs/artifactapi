@@ -21,6 +21,8 @@ type registry struct {
 	manifestStatus atomic.Int32
 	tokenStatus    atomic.Int32
 	manifestGET    atomic.Int64
+	manifestHits   atomic.Int64
+	tokenRealm     atomic.Pointer[string]
 }
 
 func newRegistry(t *testing.T) *registry {
@@ -34,12 +36,17 @@ func newRegistry(t *testing.T) *registry {
 			}
 			_, _ = w.Write([]byte(`{"token":"anonymous","expires_in":300}`))
 		case "/v2/library/alpine/manifests/latest":
+			reg.manifestHits.Add(1)
 			if s := reg.manifestStatus.Load(); s != 0 {
 				w.WriteHeader(int(s))
 				return
 			}
 			if r.Header.Get("Authorization") == "" {
-				w.Header().Set("Www-Authenticate", `Bearer realm="`+reg.URL+`/token",service="registry.docker.io",scope="repository:library/alpine:pull"`)
+				realm := reg.URL + "/token"
+				if p := reg.tokenRealm.Load(); p != nil {
+					realm = *p
+				}
+				w.Header().Set("Www-Authenticate", `Bearer realm="`+realm+`",service="registry.docker.io",scope="repository:library/alpine:pull"`)
 				w.WriteHeader(http.StatusUnauthorized)
 				return
 			}
@@ -107,6 +114,15 @@ func TestDocker429ServesCachedCopy(t *testing.T) {
 		}
 		if body := readAll(t, res); body != `{"schemaVersion":2}` || res.Source != "cache" {
 			t.Errorf("%s 429: got %q from %s, want the cached manifest", name, body, res.Source)
+		}
+		hits := reg.manifestHits.Load()
+		res, err = e.Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
+		if err != nil {
+			t.Fatalf("%s refetch after serving stale: %v", name, err)
+		}
+		_ = readAll(t, res)
+		if n := reg.manifestHits.Load(); n != hits || res.Source != "cache" {
+			t.Errorf("%s refetch within mutable_ttl went upstream (%d manifest hits, source %s), want the re-armed TTL to serve the cache", name, n-hits, res.Source)
 		}
 		status.Store(0)
 		_ = testCache.ForgetPath(context.Background(), r.Name, alpineLatest)
@@ -177,5 +193,61 @@ func TestDockerTokenEndpoint5xxIsProxyError(t *testing.T) {
 	}
 	if _, err := testEngine.Head(context.Background(), r, alpineLatest, p); !errors.As(err, &pe) || pe.Status != http.StatusBadGateway {
 		t.Errorf("head with token endpoint 502 = %v, want a 502 ProxyError, not 401", err)
+	}
+}
+
+func TestDockerTokenEndpointUnreachableServesStale(t *testing.T) {
+	requireStack(t)
+	dead := httptest.NewServer(http.NotFoundHandler())
+	realm := dead.URL + "/token"
+	dead.Close()
+	reg := newRegistry(t)
+	e := NewEngine(testDB, testCache, testEngine.store)
+	r := seed(t, dockerRemote("eng-docker-token-down", reg.URL, true))
+	warmManifest(t, e, r)
+	reg.tokenRealm.Store(&realm)
+
+	res, err := e.Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
+	if err != nil {
+		t.Fatalf("unreachable token endpoint with stale_on_error: %v", err)
+	}
+	if body := readAll(t, res); body != `{"schemaVersion":2}` || res.Source != "cache" {
+		t.Errorf("got %q from %s, want the cached manifest", body, res.Source)
+	}
+}
+
+func TestDockerClientErrorsNeverServeStale(t *testing.T) {
+	requireStack(t)
+	for _, status := range []int{http.StatusNotFound, http.StatusForbidden} {
+		t.Run(fmt.Sprint(status), func(t *testing.T) {
+			reg := newRegistry(t)
+			e := NewEngine(testDB, testCache, testEngine.store)
+			r := seed(t, dockerRemote(fmt.Sprintf("eng-docker-%d", status), reg.URL, true))
+			warmManifest(t, e, r)
+			reg.manifestStatus.Store(int32(status))
+
+			_, err := e.Fetch(context.Background(), r, alpineLatest, prov(t, models.PackageDocker))
+			var pe *ProxyError
+			if !errors.As(err, &pe) || pe.Status != status {
+				t.Errorf("upstream %d on a cached path = %v, want the %d, not the cached copy", status, err, status)
+			}
+		})
+	}
+}
+
+func TestUpstreamStatusIgnoresLocalErrors(t *testing.T) {
+	local := []error{
+		&ProxyError{Status: http.StatusServiceUnavailable, Message: "quarantine check unavailable"},
+		&ProxyError{Status: http.StatusBadGateway, Message: "no upstream base_url configured"},
+		errors.New("plain"),
+	}
+	for _, err := range local {
+		if s := upstreamStatus(err); s != 0 {
+			t.Errorf("upstreamStatus(%v) = %d, want 0 for a local error", err, s)
+		}
+	}
+	wrapped := fmt.Errorf("fetch: %w", &ProxyError{Status: http.StatusTooManyRequests, Upstream: true})
+	if s := upstreamStatus(wrapped); s != http.StatusTooManyRequests {
+		t.Errorf("upstreamStatus(upstream 429) = %d, want 429", s)
 	}
 }

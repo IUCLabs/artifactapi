@@ -203,19 +203,22 @@ serves the cached result in between.
 
 A remote's `vault_credentials_path` names a Vault secret (the logical path
 after `/v1/`, e.g. `kv/data/artifactapi/dockerhub` for KV v2) whose `username`
-and `password` fields authenticate upstream requests; for docker remotes they
-are sent to the registry's token endpoint, so a Docker Hub username + access
-token gets authenticated rate limits. It needs `VAULT_ADDR` and
+and `password` fields replace the remote's upstream username/password. Any
+remote that authenticates upstream with basic auth uses them; docker remotes
+also send them to the registry's token endpoint, so a Docker Hub username +
+access token gets authenticated rate limits. It needs `VAULT_ADDR` and
 `VAULT_K8S_ROLE` (plus the other `VAULT_K8S_*`/`VAULT_CACERT` settings) and a
-policy granting `read` on the path; it cannot be combined with `github_app`.
-Secrets are cached per replica for 5 minutes, and the last good copy is reused
-while Vault is unreachable.
+policy granting `read` on the path; it cannot be combined with `github_app` or
+a stored username/password. Secrets are cached per replica for 5 minutes. While
+Vault is unreachable the last good copy is reused and Vault is retried at most
+once a minute.
 
 ### Serving stale on upstream errors
 
 When upstream answers `429` (including from a docker token endpoint), a cached
-copy is served instead of the error, and its freshness is re-armed for the
-mutable TTL. With `stale_on_error`, network errors and `5xx` do the same.
+copy is served instead of the error and its TTL is re-armed. With
+`stale_on_error`, network errors and `5xx` (including from a docker token
+endpoint) do the same.
 
 ## Terraform
 

@@ -6,6 +6,8 @@ Shared classification, TTL and eviction rules: [caching](../common/caching.md).
 |---|---|---|
 | `docker` | tag manifests, `/tags/list` | blobs, digest manifests |
 
+A cached tag manifest is served when Docker Hub answers `429`.
+
 ## Terraform
 
 ```hcl

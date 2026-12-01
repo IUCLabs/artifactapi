@@ -199,6 +199,12 @@ which also proves auth and policy but is a billed operation on Vault Enterprise.
 Each replica checks at most once per `VAULT_HEALTH_INTERVAL` (5s timeout) and
 serves the cached result in between.
 
+### Serving stale on upstream errors
+
+When upstream answers `429` (including from a docker token endpoint), a cached
+copy is served instead of the error and its TTL is re-armed. With `stale_on_error`, network errors and `5xx` (including from a
+docker token endpoint) do the same.
+
 ## Terraform
 
 Remotes and virtuals are managed by Terraform. Each package type has its own resource; see `docs/<type>/` for examples.

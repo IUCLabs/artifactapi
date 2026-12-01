@@ -205,13 +205,9 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 		if isNetworkError(err) {
 			e.circuit.RecordFailure(ctx, remote.BreakerName())
 		}
-		if up && remote.StaleOnError && isNetworkError(err) {
-			_ = e.cache.SetTTL(ctx, remote.Name, path, ttl)
-			stale, serr := e.serveFromStore(ctx, remote, path)
-			if serr == nil {
-				slog.Warn("serving stale on upstream error", "remote", remote.Name, "path", path, "error", err)
-				stale.Source = "cache"
-				e.logAccess(remote.Name, path, true, stale.Size, 0)
+		if (remote.StaleOnError && (isNetworkError(err) || upstreamStatus(err) >= 500)) || upstreamStatus(err) == http.StatusTooManyRequests {
+			if stale := e.serveStale(ctx, remote, path, up, err); stale != nil {
+				_ = e.cache.SetTTL(ctx, remote.Name, path, ttl)
 				return stale, nil
 			}
 		}
@@ -221,6 +217,31 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	e.circuit.RecordSuccess(ctx, remote.BreakerName())
 	e.logAccess(remote.Name, path, false, result.Size, upstreamMS)
 	return result, nil
+}
+
+// serveStale returns the stored copy of path after an upstream failure, or nil
+// when the store is down or holds no copy.
+func (e *Engine) serveStale(ctx context.Context, remote models.Remote, path string, up bool, cause error) *FetchResult {
+	if !up {
+		return nil
+	}
+	stale, err := e.serveFromStore(ctx, remote, path)
+	if err != nil {
+		return nil
+	}
+	slog.Warn("serving stale on upstream error", "remote", remote.Name, "path", path, "error", cause)
+	stale.Source = "cache"
+	e.logAccess(remote.Name, path, true, stale.Size, 0)
+	return stale
+}
+
+// upstreamStatus is the HTTP status carried by err, or 0.
+func upstreamStatus(err error) int {
+	var pe *ProxyError
+	if errors.As(err, &pe) {
+		return pe.Status
+	}
+	return 0
 }
 
 // Evict drops path from every cache layer (artifact row, index object, Redis
@@ -406,6 +427,9 @@ func (e *Engine) headUpstreamOnce(ctx context.Context, remote models.Remote, pat
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
 		token, _, terr := fetchBearerToken(ctx, resp.Header.Get("Www-Authenticate"), remote)
+		if upstreamStatus(terr) != 0 {
+			return nil, terr
+		}
 		if terr == nil && token != "" {
 			resp, err = doHead(http.Header{"Authorization": []string{"Bearer " + token}})
 			if err != nil {
@@ -490,6 +514,9 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
 		token, err := e.cachedBearerToken(ctx, resp.Header.Get("Www-Authenticate"), remote)
+		if upstreamStatus(err) != 0 {
+			return nil, err
+		}
 		if err == nil && token != "" {
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 			req2.Header.Set("Authorization", "Bearer "+token)
@@ -888,6 +915,9 @@ func fetchBearerToken(ctx context.Context, wwwAuth string, remote models.Remote)
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return "", 0, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream token endpoint returned %d", resp.StatusCode)}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, fmt.Errorf("token endpoint returned %d", resp.StatusCode)
 	}

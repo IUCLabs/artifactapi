@@ -6,6 +6,7 @@ import (
 	"hash/fnv"
 	"net/url"
 	"regexp"
+	"slices"
 	"strings"
 	"time"
 )
@@ -265,8 +266,8 @@ func (r *Remote) ValidatePatterns() error {
 	return nil
 }
 
-// ValidateVaultCredentials checks vault_credentials_path is a plain Vault
-// path on a remote repository that sets no other upstream credential.
+// ValidateVaultCredentials checks vault_credentials_path is a secret path on
+// a remote repository that does not also use a GitHub App.
 func (r *Remote) ValidateVaultCredentials() error {
 	p := r.VaultCredentialsPath
 	if p == "" {
@@ -275,23 +276,30 @@ func (r *Remote) ValidateVaultCredentials() error {
 	if r.RepoType != RepoTypeRemote {
 		return errors.New("vault_credentials_path is only allowed on remote repositories")
 	}
-	if r.GitHubApp != "" || r.Username != "" || r.Password != "" {
-		return errors.New("vault_credentials_path cannot be combined with github_app or a username/password")
+	if r.GitHubApp != "" {
+		return errors.New("vault_credentials_path cannot be combined with github_app")
 	}
-	if !ValidVaultPath(p) {
-		return fmt.Errorf("invalid vault_credentials_path %q: want a Vault path such as kv/data/artifactapi/dockerhub", p)
+	if !validVaultPath(p) {
+		return fmt.Errorf("invalid vault_credentials_path %q: want a KV secret path such as kv/data/artifactapi/dockerhub", p)
 	}
 	return nil
 }
 
-// ValidVaultPath reports whether p is a relative Vault logical path with
-// non-empty segments and no traversal, query or fragment.
-func ValidVaultPath(p string) bool {
+var reservedVaultMounts = []string{"sys", "auth", "identity", "cubbyhole"}
+
+// validVaultPath reports whether p is a relative Vault logical path with
+// non-empty segments, no traversal, query or fragment, outside Vault's system
+// mounts and not a KV v2 metadata path.
+func validVaultPath(p string) bool {
 	if p == "" || strings.ContainsAny(p, "?#%\\ ") {
 		return false
 	}
-	for _, seg := range strings.Split(p, "/") {
-		if seg == "" || seg == "." || seg == ".." {
+	segs := strings.Split(p, "/")
+	if slices.Contains(reservedVaultMounts, segs[0]) {
+		return false
+	}
+	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || (i > 0 && seg == "metadata") {
 			return false
 		}
 	}

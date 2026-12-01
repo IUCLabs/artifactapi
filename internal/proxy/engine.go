@@ -214,6 +214,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	result, err := e.fetchFromUpstream(ctx, remote, path, prov, class, ttl, fwdHeaders, up)
 	upstreamMS := int(time.Since(start).Milliseconds())
 	if err != nil {
+		e.rejectedCredentials(remote, err)
 		if isNetworkError(err) {
 			e.circuit.RecordFailure(ctx, remote.BreakerName())
 		}
@@ -382,7 +383,11 @@ func (e *Engine) Head(ctx context.Context, remote models.Remote, path string, pr
 	if err != nil {
 		return nil, err
 	}
-	return e.headUpstream(ctx, remote, path, prov, class)
+	res, err := e.headUpstream(ctx, remote, path, prov, class)
+	if err != nil {
+		e.rejectedCredentials(remote, err)
+	}
+	return res, err
 }
 
 // headUpstream issues an upstream HEAD, load-balancing across the remote's base
@@ -861,10 +866,10 @@ func sha256Hash(data []byte) string {
 }
 
 // cachedBearerToken returns a bearer token for the given challenge, reusing a
-// Redis-cached token for the same remote, username and challenge while it is
-// still valid.
+// Redis-cached token for the same remote, credentials and challenge while it
+// is still valid.
 func (e *Engine) cachedBearerToken(ctx context.Context, wwwAuth string, remote models.Remote) (string, error) {
-	key := remote.Name + ":" + sha256Hash([]byte(remote.Username+"\x00"+wwwAuth))
+	key := remote.Name + ":" + sha256Hash([]byte(remote.Username+"\x00"+remote.Password+"\x00"+wwwAuth))
 	if tok, err := e.cache.GetToken(ctx, key); err == nil && tok != "" {
 		return tok, nil
 	}

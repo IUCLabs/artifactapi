@@ -74,6 +74,8 @@ type Config struct {
 
 	// GitHubAppKeyEncryption seals API-managed GitHub App private keys at rest.
 	GitHubAppKeyEncryption keycrypt.Config
+	// Vault is the VAULT_* connection shared by transit and vault_credentials_path.
+	Vault keycrypt.VaultConfig
 	// Vault health check defaults, overridable via /api/v2/settings.
 	VaultHealthTransitProbe bool
 	VaultHealthInterval     time.Duration
@@ -216,6 +218,7 @@ func Load() (*Config, error) {
 		GitHubAppPrivateKeyPath: getenv("GITHUB_APP_PRIVATE_KEY_PATH", ""),
 		GitHubAppAPIHosts:       apiHosts,
 		GitHubAppKeyEncryption:  keyEnc,
+		Vault:                   keyEnc.Vault,
 		VaultHealthTransitProbe: vaultTransitProbe,
 		VaultHealthInterval:     vaultInterval,
 

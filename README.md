@@ -208,10 +208,16 @@ remote that authenticates upstream with basic auth uses them; docker remotes
 also send them to the registry's token endpoint, so a Docker Hub username +
 access token gets authenticated rate limits. It needs `VAULT_ADDR` and
 `VAULT_K8S_ROLE` (plus the other `VAULT_K8S_*`/`VAULT_CACERT` settings) and a
-policy granting `read` on the path; it cannot be combined with `github_app` or
-a stored username/password. Secrets are cached per replica for 5 minutes. While
-Vault is unreachable the last good copy is reused and Vault is retried at most
-once a minute.
+policy granting `read` on the path, and cannot be combined with `github_app`.
+Paths under `sys/`, `auth/`, `identity/` and `cubbyhole/` and KV v2
+`metadata` paths are rejected; beyond that, the app's Vault policy is the only
+boundary on which secrets a remote can send upstream, so grant it only the
+credential secrets.
+
+Secrets are cached per replica for 5 minutes. A failed Vault read is retried at
+most once a minute per path, reusing the last good copy meanwhile (or failing
+with `502` if there is none). An upstream `401` drops the cached copy, at most
+once a minute, so a rotated secret is picked up on the next request.
 
 ### Serving stale on upstream errors
 

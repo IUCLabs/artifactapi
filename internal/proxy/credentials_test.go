@@ -4,7 +4,9 @@ import (
 	"context"
 	"errors"
 	"net/http"
+	"runtime"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -114,6 +116,10 @@ func TestWithCredentialsConcurrentCallsReadOnce(t *testing.T) {
 	secrets := &fakeSecrets{fields: map[string]string{"username": "bot", "password": "pat"}, gate: make(chan struct{})}
 	e := &Engine{}
 	e.SetSecretReader(secrets)
+	now := time.Unix(1_700_000_000, 0)
+	var clockReads atomic.Int64
+	e.creds.now = func() time.Time { clockReads.Add(1); return now }
+	e.creds.entries["kv/data/dockerhub"] = credentialEntry{username: "bot", password: "old", fetched: now.Add(-2 * credentialsTTL)}
 
 	const n = 50
 	var wg sync.WaitGroup
@@ -129,7 +135,11 @@ func TestWithCredentialsConcurrentCallsReadOnce(t *testing.T) {
 			errs <- err
 		}()
 	}
-	time.Sleep(50 * time.Millisecond)
+	// Each caller checks the clock once before joining the read, plus the
+	// leader's re-check inside it: all n are past the cache once this holds.
+	for clockReads.Load() < n+1 {
+		runtime.Gosched()
+	}
 	close(secrets.gate)
 	wg.Wait()
 	close(errs)
@@ -140,6 +150,79 @@ func TestWithCredentialsConcurrentCallsReadOnce(t *testing.T) {
 	}
 	if got := secrets.readCount(); got != 1 {
 		t.Errorf("Vault reads for %d concurrent calls = %d, want 1", n, got)
+	}
+}
+
+func TestWithCredentialsBacksOffWithNothingCached(t *testing.T) {
+	secrets := &fakeSecrets{err: errors.New("vault sealed")}
+	e := &Engine{}
+	e.SetSecretReader(secrets)
+	now := fixedClock(e)
+
+	for i := 0; i < 20; i++ {
+		if _, err := e.withCredentials(context.Background(), credRemote()); err == nil {
+			t.Fatal("vault down with nothing cached should fail")
+		}
+	}
+	if n := secrets.readCount(); n != 1 {
+		t.Errorf("reads after 20 calls with Vault down = %d, want 1", n)
+	}
+	*now = now.Add(credentialsRetry - time.Second)
+	_, _ = e.withCredentials(context.Background(), credRemote())
+	if n := secrets.readCount(); n != 1 {
+		t.Errorf("reads before the retry interval = %d, want 1", n)
+	}
+	*now = now.Add(time.Second)
+	secrets.set(map[string]string{"username": "bot", "password": "pat"}, nil)
+	if r, err := e.withCredentials(context.Background(), credRemote()); err != nil || r.Password != "pat" || secrets.readCount() != 2 {
+		t.Errorf("after the retry interval: password=%q err=%v reads=%d, want pat and a second read", r.Password, err, secrets.readCount())
+	}
+}
+
+func TestWithCredentialsWaiterReturnsOnCancel(t *testing.T) {
+	secrets := &fakeSecrets{fields: map[string]string{"username": "bot", "password": "pat"}, gate: make(chan struct{})}
+	defer close(secrets.gate)
+	e := &Engine{}
+	e.SetSecretReader(secrets)
+
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := e.creds.get(ctx, "kv/data/dockerhub")
+		done <- err
+	}()
+	cancel()
+	if err := <-done; !errors.Is(err, context.Canceled) {
+		t.Errorf("cancelled caller blocked on Vault returned %v, want context.Canceled", err)
+	}
+}
+
+func TestRejectedCredentialsDropsCachedSecret(t *testing.T) {
+	secrets := &fakeSecrets{fields: map[string]string{"username": "bot", "password": "old"}}
+	e := &Engine{}
+	e.SetSecretReader(secrets)
+	now := fixedClock(e)
+	if _, err := e.withCredentials(context.Background(), credRemote()); err != nil {
+		t.Fatal(err)
+	}
+	secrets.set(map[string]string{"username": "bot", "password": "new"}, nil)
+	unauthorized := &ProxyError{Status: http.StatusUnauthorized, Upstream: true}
+
+	e.rejectedCredentials(credRemote(), unauthorized)
+	if r, _ := e.withCredentials(context.Background(), credRemote()); r.Password != "old" {
+		t.Errorf("401 within the retry interval of a read re-read Vault: password=%q", r.Password)
+	}
+
+	*now = now.Add(credentialsRetry)
+	e.rejectedCredentials(credRemote(), &ProxyError{Status: http.StatusNotFound, Upstream: true})
+	e.rejectedCredentials(credRemote(), &ProxyError{Status: http.StatusUnauthorized})
+	if r, _ := e.withCredentials(context.Background(), credRemote()); r.Password != "old" {
+		t.Errorf("non-upstream-401 error dropped the secret: password=%q", r.Password)
+	}
+
+	e.rejectedCredentials(credRemote(), unauthorized)
+	if r, _ := e.withCredentials(context.Background(), credRemote()); r.Password != "new" || secrets.readCount() != 2 {
+		t.Errorf("after upstream 401: password=%q reads=%d, want re-read new", r.Password, secrets.readCount())
 	}
 }
 
@@ -264,5 +347,33 @@ func TestDockerVaultFailureServesStaleOnlyWithStaleOnError(t *testing.T) {
 		if fresh, _ := testCache.CheckTTL(context.Background(), r.Name, alpineLatest); !fresh {
 			t.Error("serving stale on a Vault failure should re-arm the TTL")
 		}
+	}
+}
+
+func TestDockerUpstream401RereadsRotatedSecret(t *testing.T) {
+	requireStack(t)
+	reg := newRegistry(t)
+	reg.requireAuth.Store(true)
+	secrets := &fakeSecrets{fields: map[string]string{"username": "bot", "password": "revoked"}}
+	e := dockerEngine(secrets)
+	now := fixedClock(e)
+	r := seed(t, credDockerRemote("eng-docker-rotated", reg.URL, false))
+	p := prov(t, models.PackageDocker)
+
+	var pe *ProxyError
+	if _, err := e.Fetch(context.Background(), r, alpineLatest, p); !errors.As(err, &pe) || pe.Status != http.StatusUnauthorized {
+		t.Fatalf("revoked credentials: %v, want upstream 401", err)
+	}
+	secrets.set(map[string]string{"username": "bot", "password": "pat"}, nil)
+	*now = now.Add(credentialsRetry)
+	if _, err := e.Fetch(context.Background(), r, alpineLatest, p); !errors.As(err, &pe) || pe.Status != http.StatusUnauthorized {
+		t.Fatalf("first 401 after the retry interval: %v, want upstream 401", err)
+	}
+	res, err := e.Fetch(context.Background(), r, alpineLatest, p)
+	if err != nil {
+		t.Fatalf("fetch after rotation still used the rejected secret: %v", err)
+	}
+	if body := readAll(t, res); body != `{"schemaVersion":2}` || reg.tokenAuths.Load() != 1 {
+		t.Errorf("got %q with %d authed tokens, want the manifest via a fresh token", body, reg.tokenAuths.Load())
 	}
 }

@@ -93,7 +93,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 	}
 
 	engine := proxy.NewEngine(db, redis, s3)
-	if vc := cfg.GitHubAppKeyEncryption.Vault; vc.HasAuth() {
+	if vc := cfg.Vault; vc.HasAuth() {
 		if kv, err := keycrypt.NewKV(vc); err != nil {
 			slog.Warn("vault kv disabled: remotes with vault_credentials_path will fail", "error", err)
 		} else {

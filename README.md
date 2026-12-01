@@ -219,13 +219,6 @@ most once a minute per path, reusing the last good copy meanwhile (or failing
 with `502` if there is none). An upstream `401` drops the cached copy, at most
 once a minute, so a rotated secret is picked up on the next request.
 
-### Serving stale on upstream errors
-
-When upstream answers `429` (including from a docker token endpoint), a cached
-copy is served instead of the error and its TTL is re-armed. With
-`stale_on_error`, network errors and `5xx` (including from a docker token
-endpoint) do the same.
-
 ## Terraform
 
 Remotes and virtuals are managed by Terraform. Each package type has its own resource; see `docs/<type>/` for examples.

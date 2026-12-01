@@ -28,6 +28,9 @@ import (
 
 const fetchLockTTL = 30 * time.Second
 
+// staleRetryWindow caps how long a copy served stale stays fresh before upstream is retried.
+const staleRetryWindow = 60 * time.Second
+
 const (
 	accessLogBufferSize = 4096
 	accessLogBatchSize  = 128
@@ -165,7 +168,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	if err != nil {
 		if remote.StaleOnError {
 			if stale := e.serveStale(ctx, remote, path, up, err); stale != nil {
-				_ = e.cache.SetTTL(ctx, remote.Name, path, ttl)
+				_ = e.cache.SetTTL(ctx, remote.Name, path, staleTTL(ttl))
 				return stale, nil
 			}
 		}
@@ -220,7 +223,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 		}
 		if (remote.StaleOnError && (isNetworkError(err) || upstreamStatus(err) >= 500)) || upstreamStatus(err) == http.StatusTooManyRequests {
 			if stale := e.serveStale(ctx, remote, path, up, err); stale != nil {
-				_ = e.cache.SetTTL(ctx, remote.Name, path, ttl)
+				_ = e.cache.SetTTL(ctx, remote.Name, path, staleTTL(ttl))
 				return stale, nil
 			}
 		}
@@ -246,6 +249,15 @@ func (e *Engine) serveStale(ctx context.Context, remote models.Remote, path stri
 	stale.Source = "cache"
 	e.logAccess(remote.Name, path, true, stale.Size, 0)
 	return stale
+}
+
+// staleTTL is the freshness re-armed after serving stale: the path's TTL, at
+// most staleRetryWindow (a 0 TTL never expires, so it gets the window too).
+func staleTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 || ttl > staleRetryWindow {
+		return staleRetryWindow
+	}
+	return ttl
 }
 
 // upstreamStatus is the HTTP status of an upstream reply carried by err, or 0.

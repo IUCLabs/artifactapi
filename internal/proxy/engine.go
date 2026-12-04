@@ -336,16 +336,37 @@ func (e *Engine) Head(ctx context.Context, remote models.Remote, path string, pr
 		return nil, &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
 	}
 
-	if artifact, err := e.db.GetArtifact(ctx, remote.Name, path); err == nil && artifact != nil {
-		return &HeadResult{ContentType: artifact.ContentType, Size: artifact.SizeBytes, Source: "cache"}, nil
+	if result, ok := e.headCached(ctx, remote.Name, path); ok {
+		return result, nil
 	}
-	if e.cache.StoreUp(ctx) {
-		if info, err := e.store.Stat(ctx, storage.IndexKey(remote.Name, path)); err == nil {
-			return &HeadResult{ContentType: info.ContentType, Size: info.Size, Source: "cache"}, nil
+	if s, ok := prov.(provider.UpstreamSizer); ok {
+		if size := s.UpstreamSize(path); size > 0 {
+			return &HeadResult{ContentType: prov.ContentType(path), Size: size, Source: "remote"}, nil
 		}
 	}
 
 	return e.headUpstream(ctx, remote, path, prov, class)
+}
+
+// HeadCached answers a HEAD for a cached path from its artifact row or index
+// object metadata, without reading the blob. ok is false on a miss.
+func (e *Engine) HeadCached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*HeadResult, bool) {
+	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+		return nil, false
+	}
+	return e.headCached(ctx, remote.Name, path)
+}
+
+func (e *Engine) headCached(ctx context.Context, remoteName, path string) (*HeadResult, bool) {
+	if artifact, err := e.db.GetArtifact(ctx, remoteName, path); err == nil && artifact != nil {
+		return &HeadResult{ContentType: artifact.ContentType, Size: artifact.SizeBytes, Source: "cache"}, true
+	}
+	if e.cache.StoreUp(ctx) {
+		if info, err := e.store.Stat(ctx, storage.IndexKey(remoteName, path)); err == nil {
+			return &HeadResult{ContentType: info.ContentType, Size: info.Size, Source: "cache"}, true
+		}
+	}
+	return nil, false
 }
 
 // headUpstream issues an upstream HEAD, load-balancing across the remote's base
@@ -396,6 +417,7 @@ func (e *Engine) headUpstreamOnce(ctx context.Context, remote models.Remote, pat
 				req.Header.Set(k, v)
 			}
 		}
+		setUpstreamAccept(req, prov, path, nil)
 		return clientForRemote(remote).Do(req)
 	}
 
@@ -476,11 +498,7 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 			req.Header.Add(k, v)
 		}
 	}
-	if clientHeaders != nil {
-		if accept := clientHeaders.Get("Accept"); accept != "" {
-			req.Header.Set("Accept", accept)
-		}
-	}
+	setUpstreamAccept(req, prov, path, clientHeaders)
 
 	resp, err := clientForRemote(remote).Do(req)
 	if err != nil {
@@ -493,11 +511,7 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 		if err == nil && token != "" {
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 			req2.Header.Set("Authorization", "Bearer "+token)
-			if clientHeaders != nil {
-				if accept := clientHeaders.Get("Accept"); accept != "" {
-					req2.Header.Set("Accept", accept)
-				}
-			}
+			setUpstreamAccept(req2, prov, path, clientHeaders)
 			resp, err = clientForRemote(remote).Do(req2)
 			if err != nil {
 				return nil, &UpstreamError{Err: err}
@@ -605,6 +619,40 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 		Size:        casResult.SizeBytes,
 		Source:      "remote",
 	}, nil
+}
+
+// setUpstreamAccept forwards the client's Accept unless the provider pins one.
+func setUpstreamAccept(req *http.Request, prov provider.Provider, path string, clientHeaders http.Header) {
+	if a, ok := prov.(provider.UpstreamAccepter); ok {
+		if accept := a.UpstreamAccept(path); accept != "" {
+			req.Header.Set("Accept", accept)
+			return
+		}
+	}
+	if clientHeaders != nil {
+		if accept := clientHeaders.Get("Accept"); accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+	}
+}
+
+// Cached returns path from the store when it is cached and fresh, without
+// taking the fetch lock or touching upstream. ok is false on a miss.
+func (e *Engine) Cached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*FetchResult, bool) {
+	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+		return nil, false
+	}
+	fresh, err := e.cache.CheckTTL(ctx, remote.Name, path)
+	if err != nil || !fresh || !e.cache.StoreUp(ctx) {
+		return nil, false
+	}
+	result, err := e.serveFromStore(ctx, remote, path)
+	if err != nil {
+		return nil, false
+	}
+	result.Source = "cache"
+	e.logAccess(remote.Name, path, true, result.Size, 0)
+	return result, true
 }
 
 // waitForStore polls the store for an artifact populated by the request that

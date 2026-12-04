@@ -63,6 +63,7 @@ type GitHubProvider struct {
 
 	limiter *rate.Limiter
 	syncer  *Syncer
+	evictor provider.CacheEvictor
 
 	serverCred githubauth.Credential
 
@@ -126,7 +127,8 @@ func (p *GitHubProvider) AuthHeaders(ctx context.Context, remote models.Remote) 
 // derived metadata (bounded by mutable_ttl), serves a synthesized flat apt repo
 // (Packages/Packages.gz/Release), 404s the signed index variants (the repo is
 // consumed via [trusted=yes]), and 302-redirects .deb downloads to the backend
-// releases_remote. Returns false only for paths it does not own.
+// releases_remote. Returns false for paths it does not own and, on private GitHub
+// App remotes, for .deb downloads.
 func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, remote models.Remote, reqPath, proxyBaseURL string, store provider.RemoteMetadataStore) bool {
 	p.onRequest(remote, store)
 
@@ -146,6 +148,9 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 	}
 
 	if strings.HasSuffix(path, ".deb") {
+		if provider.GitHubPrivateDownloads(remote) {
+			return false
+		}
 		if remote.ReleasesRemote == "" {
 			http.Error(w, "github_deb remote has no releases_remote configured for downloads", http.StatusInternalServerError)
 			return true
@@ -156,6 +161,26 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 	}
 
 	return false
+}
+
+// UpstreamPath owns .deb downloads on a private GitHub App remote.
+func (p *GitHubProvider) UpstreamPath(remote models.Remote, reqPath string) (string, bool) {
+	path := provider.GitHubDownloadPath(reqPath)
+	return path, provider.GitHubPrivateDownloads(remote) && strings.HasSuffix(path, ".deb")
+}
+
+// ResolveUpstream maps an owned .deb download to the asset API URL recorded at
+// sync, so the proxy engine fetches and caches it on this remote.
+func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
+	r, ok := store.(provider.DebAssetReader)
+	if !ok {
+		return provider.Upstream{}, errors.New("store does not support deb asset lookups")
+	}
+	asset, err := r.DebAsset(ctx, remote.Name, path)
+	if err != nil {
+		return provider.Upstream{}, err
+	}
+	return provider.GitHubAssetUpstream(remote, asset, path, proxyBaseURL)
 }
 
 func (p *GitHubProvider) serveIndex(w http.ResponseWriter, r *http.Request, remote models.Remote, path string, store provider.RemoteMetadataStore) {
@@ -303,6 +328,13 @@ func (p *GitHubProvider) scan(ctx context.Context, remote models.Remote, store p
 // the release assets against the cache, derives only new/changed assets, prunes
 // assets that disappeared, and returns the new ETag.
 func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote, store provider.RemoteMetadataStore, etag string) (newEtag string, changed bool, err error) {
+	private, err := p.repoPrivate(ctx, remote, store)
+	if err != nil {
+		return etag, false, err
+	}
+	if etag, err = provider.SkipStaleETag(ctx, remote, private, store, etag); err != nil {
+		return etag, false, err
+	}
 	releases, newEtag, notModified, err := p.fetchReleases(ctx, remote, etag)
 	if err != nil {
 		return etag, false, err
@@ -352,6 +384,13 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 
 			if cur, ok := existingByPath[fp]; ok {
 				if asset.Digest == "" || cur.ContentHash == asset.Digest {
+					if err := provider.SetGitHubAssetID(ctx, remote, store, fp, cur.AssetID, asset); err != nil {
+						failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
+					}
+					continue
+				}
+				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, fp); err != nil {
+					failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
 					continue
 				}
 				_ = store.DeleteDebMetadata(ctx, remote.Name, fp)
@@ -359,7 +398,7 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 
 			var meta *provider.DebMetadata
 			err := provider.Recover(func() (err error) {
-				meta, err = p.deriveAsset(ctx, remote, asset, fp)
+				meta, err = p.deriveAsset(ctx, remote, asset, fp, private)
 				return err
 			})
 			if err != nil {
@@ -379,9 +418,14 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 	}
 
 	for fp := range existingByPath {
-		if !seen[fp] {
-			_ = store.DeleteDebMetadata(ctx, remote.Name, fp)
+		if seen[fp] {
+			continue
 		}
+		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, fp); err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		_ = store.DeleteDebMetadata(ctx, remote.Name, fp)
 	}
 	return newEtag, true, errors.Join(failed...)
 }
@@ -392,11 +436,22 @@ type ghRelease struct {
 	Assets  []ghAsset `json:"assets"`
 }
 
-type ghAsset struct {
-	Name               string `json:"name"`
-	Size               int64  `json:"size"`
-	BrowserDownloadURL string `json:"browser_download_url"`
-	Digest             string `json:"digest"`
+type ghAsset = provider.GitHubAsset
+
+// repoPrivate reads and records whether a GitHub App remote's repo is private;
+// other remotes never use the asset API, so they skip the request.
+func (p *GitHubProvider) repoPrivate(ctx context.Context, remote models.Remote, store provider.RemoteMetadataStore) (bool, error) {
+	if remote.GitHubApp == "" {
+		return false, nil
+	}
+	hdr, err := p.githubHeaders(ctx, remote, true)
+	if err != nil {
+		return false, err
+	}
+	if err := p.limiterWait(ctx); err != nil {
+		return false, err
+	}
+	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store)
 }
 
 // fetchReleases lists a repo's releases, sending the prior ETag as If-None-Match
@@ -458,8 +513,8 @@ func (p *GitHubProvider) fetchReleases(ctx context.Context, remote models.Remote
 	return all, newEtag, false, nil
 }
 
-func (p *GitHubProvider) deriveAsset(ctx context.Context, remote models.Remote, asset ghAsset, fp string) (*provider.DebMetadata, error) {
-	control, err := p.fetchControl(ctx, remote, asset.BrowserDownloadURL)
+func (p *GitHubProvider) deriveAsset(ctx context.Context, remote models.Remote, asset ghAsset, fp string, private bool) (*provider.DebMetadata, error) {
+	control, err := p.fetchControl(ctx, remote, asset.DownloadURL(remote, private))
 	if err != nil {
 		return nil, err
 	}
@@ -468,6 +523,7 @@ func (p *GitHubProvider) deriveAsset(ctx context.Context, remote models.Remote, 
 	meta := &provider.DebMetadata{
 		RepoName:     remote.Name,
 		FilePath:     fp,
+		AssetID:      asset.ID,
 		Name:         fields["Package"],
 		Version:      fields["Version"],
 		Architecture: fields["Architecture"],
@@ -486,7 +542,7 @@ func (p *GitHubProvider) deriveAsset(ctx context.Context, remote models.Remote, 
 		meta.ContentHash = "sha256:" + h
 		meta.SHA256 = h
 	} else {
-		h, err := p.computeSHA256(ctx, remote, asset.BrowserDownloadURL)
+		h, err := p.computeSHA256(ctx, remote, asset.DownloadURL(remote, private))
 		if err != nil {
 			return nil, fmt.Errorf("compute sha256: %w", err)
 		}
@@ -585,6 +641,7 @@ func (p *GitHubProvider) rangeGet(ctx context.Context, remote models.Remote, dow
 		return nil, false, err
 	}
 	copyHeaders(req, hdr)
+	provider.SetGitHubAssetAccept(req)
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", n-1))
 
 	if err := p.limiterWait(ctx); err != nil {
@@ -611,6 +668,7 @@ func (p *GitHubProvider) computeSHA256(ctx context.Context, remote models.Remote
 		return "", err
 	}
 	copyHeaders(req, hdr)
+	provider.SetGitHubAssetAccept(req)
 
 	if err := p.limiterWait(ctx); err != nil {
 		return "", err

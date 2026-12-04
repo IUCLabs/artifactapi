@@ -121,6 +121,12 @@ referenced by a remote cannot be deleted (`409`). `api_base_url` defaults to
 `https://api.github.com`; GHES hosts must be listed in `GITHUB_APP_API_HOSTS`. Precedence per remote: `github_app` > remote `username`/`password` >
 server credential > anonymous.
 
+A `github_rpm`, `github_deb` or `github_alpine` remote with `github_app`
+records its repo's visibility on each sync. For a private repo it reads release
+assets through the asset API (`/releases/assets/{id}`) and serves and caches
+package downloads itself; a public repo keeps redirecting downloads to
+`releases_remote`.
+
 ```hcl
 resource "artifactapi_github_app" "ci" {
   name            = "ci"

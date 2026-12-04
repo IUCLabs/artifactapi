@@ -27,8 +27,10 @@ import (
 // keyed by file_path, mirroring the (repo_name, file_path) uniqueness of the
 // real deb_metadata table.
 type fakeStore struct {
-	mu   sync.Mutex
-	rows map[string]provider.DebMetadata
+	testsupport.RepoVisibility
+	deletes int
+	mu      sync.Mutex
+	rows    map[string]provider.DebMetadata
 }
 
 func newFakeStore() *fakeStore { return &fakeStore{rows: map[string]provider.DebMetadata{}} }
@@ -46,8 +48,16 @@ func (f *fakeStore) InsertDebMetadata(_ context.Context, m *provider.DebMetadata
 func (f *fakeStore) DeleteDebMetadata(_ context.Context, _, filePath string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deletes++
 	delete(f.rows, filePath)
 	return nil
+}
+
+func (f *fakeStore) DebAsset(_ context.Context, _, filePath string) (provider.GitHubAssetRef, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	m := f.rows[filePath]
+	return provider.GitHubAssetRef{ID: m.AssetID, Size: m.Size}, nil
 }
 
 func (f *fakeStore) InsertRPMMetadata(context.Context, *provider.RPMMetadata) error { return nil }
@@ -474,8 +484,31 @@ func TestGitHubDeriveAssetMissingPackageIsInvalid(t *testing.T) {
 	fx := newGitHubFixture(t, true)
 	fx.debBytes["nameless_1_amd64.deb"] = testsupport.MinimalDeb("", "1", "amd64")
 	asset := ghAsset{BrowserDownloadURL: fx.srv.URL + "/acme/tools/releases/download/v1.2-3/nameless_1_amd64.deb", Digest: "sha256:00"}
-	_, err := newTestProvider().deriveAsset(context.Background(), fx.remote(), asset, "fp")
+	_, err := newTestProvider().deriveAsset(context.Background(), fx.remote(), asset, "fp", false)
 	if !errors.Is(err, provider.ErrInvalidPackage) {
 		t.Fatalf("want ErrInvalidPackage, got %v", err)
 	}
 }
+
+func (f *fakeStore) HasMissingGitHubAssetIDs(context.Context, models.PackageType, string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.rows {
+		if m.AssetID == 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeStore) SetGitHubAssetID(_ context.Context, _ models.PackageType, _, filePath string, id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m, ok := f.rows[filePath]; ok {
+		m.AssetID = id
+		f.rows[filePath] = m
+	}
+	return nil
+}
+
+var _ provider.GitHubAssetStore = (*fakeStore)(nil)

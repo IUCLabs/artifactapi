@@ -31,6 +31,10 @@ type Upstream struct {
 // ErrUpstreamNotFound means the resolver owns the path but has no record of it.
 var ErrUpstreamNotFound = errors.New("upstream not found")
 
+// ErrUpstreamPending means the resolver knows the path but cannot fetch it
+// until the next sync completes its record; the client should retry.
+var ErrUpstreamPending = errors.New("upstream not yet resolvable")
+
 // UpstreamAccepter pins the Accept header the proxy engine sends upstream for
 // path, overriding the client's. An empty result keeps the client's.
 type UpstreamAccepter interface {

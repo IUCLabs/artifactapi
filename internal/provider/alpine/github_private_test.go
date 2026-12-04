@@ -53,8 +53,13 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 		legacy := store.rows[g.DownloadPath(privateApk)]
 		legacy.AssetID = 0
 		store.rows[legacy.FilePath] = legacy
-		if up, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store); err != nil || up.Redirect != "https://x/api/v1/remote/github/"+legacy.FilePath {
-			t.Errorf("no asset id: ResolveUpstream = %+v, %v; want redirect", up, err)
+		if _, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store); !errors.Is(err, provider.ErrUpstreamPending) {
+			t.Errorf("private, no asset id: err = %v, want ErrUpstreamPending", err)
+		}
+		public := remote
+		public.GitHubPrivate = false
+		if up, err := p.ResolveUpstream(context.Background(), public, reqPath, "https://x", store); err != nil || up.Redirect != "https://x/api/v1/remote/github/"+legacy.FilePath {
+			t.Errorf("public, no asset id: ResolveUpstream = %+v, %v; want redirect", up, err)
 		}
 		for _, missing := range []string{"x86_64/demo-9.9-r0.apk", "demo-1.2.3-r0.apk"} {
 			if _, err := p.ResolveUpstream(context.Background(), remote, missing, "https://x", store); !errors.Is(err, provider.ErrUpstreamNotFound) {

@@ -2,6 +2,8 @@ package v1
 
 import (
 	"context"
+	"errors"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -40,5 +42,23 @@ func TestResolveUpstreamDeclinedPathSkipsCache(t *testing.T) {
 	}
 	if prov.resolves != 0 {
 		t.Errorf("declined path resolved %d times", prov.resolves)
+	}
+}
+
+func TestWriteResolveError(t *testing.T) {
+	for _, c := range []struct {
+		err        error
+		code       int
+		retryAfter string
+	}{
+		{fmt.Errorf("lookup: %w", provider.ErrUpstreamNotFound), http.StatusNotFound, ""},
+		{provider.ErrUpstreamPending, http.StatusServiceUnavailable, "5"},
+		{errors.New("db down"), http.StatusInternalServerError, ""},
+	} {
+		w := httptest.NewRecorder()
+		writeResolveError(w, "gh", "a/x.rpm", c.err)
+		if w.Code != c.code || w.Header().Get("Retry-After") != c.retryAfter {
+			t.Errorf("%v: got %d Retry-After %q, want %d %q", c.err, w.Code, w.Header().Get("Retry-After"), c.code, c.retryAfter)
+		}
 	}
 }

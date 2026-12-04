@@ -141,18 +141,27 @@ func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, r
 	}
 	up, err := res.ResolveUpstream(r.Context(), *remote, cachePath, fmt.Sprintf("%s://%s", requrl.Scheme(r), r.Host), h.db)
 	switch {
-	case errors.Is(err, provider.ErrUpstreamNotFound):
-		http.Error(w, "not found", http.StatusNotFound)
-		return nil, nil, "", false
 	case err != nil:
-		slog.Error("upstream resolve failed", "remote", remote.Name, "path", path, "error", err)
-		http.Error(w, "internal error", http.StatusInternalServerError)
+		writeResolveError(w, remote.Name, path, err)
 		return nil, nil, "", false
 	case up.Redirect != "":
 		http.Redirect(w, r, up.Redirect, http.StatusFound)
 		return nil, nil, "", false
 	}
 	return &unpinned, provider.WithUpstream(prov, up), cachePath, true
+}
+
+func writeResolveError(w http.ResponseWriter, remoteName, path string, err error) {
+	switch {
+	case errors.Is(err, provider.ErrUpstreamNotFound):
+		http.Error(w, "not found", http.StatusNotFound)
+	case errors.Is(err, provider.ErrUpstreamPending):
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "download is being prepared, retry shortly", http.StatusServiceUnavailable)
+	default:
+		slog.Error("upstream resolve failed", "remote", remoteName, "path", path, "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+	}
 }
 
 func (h *ProxyHandler) handleProxy(w http.ResponseWriter, r *http.Request) {

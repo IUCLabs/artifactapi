@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -58,9 +59,18 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 		if err != nil || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateDeb)) || up.Accept != "application/octet-stream" || up.Size != int64(len(body)) {
 			t.Fatalf("ResolveUpstream = %+v, %v", up, err)
 		}
-		const legacy = "acme/tools/releases/download/v1/legacy.deb"
-		if up, err := p.ResolveUpstream(context.Background(), remote, legacy, "https://x", store); err != nil || up.Redirect != "https://x/api/v1/remote/github/"+legacy {
-			t.Errorf("no asset id: ResolveUpstream = %+v, %v; want redirect", up, err)
+		if _, err := p.ResolveUpstream(context.Background(), remote, "acme/tools/releases/download/v1/unknown.deb", "https://x", store); !errors.Is(err, provider.ErrUpstreamNotFound) {
+			t.Errorf("no row: err = %v, want ErrUpstreamNotFound", err)
+		}
+		legacy := store.rows[path]
+		legacy.AssetID = 0
+		store.rows[path] = legacy
+		if _, err := p.ResolveUpstream(context.Background(), remote, path, "https://x", store); !errors.Is(err, provider.ErrUpstreamPending) {
+			t.Errorf("private, no asset id: err = %v, want ErrUpstreamPending", err)
+		}
+		remote.GitHubPrivate = false
+		if up, err := p.ResolveUpstream(context.Background(), remote, path, "https://x", store); err != nil || up.Redirect != "https://x/api/v1/remote/github/"+path {
+			t.Errorf("public, no asset id: ResolveUpstream = %+v, %v; want redirect", up, err)
 		}
 	}
 }

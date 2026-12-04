@@ -208,20 +208,15 @@ func (p *GitHubProvider) findApk(ctx context.Context, remote models.Remote, path
 	if arch == "" || strings.Contains(arch, "/") {
 		return nil, errApkPath
 	}
-	reader, ok := store.(provider.AlpineMetadataReader)
+	finder, ok := store.(provider.AlpineApkFinder)
 	if !ok {
 		return nil, errors.New("alpine metadata not available")
 	}
-	rows, err := reader.ListAlpineMetadataEntries(ctx, remote.Name)
+	row, err := finder.FindAlpineApk(ctx, remote.Name, arch, basename)
 	if err != nil {
 		return nil, err
 	}
-	for i := range rows {
-		if apkDownloadPath(rows[i]) == arch+"/"+basename {
-			return &rows[i], nil
-		}
-	}
-	return nil, provider.ErrUpstreamNotFound
+	return &row, nil
 }
 
 func (p *GitHubProvider) serveIndex(w http.ResponseWriter, r *http.Request, remote models.Remote, path string, store provider.RemoteMetadataStore) {
@@ -385,9 +380,15 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 		return etag, false, errors.New("store does not support alpine metadata reads")
 	}
 
-	private, err := p.repoPrivate(ctx, remote, store)
+	private, known, err := provider.StoredGitHubPrivate(ctx, remote, store)
 	if err != nil {
 		return etag, false, err
+	}
+	checked := !known || etag == ""
+	if checked {
+		if private, err = p.repoPrivate(ctx, remote, store); err != nil {
+			return etag, false, err
+		}
 	}
 	if etag, err = provider.SkipStaleETag(ctx, remote, private, store, etag); err != nil {
 		return etag, false, err
@@ -398,6 +399,11 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 	}
 	if notModified {
 		return etag, false, nil
+	}
+	if !checked {
+		if private, err = p.repoPrivate(ctx, remote, store); err != nil {
+			return etag, false, err
+		}
 	}
 
 	existing, err := reader.ListAlpineMetadataEntries(ctx, remote.Name)
@@ -442,7 +448,7 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 					}
 					continue
 				}
-				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, apkDownloadPath(cur)); err != nil {
+				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, apkDownloadPath(cur)); err != nil {
 					failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
 					continue
 				}
@@ -474,7 +480,7 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 		if seen[fp] {
 			continue
 		}
-		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, apkDownloadPath(cur)); err != nil {
+		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, apkDownloadPath(cur)); err != nil {
 			failed = append(failed, err)
 			continue
 		}

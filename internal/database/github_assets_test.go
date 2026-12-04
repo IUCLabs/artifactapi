@@ -1,6 +1,7 @@
 package database
 
 import (
+	"errors"
 	"testing"
 
 	"github.com/IUCLabs/artifactapi/internal/provider"
@@ -55,6 +56,12 @@ func TestGitHubRepoPrivateAndAssetIDs(t *testing.T) {
 	if missing, err := testDB.HasMissingGitHubAssetIDs(ctx(), r.PackageType, r.Name); err != nil || missing {
 		t.Fatalf("missing = %v, %v; want false", missing, err)
 	}
+	if _, err := testDB.RPMAsset(ctx(), r.Name, "a/missing.rpm"); !errors.Is(err, provider.ErrUpstreamNotFound) {
+		t.Fatalf("RPMAsset without a row = %v, want ErrUpstreamNotFound", err)
+	}
+	if _, err := testDB.DebAsset(ctx(), r.Name, "a/missing.deb"); !errors.Is(err, provider.ErrUpstreamNotFound) {
+		t.Fatalf("DebAsset without a row = %v, want ErrUpstreamNotFound", err)
+	}
 }
 
 func TestUpdateRemoteClearsETagOnGitHubAppChange(t *testing.T) {
@@ -98,5 +105,54 @@ func TestUpdateRemoteClearsETagOnGitHubAppChange(t *testing.T) {
 	}
 	if got := etag(); got != "" {
 		t.Fatalf("etag after github_app change = %q, want cleared", got)
+	}
+}
+
+func TestGetRemotePrivateReadsOwnPackageTypeState(t *testing.T) {
+	requireDB(t)
+	r := models.Remote{Name: "vis-deb", PackageType: models.PackageGitHubDeb, RepoType: models.RepoTypeRemote, BaseURL: "https://api.github.com/repos/a/b"}
+	if err := testDB.CreateRemote(ctx(), &r); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testDB.DeleteRemote(ctx(), r.Name) })
+
+	if err := testDB.SetGitHubRepoState(ctx(), models.PackageGitHubRPM, r.Name, true, `"r1"`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := testDB.GetRemote(ctx(), r.Name); err != nil || got.GitHubPrivate {
+		t.Fatalf("github_deb remote read rpm sync state: private = %v, %v", got.GitHubPrivate, err)
+	}
+	if err := testDB.SetGitHubRepoState(ctx(), models.PackageGitHubDeb, r.Name, true, `"d1"`); err != nil {
+		t.Fatal(err)
+	}
+	if got, err := testDB.GetRemote(ctx(), r.Name); err != nil || !got.GitHubPrivate {
+		t.Fatalf("private = %v, %v; want true", got.GitHubPrivate, err)
+	}
+}
+
+func TestFindAlpineApk(t *testing.T) {
+	requireDB(t)
+	const repo = "find-apk"
+	t.Cleanup(func() { _ = testDB.DeleteRemote(ctx(), repo) })
+	for _, m := range []provider.AlpineMetadata{
+		{RepoName: repo, FilePath: "v1/py3-foo-1.2-r0.apk", Name: "py3-foo", Version: "1.2-r0", Arch: "x86_64", AssetID: 11, Depends: []string{"python3"}},
+		{RepoName: repo, FilePath: "v1/py3-foo-1.2-r0.aarch64.apk", Name: "py3-foo", Version: "1.2-r0", Arch: "aarch64", AssetID: 12},
+		{RepoName: repo, FilePath: "v1/py3-1-r0.apk", Name: "py3", Version: "1-r0", Arch: "x86_64", AssetID: 13},
+	} {
+		if err := testDB.InsertAlpineMetadata(ctx(), &m); err != nil {
+			t.Fatal(err)
+		}
+	}
+	m, err := testDB.FindAlpineApk(ctx(), repo, "x86_64", "py3-foo-1.2-r0.apk")
+	if err != nil || m.AssetID != 11 || m.FilePath != "v1/py3-foo-1.2-r0.apk" || len(m.Depends) != 1 {
+		t.Fatalf("FindAlpineApk = %+v, %v", m, err)
+	}
+	if m, err := testDB.FindAlpineApk(ctx(), repo, "aarch64", "py3-foo-1.2-r0.apk"); err != nil || m.AssetID != 12 {
+		t.Fatalf("aarch64 = %+v, %v", m, err)
+	}
+	for _, c := range [][2]string{{"x86_64", "py3-foo-9-r0.apk"}, {"armv7", "py3-foo-1.2-r0.apk"}, {"x86_64", "foo.apk"}} {
+		if _, err := testDB.FindAlpineApk(ctx(), repo, c[0], c[1]); !errors.Is(err, provider.ErrUpstreamNotFound) {
+			t.Errorf("%s/%s: err = %v, want ErrUpstreamNotFound", c[0], c[1], err)
+		}
 	}
 }

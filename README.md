@@ -122,9 +122,11 @@ referenced by a remote cannot be deleted (`409`). `api_base_url` defaults to
 server credential > anonymous.
 
 A `github_rpm`, `github_deb` or `github_alpine` remote with `github_app`
-records its repo's visibility on each sync. For a private repo it reads release
-assets through the asset API (`/releases/assets/{id}`) and serves and caches
-package downloads itself; a public repo keeps redirecting downloads to
+records its repo's visibility on its first sync and whenever the releases
+listing changes. For a private repo it reads release assets through the asset
+API (`/releases/assets/{id}`) and serves and caches package downloads itself:
+an unknown package is a `404`, and one whose asset id is not yet recorded is a
+`503` with `Retry-After`. A public repo keeps redirecting downloads to
 `releases_remote`.
 
 ```hcl

@@ -34,7 +34,7 @@ type GitHubAssetRef struct {
 }
 
 // RPMAssetReader and DebAssetReader look up the release asset recorded for a
-// synced package file, zero when there is none.
+// synced package file, ErrUpstreamNotFound when the file has no row.
 type RPMAssetReader interface {
 	RPMAsset(ctx context.Context, repoName, filePath string) (GitHubAssetRef, error)
 }
@@ -112,16 +112,32 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	return *repo.Private, nil
 }
 
+// StoredGitHubPrivate returns the repo visibility the last sync recorded for
+// an app remote. known is false when none was recorded, so the caller must ask
+// GitHub; remotes without an app never use the asset API and are always known.
+func StoredGitHubPrivate(ctx context.Context, remote models.Remote, store any) (private, known bool, err error) {
+	if remote.GitHubApp == "" {
+		return false, true, nil
+	}
+	s, ok := store.(GitHubAssetStore)
+	if !ok {
+		return false, false, nil
+	}
+	private, etag, err := s.GitHubRepoState(ctx, remote.PackageType, remote.Name)
+	return private, etag != "", err
+}
+
 // CacheEvictor drops a remote path from every cache layer.
 type CacheEvictor interface {
 	Evict(ctx context.Context, remoteName, path string) error
 }
 
-// EvictGitHubDownload drops the bytes a private remote cached for a download
-// whose metadata row is being deleted or re-derived, so the cache cannot serve
-// an asset that no longer matches the index.
-func EvictGitHubDownload(ctx context.Context, ev CacheEvictor, remote models.Remote, private bool, cachePath string) error {
-	if !private || ev == nil {
+// EvictGitHubDownload drops the bytes an app remote may have cached for a
+// download whose metadata row is being deleted or re-derived, so the cache
+// cannot serve an asset that no longer matches the index. It runs whatever the
+// current visibility, since bytes cached while private outlive a flip.
+func EvictGitHubDownload(ctx context.Context, ev CacheEvictor, remote models.Remote, cachePath string) error {
+	if remote.GitHubApp == "" || ev == nil {
 		return nil
 	}
 	if err := ev.Evict(ctx, remote.Name, cachePath); err != nil {
@@ -175,11 +191,15 @@ func SetGitHubAssetAccept(req *http.Request) {
 	}
 }
 
-// GitHubAssetUpstream resolves a private-repo download to its asset API URL,
-// or, with no recorded asset id, to the releases_remote redirect.
+// GitHubAssetUpstream resolves a download to its asset API URL. With no
+// recorded asset id a private remote answers ErrUpstreamPending until sync
+// records one; a public remote redirects to releases_remote.
 func GitHubAssetUpstream(remote models.Remote, asset GitHubAssetRef, filePath, proxyBaseURL string) (Upstream, error) {
 	if asset.ID != 0 {
 		return Upstream{URL: GitHubAssetAPIURL(remote, asset.ID), Accept: GitHubAssetAccept, Size: asset.Size}, nil
+	}
+	if GitHubPrivateDownloads(remote) {
+		return Upstream{}, ErrUpstreamPending
 	}
 	if remote.ReleasesRemote == "" {
 		return Upstream{}, fmt.Errorf("%s remote has no releases_remote configured for downloads", remote.PackageType)

@@ -60,7 +60,7 @@ func GitHubPrivateDownloads(remote models.Remote) bool {
 
 // FetchGitHubRepoPrivate reads the repo's private flag from GET base_url and
 // records it on store. It sends the stored repo ETag, so an unchanged repo is
-// an uncounted 304 answered from the stored flag. A private→public flip first
+// an uncounted 304 answered from the stored flag. A public→private flip first
 // evicts every download the remote cached and records nothing if that fails.
 func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote models.Remote, hdr http.Header, store any, ev CacheEvictor) (bool, error) {
 	s, hasStore := store.(GitHubAssetStore)
@@ -105,9 +105,9 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	if repo.Private == nil {
 		return false, errors.New("github repo API " + u + ": no private field")
 	}
-	if hasStore && stored && !*repo.Private && ev != nil {
+	if hasStore && !stored && *repo.Private && ev != nil {
 		if err := ev.EvictRemote(ctx, remote.Name); err != nil {
-			return false, fmt.Errorf("evict %s after private→public flip: %w", remote.Name, err)
+			return false, fmt.Errorf("evict %s on public→private flip: %w", remote.Name, err)
 		}
 	}
 	if hasStore {

@@ -268,8 +268,8 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 		t.Fatalf("scan: %v", err)
 	}
 	path := g.DownloadPath(privateRPM)
-	if got := ev.Paths(); len(got) != 0 {
-		t.Fatalf("first sync evicted %v", got)
+	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/*" {
+		t.Fatalf("first private sync evicted %v, want [%s/*]", got, remote.Name)
 	}
 
 	g.Replace(privateRPM, testsupport.MinimalRPM("demo", "1.2", "4", "x86_64"))
@@ -288,8 +288,8 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[path]; row.Release != "4" || row.AssetID != g.AssetID(privateRPM) {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/"+path {
-		t.Fatalf("evicted %v, want [%s/%s]", got, remote.Name, path)
+	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/"+path {
+		t.Fatalf("evicted %v, want [%s/* %s/%s]", got, remote.Name, remote.Name, path)
 	}
 
 	g.Remove(privateRPM)
@@ -299,7 +299,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if _, ok := store.rows[path]; ok {
 		t.Fatal("removed asset row not pruned")
 	}
-	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/"+path {
+	if got := ev.Paths(); len(got) != 3 || got[2] != remote.Name+"/"+path {
 		t.Fatalf("prune evicted %v", got)
 	}
 }
@@ -345,8 +345,9 @@ func TestGitHubVisibilityCheckUsesETag(t *testing.T) {
 	}
 }
 
-func TestGitHubPrivateToPublicFlipEvictsRemote(t *testing.T) {
+func TestGitHubPublicToPrivateFlipEvictsRemote(t *testing.T) {
 	g, remote, _ := privateFixture(t, false)
+	g.SetPublic()
 	p := newTestProvider()
 	ev := &testsupport.EvictRecorder{}
 	p.evictor = ev
@@ -355,21 +356,24 @@ func TestGitHubPrivateToPublicFlipEvictsRemote(t *testing.T) {
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
+	if got := ev.Paths(); len(got) != 0 {
+		t.Fatalf("public sync evicted %v", got)
+	}
 
-	g.SetPublic()
+	g.SetPrivate()
 	ev.Err = errors.New("redis down")
 	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err == nil {
 		t.Fatal("failed flip eviction must fail the sync")
 	}
-	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
-		t.Fatal("failed flip eviction must not record public")
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); private {
+		t.Fatal("failed flip eviction must not record private")
 	}
 
 	ev.Err = nil
 	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
 		t.Fatalf("rescan: %v", err)
 	}
-	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); private {
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
 		t.Fatal("flip not recorded")
 	}
 	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/*" {
@@ -377,9 +381,16 @@ func TestGitHubPrivateToPublicFlipEvictsRemote(t *testing.T) {
 	}
 
 	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
+		t.Fatalf("private rescan: %v", err)
+	}
+	g.SetPublic()
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
 		t.Fatalf("public rescan: %v", err)
 	}
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); private {
+		t.Fatal("private→public flip not recorded")
+	}
 	if got := ev.Paths(); len(got) != 1 {
-		t.Fatalf("flip eviction repeated: %v", got)
+		t.Fatalf("eviction repeated or ran on private→public: %v", got)
 	}
 }

@@ -108,7 +108,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[path]; row.Version != "1.2-4" || row.AssetID != g.AssetID(privateDeb) {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/"+path {
-		t.Fatalf("evicted %v, want [%s/%s]", got, remote.Name, path)
+	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/"+path {
+		t.Fatalf("evicted %v, want [%s/* %s/%s]", got, remote.Name, remote.Name, path)
 	}
 }

@@ -97,7 +97,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[g.DownloadPath(privateApk)]; row.Version != "1.2.4-r0" {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/x86_64/demo-1.2.3-r0.apk" {
+	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/x86_64/demo-1.2.3-r0.apk" {
 		t.Fatalf("evicted %v, want the old row's per-arch download path", got)
 	}
 }

@@ -80,6 +80,13 @@ func (g *PrivateGitHub) SetPublic() {
 	g.public = true
 }
 
+// SetPrivate makes the repo private again.
+func (g *PrivateGitHub) SetPrivate() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.public = false
+}
+
 func (g *PrivateGitHub) add(name string, body []byte) {
 	id := g.nextID
 	g.nextID++

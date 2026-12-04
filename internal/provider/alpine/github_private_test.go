@@ -36,24 +36,28 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 			t.Errorf("redirect=%v: hits asset=%d presigned=%d browser=%d", redirect, asset, presigned, browser)
 		}
 
+		remote.GitHubPrivate = true
 		p.lastScan[remote.Name] = time.Now()
 		const reqPath = "x86_64/demo-1.2.3-r0.apk"
 		rec := httptest.NewRecorder()
 		if p.ServeRemote(rec, httptest.NewRequest(http.MethodGet, "/x", nil), remote, reqPath, "https://x", store) {
 			t.Fatalf("app remote .apk must fall through to the proxy, got %d", rec.Code)
 		}
-		up, ok, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store)
-		if err != nil || !ok || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateApk)) || up.Accept != "application/octet-stream" {
-			t.Fatalf("ResolveUpstream = %+v, %v, %v", up, ok, err)
+		if cachePath, owned := p.UpstreamPath(remote, "./"+reqPath); !owned || cachePath != reqPath {
+			t.Fatalf("UpstreamPath = %q, %v", cachePath, owned)
+		}
+		up, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store)
+		if err != nil || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateApk)) || up.Accept != "application/octet-stream" {
+			t.Fatalf("ResolveUpstream = %+v, %v", up, err)
 		}
 		legacy := store.rows[g.DownloadPath(privateApk)]
 		legacy.AssetID = 0
 		store.rows[legacy.FilePath] = legacy
-		if up, ok, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store); err != nil || !ok || up.Redirect != "https://x/api/v1/remote/github/"+legacy.FilePath {
-			t.Errorf("no asset id: ResolveUpstream = %+v, %v, %v; want redirect", up, ok, err)
+		if up, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store); err != nil || up.Redirect != "https://x/api/v1/remote/github/"+legacy.FilePath {
+			t.Errorf("no asset id: ResolveUpstream = %+v, %v; want redirect", up, err)
 		}
 		for _, missing := range []string{"x86_64/demo-9.9-r0.apk", "demo-1.2.3-r0.apk"} {
-			if _, _, err := p.ResolveUpstream(context.Background(), remote, missing, "https://x", store); !errors.Is(err, provider.ErrUpstreamNotFound) {
+			if _, err := p.ResolveUpstream(context.Background(), remote, missing, "https://x", store); !errors.Is(err, provider.ErrUpstreamNotFound) {
 				t.Errorf("%s: err = %v, want ErrUpstreamNotFound", missing, err)
 			}
 		}
@@ -63,7 +67,32 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 func TestGitHubPublicRemoteDoesNotResolve(t *testing.T) {
 	fx := newGitHubFixture(t, true)
 	p := newTestProvider()
-	if _, ok, err := p.ResolveUpstream(context.Background(), fx.remote(), "x86_64/demo-1.2.3-r0.apk", "https://x", newFakeStore()); ok || err != nil {
-		t.Fatalf("remote without github_app must not resolve: ok=%v err=%v", ok, err)
+	remote := fx.remote()
+	remote.GitHubPrivate = true
+	if _, owned := p.UpstreamPath(remote, "x86_64/demo-1.2.3-r0.apk"); owned {
+		t.Fatal("remote without github_app must not own downloads")
+	}
+}
+
+func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
+	githubauthtest.InstallApp(t, "ci", "ghs_app")
+	g := testsupport.NewPrivateGitHub(t, "ghs_app", false, map[string][]byte{privateApk: testsupport.MinimalApk("demo", "1.2.3-r0", "x86_64")})
+	remote := models.Remote{Name: "acme-apk", PackageType: models.PackageGitHubAlpine, BaseURL: g.BaseURL(), ReleasesRemote: "github", GitHubApp: "ci", MutableTTL: 3600}
+	p := newTestProvider()
+	ev := &testsupport.EvictRecorder{}
+	p.evictor = ev
+	store := newFakeStore()
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	g.Replace(privateApk, testsupport.MinimalApk("demo", "1.2.4-r0", "x86_64"))
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	if row := store.rows[g.DownloadPath(privateApk)]; row.Version != "1.2.4-r0" {
+		t.Fatalf("row not re-derived: %+v", row)
+	}
+	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/x86_64/demo-1.2.3-r0.apk" {
+		t.Fatalf("evicted %v, want the old row's per-arch download path", got)
 	}
 }

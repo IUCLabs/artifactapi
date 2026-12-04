@@ -22,32 +22,33 @@ func githubTables(pt models.PackageType) (syncState, metadata string, err error)
 	return "", "", fmt.Errorf("no github sync state for package type %q", pt)
 }
 
-// GitHubRepoPrivate returns the repo visibility the last sync of a github_*
-// remote recorded, false before its first sync.
-func (db *DB) GitHubRepoPrivate(ctx context.Context, pt models.PackageType, remoteName string) (bool, error) {
+// GitHubRepoState returns the repo visibility and repo API ETag the last sync
+// of a github_* remote recorded, false and "" before its first sync.
+func (db *DB) GitHubRepoState(ctx context.Context, pt models.PackageType, remoteName string) (bool, string, error) {
 	table, _, err := githubTables(pt)
 	if err != nil {
-		return false, err
+		return false, "", err
 	}
 	var private bool
-	err = db.Pool.QueryRow(ctx, `SELECT private FROM `+table+` WHERE remote_name = $1`, remoteName).Scan(&private)
+	var etag string
+	err = db.Pool.QueryRow(ctx, `SELECT private, repo_etag FROM `+table+` WHERE remote_name = $1`, remoteName).Scan(&private, &etag)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return false, nil
+		return false, "", nil
 	}
-	return private, err
+	return private, etag, err
 }
 
-// SetGitHubRepoPrivate records a github_* remote's repo visibility.
-func (db *DB) SetGitHubRepoPrivate(ctx context.Context, pt models.PackageType, remoteName string, private bool) error {
+// SetGitHubRepoState records a github_* remote's repo visibility and repo API ETag.
+func (db *DB) SetGitHubRepoState(ctx context.Context, pt models.PackageType, remoteName string, private bool, etag string) error {
 	table, _, err := githubTables(pt)
 	if err != nil {
 		return err
 	}
 	_, err = db.Pool.Exec(ctx, `
-		INSERT INTO `+table+` (remote_name, private)
-		SELECT name, $2 FROM remotes WHERE name = $1
-		ON CONFLICT (remote_name) DO UPDATE SET private = EXCLUDED.private
-	`, remoteName, private)
+		INSERT INTO `+table+` (remote_name, private, repo_etag)
+		SELECT name, $2, $3 FROM remotes WHERE name = $1
+		ON CONFLICT (remote_name) DO UPDATE SET private = EXCLUDED.private, repo_etag = EXCLUDED.repo_etag
+	`, remoteName, private, etag)
 	return err
 }
 
@@ -73,12 +74,12 @@ func (db *DB) SetGitHubAssetID(ctx context.Context, pt models.PackageType, repoN
 	return err
 }
 
-// clearGitHubETags drops a remote's stored releases ETags so its next sync
-// reads the full listing.
+// clearGitHubETags drops a remote's stored releases and repo ETags so its next
+// sync reads the full listing.
 func clearGitHubETags(ctx context.Context, tx pgx.Tx, remoteName string) error {
 	for _, pt := range []models.PackageType{models.PackageGitHubRPM, models.PackageGitHubDeb, models.PackageGitHubAlpine} {
 		table, _, _ := githubTables(pt)
-		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET etag = '' WHERE remote_name = $1`, remoteName); err != nil {
+		if _, err := tx.Exec(ctx, `UPDATE `+table+` SET etag = '', repo_etag = '' WHERE remote_name = $1`, remoteName); err != nil {
 			return err
 		}
 	}

@@ -50,9 +50,10 @@ func (db *DB) RPMMetadataFingerprint(ctx context.Context, repoName string) (coun
 	return count, maxID, err
 }
 
-// RPMAssetID returns the GitHub release asset id recorded for a synced file, or 0.
-func (db *DB) RPMAssetID(ctx context.Context, repoName, filePath string) (int64, error) {
-	return assetID(ctx, db, "rpm_metadata", repoName, filePath)
+// RPMAsset returns the GitHub release asset recorded for a synced file, zero
+// when there is none.
+func (db *DB) RPMAsset(ctx context.Context, repoName, filePath string) (provider.GitHubAssetRef, error) {
+	return assetRef(ctx, db, "rpm_metadata", "rpm_size", repoName, filePath)
 }
 
 type RPMMetadataRow struct {

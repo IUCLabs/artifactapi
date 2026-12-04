@@ -101,18 +101,21 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		Burst:        cfg.GitHubSyncBurst,
 		Workers:      cfg.GitHubSyncWorkers,
 		PollInterval: time.Duration(cfg.GitHubSyncPollInterval) * time.Second,
+		Evictor:      engine,
 	})
 	debSyncer := deb.NewSyncer(db, deb.SyncConfig{
 		RatePerSec:   cfg.GitHubSyncRatePerSec,
 		Burst:        cfg.GitHubSyncBurst,
 		Workers:      cfg.GitHubSyncWorkers,
 		PollInterval: time.Duration(cfg.GitHubSyncPollInterval) * time.Second,
+		Evictor:      engine,
 	})
 	alpineSyncer := alpine.NewSyncer(db, alpine.SyncConfig{
 		RatePerSec:   cfg.GitHubSyncRatePerSec,
 		Burst:        cfg.GitHubSyncBurst,
 		Workers:      cfg.GitHubSyncWorkers,
 		PollInterval: time.Duration(cfg.GitHubSyncPollInterval) * time.Second,
+		Evictor:      engine,
 	})
 
 	// The terraform registry signs with a GPG key. A configured file wins (BYO

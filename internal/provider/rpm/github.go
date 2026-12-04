@@ -80,7 +80,8 @@ type GitHubProvider struct {
 	limiter *rate.Limiter
 	// syncer, when set, routes freshness refresh and cold-start priming through
 	// the shared background work queue instead of an inline per-replica scan.
-	syncer *Syncer
+	syncer  *Syncer
+	evictor provider.CacheEvictor
 
 	// serverCred overrides the process-wide GitHub credential for this provider
 	// instance. nil falls back to githubauth.Server(); set directly in tests.
@@ -214,12 +215,7 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 	}
 
 	if strings.HasSuffix(path, ".rpm") {
-		private, err := provider.GitHubRepoPrivate(r.Context(), remote, store)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return true
-		}
-		if private {
+		if provider.GitHubPrivateDownloads(remote) {
 			return false
 		}
 		if remote.ReleasesRemote == "" {
@@ -234,22 +230,24 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 	return false
 }
 
-// ResolveUpstream maps a .rpm download on a private GitHub App remote to the
-// asset API URL recorded at sync, so the proxy engine fetches and caches it on
-// this remote.
-func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, bool, error) {
-	if remote.GitHubApp == "" || !strings.HasSuffix(path, ".rpm") {
-		return provider.Upstream{}, false, nil
-	}
-	r, ok := store.(provider.RPMAssetIDReader)
+// UpstreamPath owns .rpm downloads on a private GitHub App remote.
+func (p *GitHubProvider) UpstreamPath(remote models.Remote, path string) (string, bool) {
+	path = provider.GitHubDownloadPath(path)
+	return path, provider.GitHubPrivateDownloads(remote) && strings.HasSuffix(path, ".rpm")
+}
+
+// ResolveUpstream maps an owned .rpm download to the asset API URL recorded at
+// sync, so the proxy engine fetches and caches it on this remote.
+func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
+	r, ok := store.(provider.RPMAssetReader)
 	if !ok {
-		return provider.Upstream{}, false, errors.New("store does not support rpm asset lookups")
+		return provider.Upstream{}, errors.New("store does not support rpm asset lookups")
 	}
-	id, err := r.RPMAssetID(ctx, remote.Name, path)
+	asset, err := r.RPMAsset(ctx, remote.Name, path)
 	if err != nil {
-		return provider.Upstream{}, false, err
+		return provider.Upstream{}, err
 	}
-	return provider.GitHubAssetUpstream(remote, id, path, proxyBaseURL)
+	return provider.GitHubAssetUpstream(remote, asset, path, proxyBaseURL)
 }
 
 // onRequest keeps a remote's derived metadata fresh off the request path. With
@@ -530,6 +528,10 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 					}
 					continue
 				}
+				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, fp); err != nil {
+					failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
+					continue
+				}
 				_ = store.DeleteRPMMetadata(ctx, remote.Name, fp)
 			}
 
@@ -555,9 +557,14 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 	}
 
 	for fp := range existingByPath {
-		if !seen[fp] {
-			_ = store.DeleteRPMMetadata(ctx, remote.Name, fp)
+		if seen[fp] {
+			continue
 		}
+		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, fp); err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		_ = store.DeleteRPMMetadata(ctx, remote.Name, fp)
 	}
 	return newEtag, true, errors.Join(failed...)
 }

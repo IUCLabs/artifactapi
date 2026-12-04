@@ -17,6 +17,11 @@ const remoteCols = `name, package_type, repo_type, base_url, mirrorlist, mirror_
 	releases_remote, managed_by,
 	upstream_dial_timeout, upstream_tls_timeout, upstream_response_header_timeout,
 	serve_stale, cache_repodata, COALESCE(github_app, ''),
+	COALESCE((SELECT bool_or(private) FROM (
+		SELECT private FROM github_rpm_sync_state WHERE remote_name = remotes.name
+		UNION ALL SELECT private FROM github_deb_sync_state WHERE remote_name = remotes.name
+		UNION ALL SELECT private FROM github_alpine_sync_state WHERE remote_name = remotes.name
+	) v), false),
 	created_at, updated_at`
 
 // normalizeMirrorStrategy maps an empty strategy to the round_robin default so
@@ -38,6 +43,7 @@ func scanRemote(scanner interface{ Scan(...any) error }, r *models.Remote) error
 		&r.ReleasesRemote, &r.ManagedBy,
 		&r.UpstreamDialTimeout, &r.UpstreamTLSTimeout, &r.UpstreamResponseHeaderTimeout,
 		&r.ServeStale, &r.CacheRepodata, &r.GitHubApp,
+		&r.GitHubPrivate,
 		&r.CreatedAt, &r.UpdatedAt,
 	)
 }

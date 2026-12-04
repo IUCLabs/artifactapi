@@ -63,6 +63,7 @@ type GitHubProvider struct {
 
 	limiter *rate.Limiter
 	syncer  *Syncer
+	evictor provider.CacheEvictor
 
 	serverCred githubauth.Credential
 
@@ -147,12 +148,7 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 	}
 
 	if strings.HasSuffix(path, ".deb") {
-		private, err := provider.GitHubRepoPrivate(r.Context(), remote, store)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return true
-		}
-		if private {
+		if provider.GitHubPrivateDownloads(remote) {
 			return false
 		}
 		if remote.ReleasesRemote == "" {
@@ -167,22 +163,24 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 	return false
 }
 
-// ResolveUpstream maps a .deb download on a GitHub App remote to the asset API
-// URL recorded at sync, so the proxy engine fetches and caches it on this remote.
-func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, reqPath, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, bool, error) {
-	path := normalizeIndexPath(reqPath)
-	if remote.GitHubApp == "" || !strings.HasSuffix(path, ".deb") {
-		return provider.Upstream{}, false, nil
-	}
-	r, ok := store.(provider.DebAssetIDReader)
+// UpstreamPath owns .deb downloads on a private GitHub App remote.
+func (p *GitHubProvider) UpstreamPath(remote models.Remote, reqPath string) (string, bool) {
+	path := provider.GitHubDownloadPath(reqPath)
+	return path, provider.GitHubPrivateDownloads(remote) && strings.HasSuffix(path, ".deb")
+}
+
+// ResolveUpstream maps an owned .deb download to the asset API URL recorded at
+// sync, so the proxy engine fetches and caches it on this remote.
+func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
+	r, ok := store.(provider.DebAssetReader)
 	if !ok {
-		return provider.Upstream{}, false, errors.New("store does not support deb asset lookups")
+		return provider.Upstream{}, errors.New("store does not support deb asset lookups")
 	}
-	id, err := r.DebAssetID(ctx, remote.Name, path)
+	asset, err := r.DebAsset(ctx, remote.Name, path)
 	if err != nil {
-		return provider.Upstream{}, false, err
+		return provider.Upstream{}, err
 	}
-	return provider.GitHubAssetUpstream(remote, id, path, proxyBaseURL)
+	return provider.GitHubAssetUpstream(remote, asset, path, proxyBaseURL)
 }
 
 func (p *GitHubProvider) serveIndex(w http.ResponseWriter, r *http.Request, remote models.Remote, path string, store provider.RemoteMetadataStore) {
@@ -391,6 +389,10 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 					}
 					continue
 				}
+				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, fp); err != nil {
+					failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
+					continue
+				}
 				_ = store.DeleteDebMetadata(ctx, remote.Name, fp)
 			}
 
@@ -416,9 +418,14 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 	}
 
 	for fp := range existingByPath {
-		if !seen[fp] {
-			_ = store.DeleteDebMetadata(ctx, remote.Name, fp)
+		if seen[fp] {
+			continue
 		}
+		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, fp); err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		_ = store.DeleteDebMetadata(ctx, remote.Name, fp)
 	}
 	return newEtag, true, errors.Join(failed...)
 }

@@ -65,6 +65,7 @@ type GitHubProvider struct {
 
 	limiter *rate.Limiter
 	syncer  *Syncer
+	evictor provider.CacheEvictor
 
 	serverCred githubauth.Credential
 
@@ -139,12 +140,7 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 	}
 
 	if strings.HasSuffix(path, ".apk") {
-		private, err := provider.GitHubRepoPrivate(r.Context(), remote, store)
-		if err != nil {
-			http.Error(w, err.Error(), http.StatusInternalServerError)
-			return true
-		}
-		if private {
+		if provider.GitHubPrivateDownloads(remote) {
 			return false
 		}
 		if remote.ReleasesRemote == "" {
@@ -177,21 +173,28 @@ func (p *GitHubProvider) serveApkRedirect(w http.ResponseWriter, r *http.Request
 	}
 }
 
-// ResolveUpstream maps an .apk download on a GitHub App remote to the asset API
-// URL recorded at sync, so the proxy engine fetches and caches it on this remote.
-func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, reqPath, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, bool, error) {
+// UpstreamPath owns .apk downloads on a private GitHub App remote.
+func (p *GitHubProvider) UpstreamPath(remote models.Remote, reqPath string) (string, bool) {
 	path := normalizeIndexPath(reqPath)
-	if remote.GitHubApp == "" || !strings.HasSuffix(path, ".apk") {
-		return provider.Upstream{}, false, nil
-	}
+	return path, provider.GitHubPrivateDownloads(remote) && strings.HasSuffix(path, ".apk")
+}
+
+// ResolveUpstream maps an owned .apk download to the asset API URL recorded at
+// sync, so the proxy engine fetches and caches it on this remote.
+func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
 	row, err := p.findApk(ctx, remote, path, store)
 	if errors.Is(err, errApkPath) {
-		return provider.Upstream{}, false, provider.ErrUpstreamNotFound
+		return provider.Upstream{}, provider.ErrUpstreamNotFound
 	}
 	if err != nil {
-		return provider.Upstream{}, false, err
+		return provider.Upstream{}, err
 	}
-	return provider.GitHubAssetUpstream(remote, row.AssetID, row.FilePath, proxyBaseURL)
+	return provider.GitHubAssetUpstream(remote, provider.GitHubAssetRef{ID: row.AssetID, Size: row.DownloadSize}, row.FilePath, proxyBaseURL)
+}
+
+// apkDownloadPath is the per-arch path apk requests a row's download under.
+func apkDownloadPath(m provider.AlpineMetadata) string {
+	return m.Arch + "/" + m.Name + "-" + m.Version + ".apk"
 }
 
 var errApkPath = errors.New("apk download must be requested per-arch: <arch>/<name>-<version>.apk")
@@ -214,7 +217,7 @@ func (p *GitHubProvider) findApk(ctx context.Context, remote models.Remote, path
 		return nil, err
 	}
 	for i := range rows {
-		if rows[i].Arch == arch && rows[i].Name+"-"+rows[i].Version+".apk" == basename {
+		if apkDownloadPath(rows[i]) == arch+"/"+basename {
 			return &rows[i], nil
 		}
 	}
@@ -439,6 +442,10 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 					}
 					continue
 				}
+				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, apkDownloadPath(cur)); err != nil {
+					failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
+					continue
+				}
 				_ = deleter.DeleteAlpineMetadata(ctx, remote.Name, fp)
 			}
 
@@ -463,10 +470,15 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 		}
 	}
 
-	for fp := range existingByPath {
-		if !seen[fp] {
-			_ = deleter.DeleteAlpineMetadata(ctx, remote.Name, fp)
+	for fp, cur := range existingByPath {
+		if seen[fp] {
+			continue
 		}
+		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, apkDownloadPath(cur)); err != nil {
+			failed = append(failed, err)
+			continue
+		}
+		_ = deleter.DeleteAlpineMetadata(ctx, remote.Name, fp)
 	}
 	return newEtag, true, errors.Join(failed...)
 }

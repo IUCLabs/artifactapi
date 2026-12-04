@@ -44,18 +44,23 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 			t.Errorf("redirect=%v: hits asset=%d presigned=%d browser=%d", redirect, asset, presigned, browser)
 		}
 
+		remote.GitHubPrivate = true
 		p.lastScan[remote.Name] = time.Now()
 		rec := httptest.NewRecorder()
 		if p.ServeRemote(rec, httptest.NewRequest(http.MethodGet, "/x", nil), remote, path, "https://x", store) {
 			t.Fatalf("app remote .deb must fall through to the proxy, got %d", rec.Code)
 		}
-		up, ok, err := p.ResolveUpstream(context.Background(), remote, "./"+path, "https://x", store)
-		if err != nil || !ok || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateDeb)) || up.Accept != "application/octet-stream" {
-			t.Fatalf("ResolveUpstream = %+v, %v, %v", up, ok, err)
+		cachePath, owned := p.UpstreamPath(remote, "./"+path)
+		if !owned || cachePath != path {
+			t.Fatalf("UpstreamPath = %q, %v", cachePath, owned)
+		}
+		up, err := p.ResolveUpstream(context.Background(), remote, cachePath, "https://x", store)
+		if err != nil || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateDeb)) || up.Accept != "application/octet-stream" || up.Size != int64(len(body)) {
+			t.Fatalf("ResolveUpstream = %+v, %v", up, err)
 		}
 		const legacy = "acme/tools/releases/download/v1/legacy.deb"
-		if up, ok, err := p.ResolveUpstream(context.Background(), remote, legacy, "https://x", store); err != nil || !ok || up.Redirect != "https://x/api/v1/remote/github/"+legacy {
-			t.Errorf("no asset id: ResolveUpstream = %+v, %v, %v; want redirect", up, ok, err)
+		if up, err := p.ResolveUpstream(context.Background(), remote, legacy, "https://x", store); err != nil || up.Redirect != "https://x/api/v1/remote/github/"+legacy {
+			t.Errorf("no asset id: ResolveUpstream = %+v, %v; want redirect", up, err)
 		}
 	}
 }
@@ -63,7 +68,37 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 func TestGitHubPublicRemoteDoesNotResolve(t *testing.T) {
 	fx := newGitHubFixture(t, true)
 	p := newTestProvider()
-	if _, ok, err := p.ResolveUpstream(context.Background(), fx.remote(), demoPath, "https://x", newFakeStore()); ok || err != nil {
-		t.Fatalf("remote without github_app must not resolve: ok=%v err=%v", ok, err)
+	remote := fx.remote()
+	remote.GitHubPrivate = true
+	if _, owned := p.UpstreamPath(remote, demoPath); owned {
+		t.Fatal("remote without github_app must not own downloads")
+	}
+	remote.GitHubApp, remote.GitHubPrivate = "ci", false
+	if _, owned := p.UpstreamPath(remote, demoPath); owned {
+		t.Fatal("public app remote must not own downloads")
+	}
+}
+
+func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
+	githubauthtest.InstallApp(t, "ci", "ghs_app")
+	g := testsupport.NewPrivateGitHub(t, "ghs_app", false, map[string][]byte{privateDeb: testsupport.MinimalDeb("demo", "1.2-3", "amd64")})
+	remote := models.Remote{Name: "acme-deb", PackageType: models.PackageGitHubDeb, BaseURL: g.BaseURL(), ReleasesRemote: "github", GitHubApp: "ci", MutableTTL: 3600}
+	p := newTestProvider()
+	ev := &testsupport.EvictRecorder{}
+	p.evictor = ev
+	store := newFakeStore()
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	g.Replace(privateDeb, testsupport.MinimalDeb("demo", "1.2-4", "amd64"))
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	path := g.DownloadPath(privateDeb)
+	if row := store.rows[path]; row.Version != "1.2-4" || row.AssetID != g.AssetID(privateDeb) {
+		t.Fatalf("row not re-derived: %+v", row)
+	}
+	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/"+path {
+		t.Fatalf("evicted %v, want [%s/%s]", got, remote.Name, path)
 	}
 }

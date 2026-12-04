@@ -336,16 +336,37 @@ func (e *Engine) Head(ctx context.Context, remote models.Remote, path string, pr
 		return nil, &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
 	}
 
-	if artifact, err := e.db.GetArtifact(ctx, remote.Name, path); err == nil && artifact != nil {
-		return &HeadResult{ContentType: artifact.ContentType, Size: artifact.SizeBytes, Source: "cache"}, nil
+	if result, ok := e.headCached(ctx, remote.Name, path); ok {
+		return result, nil
 	}
-	if e.cache.StoreUp(ctx) {
-		if info, err := e.store.Stat(ctx, storage.IndexKey(remote.Name, path)); err == nil {
-			return &HeadResult{ContentType: info.ContentType, Size: info.Size, Source: "cache"}, nil
+	if s, ok := prov.(provider.UpstreamSizer); ok {
+		if size := s.UpstreamSize(path); size > 0 {
+			return &HeadResult{ContentType: prov.ContentType(path), Size: size, Source: "remote"}, nil
 		}
 	}
 
 	return e.headUpstream(ctx, remote, path, prov, class)
+}
+
+// HeadCached answers a HEAD for a cached path from its artifact row or index
+// object metadata, without reading the blob. ok is false on a miss.
+func (e *Engine) HeadCached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*HeadResult, bool) {
+	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+		return nil, false
+	}
+	return e.headCached(ctx, remote.Name, path)
+}
+
+func (e *Engine) headCached(ctx context.Context, remoteName, path string) (*HeadResult, bool) {
+	if artifact, err := e.db.GetArtifact(ctx, remoteName, path); err == nil && artifact != nil {
+		return &HeadResult{ContentType: artifact.ContentType, Size: artifact.SizeBytes, Source: "cache"}, true
+	}
+	if e.cache.StoreUp(ctx) {
+		if info, err := e.store.Stat(ctx, storage.IndexKey(remoteName, path)); err == nil {
+			return &HeadResult{ContentType: info.ContentType, Size: info.Size, Source: "cache"}, true
+		}
+	}
+	return nil, false
 }
 
 // headUpstream issues an upstream HEAD, load-balancing across the remote's base
@@ -396,6 +417,7 @@ func (e *Engine) headUpstreamOnce(ctx context.Context, remote models.Remote, pat
 				req.Header.Set(k, v)
 			}
 		}
+		setUpstreamAccept(req, prov, path, nil)
 		return clientForRemote(remote).Do(req)
 	}
 

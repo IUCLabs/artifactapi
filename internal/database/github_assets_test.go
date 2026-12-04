@@ -15,17 +15,32 @@ func TestGitHubRepoPrivateAndAssetIDs(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = testDB.DeleteRemote(ctx(), r.Name) })
 
-	if private, err := testDB.GitHubRepoPrivate(ctx(), r.PackageType, r.Name); err != nil || private {
-		t.Fatalf("unsynced remote private = %v, %v", private, err)
+	if private, etag, err := testDB.GitHubRepoState(ctx(), r.PackageType, r.Name); err != nil || private || etag != "" {
+		t.Fatalf("unsynced remote state = %v, %q, %v", private, etag, err)
 	}
-	if err := testDB.SetGitHubRepoPrivate(ctx(), r.PackageType, r.Name, true); err != nil {
+	if got, err := testDB.GetRemote(ctx(), r.Name); err != nil || got.GitHubPrivate {
+		t.Fatalf("unsynced GetRemote private = %v, %v; want false", got.GitHubPrivate, err)
+	}
+	if err := testDB.SetGitHubRepoState(ctx(), r.PackageType, r.Name, true, `"r1"`); err != nil {
 		t.Fatal(err)
 	}
-	if private, err := testDB.GitHubRepoPrivate(ctx(), r.PackageType, r.Name); err != nil || !private {
-		t.Fatalf("private = %v, %v; want true", private, err)
+	if private, etag, err := testDB.GitHubRepoState(ctx(), r.PackageType, r.Name); err != nil || !private || etag != `"r1"` {
+		t.Fatalf("state = %v, %q, %v; want true, \"r1\"", private, etag, err)
+	}
+	if got, err := testDB.GetRemote(ctx(), r.Name); err != nil || !got.GitHubPrivate {
+		t.Fatalf("GetRemote private = %v, %v; want true", got.GitHubPrivate, err)
+	}
+	remotes, err := testDB.ListGitHubRPMRemotes(ctx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, got := range remotes {
+		if got.Name == r.Name && !got.GitHubPrivate {
+			t.Fatal("ListGitHubRPMRemotes did not load private")
+		}
 	}
 
-	if err := testDB.InsertRPMMetadata(ctx(), &provider.RPMMetadata{RepoName: r.Name, FilePath: "a/x.rpm", Name: "x"}); err != nil {
+	if err := testDB.InsertRPMMetadata(ctx(), &provider.RPMMetadata{RepoName: r.Name, FilePath: "a/x.rpm", Name: "x", RPMSize: 7}); err != nil {
 		t.Fatal(err)
 	}
 	if missing, err := testDB.HasMissingGitHubAssetIDs(ctx(), r.PackageType, r.Name); err != nil || !missing {
@@ -34,8 +49,8 @@ func TestGitHubRepoPrivateAndAssetIDs(t *testing.T) {
 	if err := testDB.SetGitHubAssetID(ctx(), r.PackageType, r.Name, "a/x.rpm", 42); err != nil {
 		t.Fatal(err)
 	}
-	if id, err := testDB.RPMAssetID(ctx(), r.Name, "a/x.rpm"); err != nil || id != 42 {
-		t.Fatalf("asset id = %d, %v; want 42", id, err)
+	if a, err := testDB.RPMAsset(ctx(), r.Name, "a/x.rpm"); err != nil || a.ID != 42 || a.Size != 7 {
+		t.Fatalf("asset = %+v, %v; want id 42 size 7", a, err)
 	}
 	if missing, err := testDB.HasMissingGitHubAssetIDs(ctx(), r.PackageType, r.Name); err != nil || missing {
 		t.Fatalf("missing = %v, %v; want false", missing, err)
@@ -56,13 +71,16 @@ func TestUpdateRemoteClearsETagOnGitHubAppChange(t *testing.T) {
 
 	etag := func() string {
 		t.Helper()
-		var e string
-		if err := testDB.Pool.QueryRow(ctx(), `SELECT etag FROM github_rpm_sync_state WHERE remote_name = $1`, r.Name).Scan(&e); err != nil {
+		var e, repo string
+		if err := testDB.Pool.QueryRow(ctx(), `SELECT etag, repo_etag FROM github_rpm_sync_state WHERE remote_name = $1`, r.Name).Scan(&e, &repo); err != nil {
 			t.Fatal(err)
+		}
+		if repo != e {
+			t.Fatalf("repo_etag %q diverged from etag %q", repo, e)
 		}
 		return e
 	}
-	if _, err := testDB.Pool.Exec(ctx(), `INSERT INTO github_rpm_sync_state (remote_name, etag) VALUES ($1, 'W/"1"')`, r.Name); err != nil {
+	if _, err := testDB.Pool.Exec(ctx(), `INSERT INTO github_rpm_sync_state (remote_name, etag, repo_etag) VALUES ($1, 'W/"1"', 'W/"1"')`, r.Name); err != nil {
 		t.Fatal(err)
 	}
 

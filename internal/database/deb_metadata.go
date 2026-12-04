@@ -59,16 +59,17 @@ func (db *DB) ListDebMetadataEntries(ctx context.Context, repoName string) ([]pr
 	return result, rows.Err()
 }
 
-// DebAssetID returns the GitHub release asset id recorded for a synced file, or 0.
-func (db *DB) DebAssetID(ctx context.Context, repoName, filePath string) (int64, error) {
-	return assetID(ctx, db, "deb_metadata", repoName, filePath)
+// DebAsset returns the GitHub release asset recorded for a synced file, zero
+// when there is none.
+func (db *DB) DebAsset(ctx context.Context, repoName, filePath string) (provider.GitHubAssetRef, error) {
+	return assetRef(ctx, db, "deb_metadata", "size", repoName, filePath)
 }
 
-func assetID(ctx context.Context, db *DB, table, repoName, filePath string) (int64, error) {
-	var id int64
-	err := db.Pool.QueryRow(ctx, `SELECT asset_id FROM `+table+` WHERE repo_name = $1 AND file_path = $2`, repoName, filePath).Scan(&id)
+func assetRef(ctx context.Context, db *DB, table, sizeCol, repoName, filePath string) (provider.GitHubAssetRef, error) {
+	var a provider.GitHubAssetRef
+	err := db.Pool.QueryRow(ctx, `SELECT asset_id, COALESCE(`+sizeCol+`, 0) FROM `+table+` WHERE repo_name = $1 AND file_path = $2`, repoName, filePath).Scan(&a.ID, &a.Size)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return 0, nil
+		return provider.GitHubAssetRef{}, nil
 	}
-	return id, err
+	return a, err
 }

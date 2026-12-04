@@ -63,10 +63,11 @@ func (f *fakeStore) DeleteRPMMetadata(_ context.Context, _, filePath string) err
 	return nil
 }
 
-func (f *fakeStore) RPMAssetID(_ context.Context, _, filePath string) (int64, error) {
+func (f *fakeStore) RPMAsset(_ context.Context, _, filePath string) (provider.GitHubAssetRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	return f.rows[filePath].AssetID, nil
+	m := f.rows[filePath]
+	return provider.GitHubAssetRef{ID: m.AssetID, Size: m.RPMSize}, nil
 }
 
 func (f *fakeStore) InsertDebMetadata(context.Context, *provider.DebMetadata) error { return nil }

@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -52,7 +53,7 @@ func TestGitHubPrivateAssetSync(t *testing.T) {
 		if !ok || row.Name != "demo" || row.AssetID != g.AssetID(privateRPM) {
 			t.Fatalf("redirect=%v: row = %+v, want demo with asset id %d", redirect, row, g.AssetID(privateRPM))
 		}
-		if private, _ := store.GitHubRepoPrivate(context.Background(), remote.PackageType, remote.Name); !private {
+		if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
 			t.Errorf("redirect=%v: sync did not record the repo as private", redirect)
 		}
 
@@ -73,24 +74,85 @@ func TestGitHubPrivateAssetSync(t *testing.T) {
 }
 
 func TestGitHubPrivateAppRemoteDownloadUsesAssetAPI(t *testing.T) {
-	g, remote, _ := privateFixture(t, false)
+	g, remote, body := privateFixture(t, false)
 	p := newTestProvider()
 	store := newFakeStore()
 	if err := p.scan(context.Background(), remote, store); err != nil {
 		t.Fatalf("scan: %v", err)
 	}
+	remote.GitHubPrivate = true
 
 	path := g.DownloadPath(privateRPM)
 	if rec, handled := serveRPM(p, remote, path, store); handled {
 		t.Fatalf("private .rpm must fall through to the proxy, got %d %s", rec.Code, rec.Header().Get("Location"))
 	}
-	up, ok, err := p.ResolveUpstream(context.Background(), remote, path, "https://aa", store)
-	want := provider.Upstream{URL: provider.GitHubAssetAPIURL(remote, g.AssetID(privateRPM)), Accept: "application/octet-stream"}
-	if err != nil || !ok || up != want {
-		t.Fatalf("ResolveUpstream = %+v, %v, %v; want %+v", up, ok, err, want)
+	cachePath, owned := p.UpstreamPath(remote, "./"+path)
+	if !owned || cachePath != path {
+		t.Fatalf("UpstreamPath = %q, %v; want %q, true", cachePath, owned, path)
 	}
-	if _, ok, err := p.ResolveUpstream(context.Background(), remote, "repodata/repomd.xml", "https://aa", store); ok || err != nil {
-		t.Errorf("repodata must not resolve: ok=%v err=%v", ok, err)
+	up, err := p.ResolveUpstream(context.Background(), remote, cachePath, "https://aa", store)
+	want := provider.Upstream{URL: provider.GitHubAssetAPIURL(remote, g.AssetID(privateRPM)), Accept: "application/octet-stream", Size: int64(len(body))}
+	if err != nil || up != want {
+		t.Fatalf("ResolveUpstream = %+v, %v; want %+v", up, err, want)
+	}
+}
+
+func TestGitHubUpstreamPathOwnership(t *testing.T) {
+	p := newTestProvider()
+	private := models.Remote{PackageType: models.PackageGitHubRPM, GitHubApp: "ci", GitHubPrivate: true}
+	public := private
+	public.GitHubPrivate = false
+	noApp := private
+	noApp.GitHubApp = ""
+	for _, c := range []struct {
+		remote models.Remote
+		path   string
+		want   bool
+	}{
+		{private, "a/x.rpm", true},
+		{private, "repodata/repomd.xml", false},
+		{private, "a/x.txt", false},
+		{public, "a/x.rpm", false},
+		{noApp, "a/x.rpm", false},
+	} {
+		if _, got := p.UpstreamPath(c.remote, c.path); got != c.want {
+			t.Errorf("UpstreamPath(app=%q private=%v, %q) = %v, want %v", c.remote.GitHubApp, c.remote.GitHubPrivate, c.path, got, c.want)
+		}
+	}
+}
+
+// visibilityFailStore fails every repo state read, so a download that consults
+// it rather than the loaded remote would surface an error.
+type visibilityFailStore struct {
+	*fakeStore
+	reads int
+}
+
+func (s *visibilityFailStore) GitHubRepoState(context.Context, models.PackageType, string) (bool, string, error) {
+	s.reads++
+	return false, "", errors.New("db down")
+}
+
+func TestGitHubDownloadVisibilityComesFromRemote(t *testing.T) {
+	_, remote, _ := privateFixture(t, false)
+	p := newTestProvider()
+	store := &visibilityFailStore{fakeStore: newFakeStore()}
+	const path = "acme/tools/releases/download/v1/x.rpm"
+
+	p.lastScan[remote.Name] = time.Now()
+	rec := httptest.NewRecorder()
+	if !p.ServeRemote(rec, httptest.NewRequest(http.MethodGet, "/x", nil), remote, path, "https://aa", store) ||
+		rec.Code != http.StatusFound || rec.Header().Get("Location") != "https://aa/api/v1/remote/github/"+path {
+		t.Fatalf("unknown visibility must fail open to the 302, got %d %q", rec.Code, rec.Header().Get("Location"))
+	}
+
+	remote.GitHubPrivate = true
+	rec = httptest.NewRecorder()
+	if p.ServeRemote(rec, httptest.NewRequest(http.MethodGet, "/x", nil), remote, path, "https://aa", store) {
+		t.Fatalf("private remote .rpm must fall through, got %d", rec.Code)
+	}
+	if store.reads != 0 {
+		t.Errorf("downloads read repo state %d times, want 0", store.reads)
 	}
 }
 
@@ -144,9 +206,9 @@ func TestGitHubZeroAssetIDFallsBackToRedirect(t *testing.T) {
 	_, remote, _ := privateFixture(t, false)
 	p := newTestProvider()
 	path := "acme/tools/releases/download/v1/legacy.rpm"
-	up, ok, err := p.ResolveUpstream(context.Background(), remote, path, "https://aa", newFakeStore())
-	if err != nil || !ok || up != (provider.Upstream{Redirect: "https://aa/api/v1/remote/github/" + path}) {
-		t.Fatalf("ResolveUpstream = %+v, %v, %v; want redirect", up, ok, err)
+	up, err := p.ResolveUpstream(context.Background(), remote, path, "https://aa", newFakeStore())
+	if err != nil || up != (provider.Upstream{Redirect: "https://aa/api/v1/remote/github/" + path}) {
+		t.Fatalf("ResolveUpstream = %+v, %v; want redirect", up, err)
 	}
 }
 
@@ -171,5 +233,92 @@ func TestGitHubMissingAssetIDsSkipETag(t *testing.T) {
 	}
 	if got := store.rows[path].AssetID; got != g.AssetID(privateRPM) {
 		t.Fatalf("AssetID = %d, want %d", got, g.AssetID(privateRPM))
+	}
+}
+
+func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
+	g, remote, _ := privateFixture(t, false)
+	p := newTestProvider()
+	ev := &testsupport.EvictRecorder{}
+	p.evictor = ev
+	store := newFakeStore()
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	path := g.DownloadPath(privateRPM)
+	if got := ev.Paths(); len(got) != 0 {
+		t.Fatalf("first sync evicted %v", got)
+	}
+
+	g.Replace(privateRPM, testsupport.MinimalRPM("demo", "1.2", "4", "x86_64"))
+	ev.Err = errors.New("redis down")
+	if err := p.scan(context.Background(), remote, store); err == nil {
+		t.Fatal("failed eviction must fail the scan")
+	}
+	if row := store.rows[path]; row.Release != "3" {
+		t.Fatalf("failed eviction must keep the old row for a retry, got release %q", row.Release)
+	}
+
+	ev.Err = nil
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	if row := store.rows[path]; row.Release != "4" || row.AssetID != g.AssetID(privateRPM) {
+		t.Fatalf("row not re-derived: %+v", row)
+	}
+	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/"+path {
+		t.Fatalf("evicted %v, want [%s/%s]", got, remote.Name, path)
+	}
+
+	g.Remove(privateRPM)
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("prune scan: %v", err)
+	}
+	if _, ok := store.rows[path]; ok {
+		t.Fatal("removed asset row not pruned")
+	}
+	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/"+path {
+		t.Fatalf("prune evicted %v", got)
+	}
+}
+
+func TestGitHubPublicRederiveDoesNotEvict(t *testing.T) {
+	g, remote, _ := privateFixture(t, false)
+	g.SetPublic()
+	p := newTestProvider()
+	ev := &testsupport.EvictRecorder{}
+	p.evictor = ev
+	store := newFakeStore()
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	g.Replace(privateRPM, testsupport.MinimalRPM("demo", "1.2", "4", "x86_64"))
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	if got := ev.Paths(); len(got) != 0 {
+		t.Fatalf("public remote evicted %v; it caches nothing", got)
+	}
+}
+
+func TestGitHubVisibilityCheckUsesETag(t *testing.T) {
+	g, remote, _ := privateFixture(t, false)
+	p := newTestProvider()
+	store := newFakeStore()
+	etag, _, err := p.scanWithState(context.Background(), remote, store, "")
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if _, repoETag, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); repoETag == "" {
+		t.Fatal("sync did not store the repo ETag")
+	}
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	if total, notModified := g.RepoHits(); total != 2 || notModified != 1 {
+		t.Fatalf("repo API hits %d, 304s %d; want 2, 1", total, notModified)
+	}
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
+		t.Fatal("a 304 must keep the stored private flag")
 	}
 }

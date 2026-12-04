@@ -90,7 +90,7 @@ func TestGitHubPrivateAppRemoteDownloadUsesAssetAPI(t *testing.T) {
 	if !owned || cachePath != path {
 		t.Fatalf("UpstreamPath = %q, %v; want %q, true", cachePath, owned, path)
 	}
-	up, err := p.ResolveUpstream(context.Background(), remote, cachePath, "https://aa", store)
+	up, err := p.ResolveUpstream(context.Background(), remote, cachePath, store)
 	want := provider.Upstream{URL: provider.GitHubAssetAPIURL(remote, g.AssetID(privateRPM)), Accept: "application/octet-stream", Size: int64(len(body))}
 	if err != nil || up != want {
 		t.Fatalf("ResolveUpstream = %+v, %v; want %+v", up, err, want)
@@ -202,13 +202,31 @@ func TestGitHubStaleAssetIDUpdatedInPlace(t *testing.T) {
 	}
 }
 
-func TestGitHubZeroAssetIDFallsBackToRedirect(t *testing.T) {
-	_, remote, _ := privateFixture(t, false)
+func TestGitHubZeroAssetIDPending(t *testing.T) {
+	g, remote, _ := privateFixture(t, false)
 	p := newTestProvider()
-	path := "acme/tools/releases/download/v1/legacy.rpm"
-	up, err := p.ResolveUpstream(context.Background(), remote, path, "https://aa", newFakeStore())
-	if err != nil || up != (provider.Upstream{Redirect: "https://aa/api/v1/remote/github/" + path}) {
-		t.Fatalf("ResolveUpstream = %+v, %v; want redirect", up, err)
+	store := newFakeStore()
+	if err := p.scan(context.Background(), remote, store); err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	path := g.DownloadPath(privateRPM)
+	legacy := store.rows[path]
+	legacy.AssetID = 0
+	store.rows[path] = legacy
+
+	remote.GitHubPrivate = true
+	if up, err := p.ResolveUpstream(context.Background(), remote, path, store); !errors.Is(err, provider.ErrUpstreamPending) {
+		t.Fatalf("ResolveUpstream = %+v, %v; want ErrUpstreamPending", up, err)
+	}
+}
+
+func TestGitHubUnknownPathNotFound(t *testing.T) {
+	_, remote, _ := privateFixture(t, false)
+	remote.GitHubPrivate = true
+	p := newTestProvider()
+	up, err := p.ResolveUpstream(context.Background(), remote, "acme/tools/releases/download/v1/unknown.rpm", newFakeStore())
+	if !errors.Is(err, provider.ErrUpstreamNotFound) {
+		t.Fatalf("ResolveUpstream = %+v, %v; want ErrUpstreamNotFound", up, err)
 	}
 }
 
@@ -246,8 +264,8 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 		t.Fatalf("scan: %v", err)
 	}
 	path := g.DownloadPath(privateRPM)
-	if got := ev.Paths(); len(got) != 0 {
-		t.Fatalf("first sync evicted %v", got)
+	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/*" {
+		t.Fatalf("first private sync evicted %v, want [%s/*]", got, remote.Name)
 	}
 
 	g.Replace(privateRPM, testsupport.MinimalRPM("demo", "1.2", "4", "x86_64"))
@@ -266,8 +284,8 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[path]; row.Release != "4" || row.AssetID != g.AssetID(privateRPM) {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/"+path {
-		t.Fatalf("evicted %v, want [%s/%s]", got, remote.Name, path)
+	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/"+path {
+		t.Fatalf("evicted %v, want [%s/* %s/%s]", got, remote.Name, remote.Name, path)
 	}
 
 	g.Remove(privateRPM)
@@ -277,7 +295,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if _, ok := store.rows[path]; ok {
 		t.Fatal("removed asset row not pruned")
 	}
-	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/"+path {
+	if got := ev.Paths(); len(got) != 3 || got[2] != remote.Name+"/"+path {
 		t.Fatalf("prune evicted %v", got)
 	}
 }
@@ -320,5 +338,55 @@ func TestGitHubVisibilityCheckUsesETag(t *testing.T) {
 	}
 	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
 		t.Fatal("a 304 must keep the stored private flag")
+	}
+}
+
+func TestGitHubPublicToPrivateFlipEvictsRemote(t *testing.T) {
+	g, remote, _ := privateFixture(t, false)
+	g.SetPublic()
+	p := newTestProvider()
+	ev := &testsupport.EvictRecorder{}
+	p.evictor = ev
+	store := newFakeStore()
+	etag, _, err := p.scanWithState(context.Background(), remote, store, "")
+	if err != nil {
+		t.Fatalf("scan: %v", err)
+	}
+	if got := ev.Paths(); len(got) != 0 {
+		t.Fatalf("public sync evicted %v", got)
+	}
+
+	g.SetPrivate()
+	ev.Err = errors.New("redis down")
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err == nil {
+		t.Fatal("failed flip eviction must fail the sync")
+	}
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); private {
+		t.Fatal("failed flip eviction must not record private")
+	}
+
+	ev.Err = nil
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
+		t.Fatalf("rescan: %v", err)
+	}
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
+		t.Fatal("flip not recorded")
+	}
+	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/*" {
+		t.Fatalf("evicted %v, want [%s/*]", got, remote.Name)
+	}
+
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
+		t.Fatalf("private rescan: %v", err)
+	}
+	g.SetPublic()
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
+		t.Fatalf("public rescan: %v", err)
+	}
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); private {
+		t.Fatal("private→public flip not recorded")
+	}
+	if got := ev.Paths(); len(got) != 1 {
+		t.Fatalf("eviction repeated or ran on private→public: %v", got)
 	}
 }

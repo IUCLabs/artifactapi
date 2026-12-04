@@ -46,18 +46,18 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 		if cachePath, owned := p.UpstreamPath(remote, "./"+reqPath); !owned || cachePath != reqPath {
 			t.Fatalf("UpstreamPath = %q, %v", cachePath, owned)
 		}
-		up, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store)
+		up, err := p.ResolveUpstream(context.Background(), remote, reqPath, store)
 		if err != nil || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateApk)) || up.Accept != "application/octet-stream" {
 			t.Fatalf("ResolveUpstream = %+v, %v", up, err)
 		}
 		legacy := store.rows[g.DownloadPath(privateApk)]
 		legacy.AssetID = 0
 		store.rows[legacy.FilePath] = legacy
-		if up, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store); err != nil || up.Redirect != "https://x/api/v1/remote/github/"+legacy.FilePath {
-			t.Errorf("no asset id: ResolveUpstream = %+v, %v; want redirect", up, err)
+		if _, err := p.ResolveUpstream(context.Background(), remote, reqPath, store); !errors.Is(err, provider.ErrUpstreamPending) {
+			t.Errorf("private, no asset id: err = %v, want ErrUpstreamPending", err)
 		}
 		for _, missing := range []string{"x86_64/demo-9.9-r0.apk", "demo-1.2.3-r0.apk"} {
-			if _, err := p.ResolveUpstream(context.Background(), remote, missing, "https://x", store); !errors.Is(err, provider.ErrUpstreamNotFound) {
+			if _, err := p.ResolveUpstream(context.Background(), remote, missing, store); !errors.Is(err, provider.ErrUpstreamNotFound) {
 				t.Errorf("%s: err = %v, want ErrUpstreamNotFound", missing, err)
 			}
 		}
@@ -92,7 +92,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[g.DownloadPath(privateApk)]; row.Version != "1.2.4-r0" {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/x86_64/demo-1.2.3-r0.apk" {
+	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/x86_64/demo-1.2.3-r0.apk" {
 		t.Fatalf("evicted %v, want the old row's per-arch download path", got)
 	}
 }

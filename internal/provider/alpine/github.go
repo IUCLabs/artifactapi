@@ -181,7 +181,7 @@ func (p *GitHubProvider) UpstreamPath(remote models.Remote, reqPath string) (str
 
 // ResolveUpstream maps an owned .apk download to the asset API URL recorded at
 // sync, so the proxy engine fetches and caches it on this remote.
-func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
+func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
 	row, err := p.findApk(ctx, remote, path, store)
 	if errors.Is(err, errApkPath) {
 		return provider.Upstream{}, provider.ErrUpstreamNotFound
@@ -189,7 +189,7 @@ func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remo
 	if err != nil {
 		return provider.Upstream{}, err
 	}
-	return provider.GitHubAssetUpstream(remote, provider.GitHubAssetRef{ID: row.AssetID, Size: row.DownloadSize}, row.FilePath, proxyBaseURL)
+	return provider.GitHubAssetUpstream(remote, provider.GitHubAssetRef{ID: row.AssetID, Size: row.DownloadSize})
 }
 
 // apkDownloadPath is the per-arch path apk requests a row's download under.
@@ -208,20 +208,15 @@ func (p *GitHubProvider) findApk(ctx context.Context, remote models.Remote, path
 	if arch == "" || strings.Contains(arch, "/") {
 		return nil, errApkPath
 	}
-	reader, ok := store.(provider.AlpineMetadataReader)
+	finder, ok := store.(provider.AlpineApkFinder)
 	if !ok {
 		return nil, errors.New("alpine metadata not available")
 	}
-	rows, err := reader.ListAlpineMetadataEntries(ctx, remote.Name)
+	row, err := finder.FindAlpineApk(ctx, remote.Name, arch, basename)
 	if err != nil {
 		return nil, err
 	}
-	for i := range rows {
-		if apkDownloadPath(rows[i]) == arch+"/"+basename {
-			return &rows[i], nil
-		}
-	}
-	return nil, provider.ErrUpstreamNotFound
+	return &row, nil
 }
 
 func (p *GitHubProvider) serveIndex(w http.ResponseWriter, r *http.Request, remote models.Remote, path string, store provider.RemoteMetadataStore) {
@@ -504,7 +499,7 @@ func (p *GitHubProvider) repoPrivate(ctx context.Context, remote models.Remote, 
 	if err := p.limiterWait(ctx); err != nil {
 		return false, err
 	}
-	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store)
+	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store, p.evictor)
 }
 
 // fetchReleases lists a repo's releases, sending the prior ETag as If-None-Match

@@ -50,8 +50,8 @@ func (db *DB) RPMMetadataFingerprint(ctx context.Context, repoName string) (coun
 	return count, maxID, err
 }
 
-// RPMAsset returns the GitHub release asset recorded for a synced file, zero
-// when there is none.
+// RPMAsset returns the GitHub release asset recorded for a synced file, or
+// provider.ErrUpstreamNotFound when the file has no row.
 func (db *DB) RPMAsset(ctx context.Context, repoName, filePath string) (provider.GitHubAssetRef, error) {
 	return assetRef(ctx, db, "rpm_metadata", "rpm_size", repoName, filePath)
 }

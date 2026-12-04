@@ -171,7 +171,7 @@ func (p *GitHubProvider) UpstreamPath(remote models.Remote, reqPath string) (str
 
 // ResolveUpstream maps an owned .deb download to the asset API URL recorded at
 // sync, so the proxy engine fetches and caches it on this remote.
-func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
+func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
 	r, ok := store.(provider.DebAssetReader)
 	if !ok {
 		return provider.Upstream{}, errors.New("store does not support deb asset lookups")
@@ -180,7 +180,7 @@ func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remo
 	if err != nil {
 		return provider.Upstream{}, err
 	}
-	return provider.GitHubAssetUpstream(remote, asset, path, proxyBaseURL)
+	return provider.GitHubAssetUpstream(remote, asset)
 }
 
 func (p *GitHubProvider) serveIndex(w http.ResponseWriter, r *http.Request, remote models.Remote, path string, store provider.RemoteMetadataStore) {
@@ -451,7 +451,7 @@ func (p *GitHubProvider) repoPrivate(ctx context.Context, remote models.Remote, 
 	if err := p.limiterWait(ctx); err != nil {
 		return false, err
 	}
-	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store)
+	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store, p.evictor)
 }
 
 // fetchReleases lists a repo's releases, sending the prior ETag as If-None-Match

@@ -34,7 +34,7 @@ type GitHubAssetRef struct {
 }
 
 // RPMAssetReader and DebAssetReader look up the release asset recorded for a
-// synced package file, zero when there is none.
+// synced package file, ErrUpstreamNotFound when the file has no row.
 type RPMAssetReader interface {
 	RPMAsset(ctx context.Context, repoName, filePath string) (GitHubAssetRef, error)
 }
@@ -60,8 +60,9 @@ func GitHubPrivateDownloads(remote models.Remote) bool {
 
 // FetchGitHubRepoPrivate reads the repo's private flag from GET base_url and
 // records it on store. It sends the stored repo ETag, so an unchanged repo is
-// an uncounted 304 answered from the stored flag.
-func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote models.Remote, hdr http.Header, store any) (bool, error) {
+// an uncounted 304 answered from the stored flag. A public→private flip first
+// evicts every download the remote cached and records nothing if that fails.
+func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote models.Remote, hdr http.Header, store any, ev CacheEvictor) (bool, error) {
 	s, hasStore := store.(GitHubAssetStore)
 	var stored bool
 	var etag string
@@ -104,6 +105,11 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	if repo.Private == nil {
 		return false, errors.New("github repo API " + u + ": no private field")
 	}
+	if hasStore && !stored && *repo.Private && ev != nil {
+		if err := ev.EvictRemote(ctx, remote.Name); err != nil {
+			return false, fmt.Errorf("evict %s on public→private flip: %w", remote.Name, err)
+		}
+	}
 	if hasStore {
 		if err := s.SetGitHubRepoState(ctx, remote.PackageType, remote.Name, *repo.Private, resp.Header.Get("ETag")); err != nil {
 			return false, err
@@ -112,9 +118,11 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	return *repo.Private, nil
 }
 
-// CacheEvictor drops a remote path from every cache layer.
+// CacheEvictor drops a remote path, or everything a remote cached, from every
+// cache layer.
 type CacheEvictor interface {
 	Evict(ctx context.Context, remoteName, path string) error
+	EvictRemote(ctx context.Context, remoteName string) error
 }
 
 // EvictGitHubDownload drops the bytes a private remote cached for a download
@@ -175,17 +183,13 @@ func SetGitHubAssetAccept(req *http.Request) {
 	}
 }
 
-// GitHubAssetUpstream resolves a private-repo download to its asset API URL,
-// or, with no recorded asset id, to the releases_remote redirect.
-func GitHubAssetUpstream(remote models.Remote, asset GitHubAssetRef, filePath, proxyBaseURL string) (Upstream, error) {
-	if asset.ID != 0 {
-		return Upstream{URL: GitHubAssetAPIURL(remote, asset.ID), Accept: GitHubAssetAccept, Size: asset.Size}, nil
+// GitHubAssetUpstream resolves a download to its asset API URL, or
+// ErrUpstreamPending until sync records the row's asset id.
+func GitHubAssetUpstream(remote models.Remote, asset GitHubAssetRef) (Upstream, error) {
+	if asset.ID == 0 {
+		return Upstream{}, ErrUpstreamPending
 	}
-	if remote.ReleasesRemote == "" {
-		return Upstream{}, fmt.Errorf("%s remote has no releases_remote configured for downloads", remote.PackageType)
-	}
-	loc := strings.TrimRight(proxyBaseURL, "/") + "/api/v1/remote/" + remote.ReleasesRemote + "/" + strings.TrimLeft(filePath, "/")
-	return Upstream{Redirect: loc}, nil
+	return Upstream{URL: GitHubAssetAPIURL(remote, asset.ID), Accept: GitHubAssetAccept, Size: asset.Size}, nil
 }
 
 // GitHubDownloadPath is the path a private remote caches a download under: the

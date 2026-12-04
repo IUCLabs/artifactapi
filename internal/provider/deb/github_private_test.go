@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -54,13 +55,18 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 		if !owned || cachePath != path {
 			t.Fatalf("UpstreamPath = %q, %v", cachePath, owned)
 		}
-		up, err := p.ResolveUpstream(context.Background(), remote, cachePath, "https://x", store)
+		up, err := p.ResolveUpstream(context.Background(), remote, cachePath, store)
 		if err != nil || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateDeb)) || up.Accept != "application/octet-stream" || up.Size != int64(len(body)) {
 			t.Fatalf("ResolveUpstream = %+v, %v", up, err)
 		}
-		const legacy = "acme/tools/releases/download/v1/legacy.deb"
-		if up, err := p.ResolveUpstream(context.Background(), remote, legacy, "https://x", store); err != nil || up.Redirect != "https://x/api/v1/remote/github/"+legacy {
-			t.Errorf("no asset id: ResolveUpstream = %+v, %v; want redirect", up, err)
+		if _, err := p.ResolveUpstream(context.Background(), remote, "acme/tools/releases/download/v1/unknown.deb", store); !errors.Is(err, provider.ErrUpstreamNotFound) {
+			t.Errorf("no row: err = %v, want ErrUpstreamNotFound", err)
+		}
+		legacy := store.rows[path]
+		legacy.AssetID = 0
+		store.rows[path] = legacy
+		if _, err := p.ResolveUpstream(context.Background(), remote, path, store); !errors.Is(err, provider.ErrUpstreamPending) {
+			t.Errorf("private, no asset id: err = %v, want ErrUpstreamPending", err)
 		}
 	}
 }
@@ -98,7 +104,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[path]; row.Version != "1.2-4" || row.AssetID != g.AssetID(privateDeb) {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/"+path {
-		t.Fatalf("evicted %v, want [%s/%s]", got, remote.Name, path)
+	if got := ev.Paths(); len(got) != 2 || got[1] != remote.Name+"/"+path {
+		t.Fatalf("evicted %v, want [%s/* %s/%s]", got, remote.Name, remote.Name, path)
 	}
 }

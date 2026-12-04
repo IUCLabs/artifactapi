@@ -56,7 +56,10 @@ func (f *fakeStore) DeleteDebMetadata(_ context.Context, _, filePath string) err
 func (f *fakeStore) DebAsset(_ context.Context, _, filePath string) (provider.GitHubAssetRef, error) {
 	f.mu.Lock()
 	defer f.mu.Unlock()
-	m := f.rows[filePath]
+	m, ok := f.rows[filePath]
+	if !ok {
+		return provider.GitHubAssetRef{}, provider.ErrUpstreamNotFound
+	}
 	return provider.GitHubAssetRef{ID: m.AssetID, Size: m.Size}, nil
 }
 

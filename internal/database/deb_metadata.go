@@ -59,8 +59,8 @@ func (db *DB) ListDebMetadataEntries(ctx context.Context, repoName string) ([]pr
 	return result, rows.Err()
 }
 
-// DebAsset returns the GitHub release asset recorded for a synced file, zero
-// when there is none.
+// DebAsset returns the GitHub release asset recorded for a synced file, or
+// provider.ErrUpstreamNotFound when the file has no row.
 func (db *DB) DebAsset(ctx context.Context, repoName, filePath string) (provider.GitHubAssetRef, error) {
 	return assetRef(ctx, db, "deb_metadata", "size", repoName, filePath)
 }
@@ -69,7 +69,7 @@ func assetRef(ctx context.Context, db *DB, table, sizeCol, repoName, filePath st
 	var a provider.GitHubAssetRef
 	err := db.Pool.QueryRow(ctx, `SELECT asset_id, COALESCE(`+sizeCol+`, 0) FROM `+table+` WHERE repo_name = $1 AND file_path = $2`, repoName, filePath).Scan(&a.ID, &a.Size)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return provider.GitHubAssetRef{}, nil
+		return provider.GitHubAssetRef{}, provider.ErrUpstreamNotFound
 	}
 	return a, err
 }

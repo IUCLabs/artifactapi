@@ -126,6 +126,24 @@ func TestEvictImmutableBlobDropsRow(t *testing.T) {
 	}
 }
 
+func TestEvictRemoteDropsEveryPath(t *testing.T) {
+	requireStack(t)
+	srv, _, _ := changingUpstream(t)
+	r := rpmRemote(t, "evict-remote", srv.URL)
+	const index = "8/Everything/x86_64/repodata/repomd.xml"
+	const blob = "8/Everything/x86_64/Packages/a/a-1.0-1.el8.x86_64.rpm"
+	fetchBody(t, r, index)
+	fetchBody(t, r, blob)
+	if err := testEngine.EvictRemote(context.Background(), r.Name); err != nil {
+		t.Fatalf("evict remote: %v", err)
+	}
+	for _, p := range []string{index, blob} {
+		if c := layers(t, r.Name, p); c != (cached{}) {
+			t.Errorf("%s after evict = %+v, want every layer gone", p, c)
+		}
+	}
+}
+
 func TestEvictRejectsNonDirectoryWildcard(t *testing.T) {
 	requireStack(t)
 	srv, _, _ := changingUpstream(t)

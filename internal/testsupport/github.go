@@ -80,6 +80,13 @@ func (g *PrivateGitHub) SetPublic() {
 	g.public = true
 }
 
+// SetPrivate makes the repo private again.
+func (g *PrivateGitHub) SetPrivate() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.public = false
+}
+
 func (g *PrivateGitHub) add(name string, body []byte) {
 	id := g.nextID
 	g.nextID++
@@ -303,6 +310,10 @@ func (e *EvictRecorder) Evict(_ context.Context, remoteName, path string) error 
 	}
 	e.paths = append(e.paths, remoteName+"/"+path)
 	return nil
+}
+
+func (e *EvictRecorder) EvictRemote(ctx context.Context, remoteName string) error {
+	return e.Evict(ctx, remoteName, "*")
 }
 
 // Paths returns the evicted "remote/path" keys in order.

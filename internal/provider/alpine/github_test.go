@@ -67,6 +67,17 @@ func (f *fakeStore) ListAlpineMetadataEntries(ctx context.Context, _ string) ([]
 	return out, nil
 }
 
+func (f *fakeStore) FindAlpineApk(_ context.Context, _, arch, basename string) (provider.AlpineMetadata, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.rows {
+		if apkDownloadPath(m) == arch+"/"+basename {
+			return m, nil
+		}
+	}
+	return provider.AlpineMetadata{}, provider.ErrUpstreamNotFound
+}
+
 // The generic RemoteMetadataStore surface (rpm/deb) is unused by the alpine
 // github provider but required to satisfy the interface passed to ServeRemote.
 func (f *fakeStore) InsertRPMMetadata(context.Context, *provider.RPMMetadata) error { return nil }

@@ -28,8 +28,10 @@ import (
 // store/reader/deleter keyed by file_path, mirroring the (repo_name, file_path)
 // uniqueness of the real alpine_metadata table.
 type fakeStore struct {
-	mu   sync.Mutex
-	rows map[string]provider.AlpineMetadata
+	testsupport.RepoVisibility
+	deletes int
+	mu      sync.Mutex
+	rows    map[string]provider.AlpineMetadata
 }
 
 func newFakeStore() *fakeStore { return &fakeStore{rows: map[string]provider.AlpineMetadata{}} }
@@ -47,6 +49,7 @@ func (f *fakeStore) InsertAlpineMetadata(_ context.Context, m *provider.AlpineMe
 func (f *fakeStore) DeleteAlpineMetadata(_ context.Context, _, filePath string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deletes++
 	delete(f.rows, filePath)
 	return nil
 }
@@ -509,8 +512,31 @@ func TestGitHubDeriveAssetMissingPkgnameIsInvalid(t *testing.T) {
 	fx := newGitHubFixture(t, true)
 	fx.apkBytes["nameless-1-r0.apk"] = testsupport.MinimalApk("", "1-r0", "x86_64")
 	asset := ghAsset{BrowserDownloadURL: fx.srv.URL + "/acme/tools/releases/download/v1.2.3/nameless-1-r0.apk"}
-	_, err := newTestProvider().deriveAsset(context.Background(), fx.remote(), asset, "fp")
+	_, err := newTestProvider().deriveAsset(context.Background(), fx.remote(), asset, "fp", false)
 	if !errors.Is(err, provider.ErrInvalidPackage) {
 		t.Fatalf("want ErrInvalidPackage, got %v", err)
 	}
 }
+
+func (f *fakeStore) HasMissingGitHubAssetIDs(context.Context, models.PackageType, string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.rows {
+		if m.AssetID == 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeStore) SetGitHubAssetID(_ context.Context, _ models.PackageType, _, filePath string, id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m, ok := f.rows[filePath]; ok {
+		m.AssetID = id
+		f.rows[filePath] = m
+	}
+	return nil
+}
+
+var _ provider.GitHubAssetStore = (*fakeStore)(nil)

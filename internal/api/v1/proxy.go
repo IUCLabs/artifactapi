@@ -115,14 +115,21 @@ func (h *ProxyHandler) serveRemote(w http.ResponseWriter, r *http.Request, remot
 }
 
 // resolveUpstream binds a request a RemoteServer declined to the upstream its
-// provider resolves from stored metadata. Remote patterns already chose which
-// assets were synced, so they are not re-applied to the request path.
-func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string) (*models.Remote, provider.Provider, bool, bool) {
-	res, ok := prov.(provider.UpstreamResolver)
-	if !ok {
+// provider resolves from stored metadata, serving a cached copy without
+// resolving. Remote patterns already chose which assets were synced, so they
+// are not re-applied to the request path. ok is false once it has answered.
+func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string) (_ *models.Remote, _ provider.Provider, resolved, ok bool) {
+	res, isResolver := prov.(provider.UpstreamResolver)
+	if !isResolver {
 		return remote, prov, false, true
 	}
-	up, ok, err := res.ResolveUpstream(r.Context(), *remote, path, h.db)
+	unpinned := *remote
+	unpinned.Patterns = nil
+	if result, hit := h.engine.Cached(r.Context(), unpinned, forwardQuery(prov, path, r.URL.Query()), prov); hit {
+		h.writeFetchResult(w, r, &unpinned, prov, path, result)
+		return nil, nil, false, false
+	}
+	up, owned, err := res.ResolveUpstream(r.Context(), *remote, path, fmt.Sprintf("%s://%s", requrl.Scheme(r), r.Host), h.db)
 	switch {
 	case errors.Is(err, provider.ErrUpstreamNotFound):
 		http.Error(w, "not found", http.StatusNotFound)
@@ -131,12 +138,13 @@ func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, r
 		slog.Error("upstream resolve failed", "remote", remote.Name, "path", path, "error", err)
 		http.Error(w, "internal error", http.StatusInternalServerError)
 		return nil, nil, false, false
-	case !ok:
+	case !owned:
 		return remote, prov, false, true
+	case up.Redirect != "":
+		http.Redirect(w, r, up.Redirect, http.StatusFound)
+		return nil, nil, false, false
 	}
-	resolved := *remote
-	resolved.Patterns = nil
-	return &resolved, provider.WithUpstream(prov, up), true, true
+	return &unpinned, provider.WithUpstream(prov, up), true, true
 }
 
 func (h *ProxyHandler) handleProxy(w http.ResponseWriter, r *http.Request) {
@@ -170,6 +178,10 @@ func (h *ProxyHandler) serveFetch(w http.ResponseWriter, r *http.Request, remote
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
+	h.writeFetchResult(w, r, remote, prov, path, result)
+}
+
+func (h *ProxyHandler) writeFetchResult(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string, result *proxy.FetchResult) {
 	defer func() { _ = result.Reader.Close() }()
 
 	var body io.Reader = result.Reader

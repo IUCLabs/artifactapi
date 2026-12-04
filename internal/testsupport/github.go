@@ -2,6 +2,7 @@ package testsupport
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -13,17 +14,21 @@ import (
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
 // PrivateGitHub fakes a private repo's releases at /repos/acme/tools. Its
 // browser_download_url 404s; assets download only from /releases/assets/{id}
 // with the bearer token and Accept: application/octet-stream, served directly
 // or as a 302 to a pre-signed URL on another host that rejects credentials.
+// SetPublic turns it into a public repo whose browser downloads work.
 type PrivateGitHub struct {
 	api       *httptest.Server
 	presigned *httptest.Server
 	token     string
 	redirect  bool
+	public    bool
 	ids       map[string]int64
 	blobs     map[int64][]byte
 	names     map[int64]string
@@ -33,6 +38,9 @@ type PrivateGitHub struct {
 	presignedHits int
 	browserHits   int
 }
+
+// ReleasesETag is the fixed ETag of the fake's releases listing.
+const ReleasesETag = `"releases-v1"`
 
 // NewPrivateGitHub serves assets (filename -> bytes) in one release, tag v1.
 // redirect selects the 302-to-presigned variant of the asset API.
@@ -53,17 +61,48 @@ func NewPrivateGitHub(t *testing.T, token string, redirect bool, assets map[stri
 	t.Cleanup(g.presigned.Close)
 
 	mux := http.NewServeMux()
+	mux.HandleFunc("/repos/acme/tools", g.serveRepo)
 	mux.HandleFunc("/repos/acme/tools/releases", g.serveReleases)
 	mux.HandleFunc("/repos/acme/tools/releases/assets/", g.serveAsset)
-	mux.HandleFunc("/acme/tools/releases/download/", func(w http.ResponseWriter, _ *http.Request) {
-		g.mu.Lock()
-		g.browserHits++
-		g.mu.Unlock()
-		http.NotFound(w, nil)
-	})
+	mux.HandleFunc("/acme/tools/releases/download/", g.serveBrowser)
 	g.api = httptest.NewServer(mux)
 	t.Cleanup(g.api.Close)
 	return g
+}
+
+// SetPublic makes the repo public: the repo API reports private=false and
+// browser downloads serve the assets.
+func (g *PrivateGitHub) SetPublic() {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	g.public = true
+}
+
+func (g *PrivateGitHub) isPublic() bool {
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	return g.public
+}
+
+func (g *PrivateGitHub) serveRepo(w http.ResponseWriter, r *http.Request) {
+	if r.Header.Get("Authorization") != "Bearer "+g.token {
+		http.NotFound(w, r)
+		return
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{"full_name": "acme/tools", "private": !g.isPublic()})
+}
+
+func (g *PrivateGitHub) serveBrowser(w http.ResponseWriter, r *http.Request) {
+	g.mu.Lock()
+	g.browserHits++
+	g.mu.Unlock()
+	name := r.URL.Path[strings.LastIndex(r.URL.Path, "/")+1:]
+	id, ok := g.ids[name]
+	if !ok || !g.isPublic() {
+		http.NotFound(w, r)
+		return
+	}
+	serveBlob(w, r, name, g.blobs[id])
 }
 
 // BaseURL is the repo API URL a github_* remote is configured with.
@@ -86,12 +125,16 @@ func (g *PrivateGitHub) serveReleases(w http.ResponseWriter, r *http.Request) {
 		http.NotFound(w, r)
 		return
 	}
+	if r.Header.Get("If-None-Match") == ReleasesETag {
+		w.WriteHeader(http.StatusNotModified)
+		return
+	}
+	w.Header().Set("ETag", ReleasesETag)
 	var assets []map[string]any
 	for id, name := range g.names {
 		sum := sha256.Sum256(g.blobs[id])
 		assets = append(assets, map[string]any{
 			"id":                   id,
-			"url":                  g.BaseURL() + "/releases/assets/" + strconv.FormatInt(id, 10),
 			"name":                 name,
 			"size":                 len(g.blobs[id]),
 			"browser_download_url": g.api.URL + "/" + g.DownloadPath(name),
@@ -148,4 +191,27 @@ func (g *PrivateGitHub) Hits() (asset, presigned, browser int) {
 	g.mu.Lock()
 	defer g.mu.Unlock()
 	return g.assetHits, g.presignedHits, g.browserHits
+}
+
+// RepoVisibility is an in-memory record of github_* repo visibility for fake
+// metadata stores.
+type RepoVisibility struct {
+	mu      sync.Mutex
+	private map[string]bool
+}
+
+func (v *RepoVisibility) GitHubRepoPrivate(_ context.Context, _ models.PackageType, remoteName string) (bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.private[remoteName], nil
+}
+
+func (v *RepoVisibility) SetGitHubRepoPrivate(_ context.Context, _ models.PackageType, remoteName string, private bool) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.private == nil {
+		v.private = map[string]bool{}
+	}
+	v.private[remoteName] = private
+	return nil
 }

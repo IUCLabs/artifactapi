@@ -42,12 +42,18 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 		if p.ServeRemote(rec, httptest.NewRequest(http.MethodGet, "/x", nil), remote, reqPath, "https://x", store) {
 			t.Fatalf("app remote .apk must fall through to the proxy, got %d", rec.Code)
 		}
-		up, ok, err := p.ResolveUpstream(context.Background(), remote, reqPath, store)
+		up, ok, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store)
 		if err != nil || !ok || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateApk)) || up.Accept != "application/octet-stream" {
 			t.Fatalf("ResolveUpstream = %+v, %v, %v", up, ok, err)
 		}
+		legacy := store.rows[g.DownloadPath(privateApk)]
+		legacy.AssetID = 0
+		store.rows[legacy.FilePath] = legacy
+		if up, ok, err := p.ResolveUpstream(context.Background(), remote, reqPath, "https://x", store); err != nil || !ok || up.Redirect != "https://x/api/v1/remote/github/"+legacy.FilePath {
+			t.Errorf("no asset id: ResolveUpstream = %+v, %v, %v; want redirect", up, ok, err)
+		}
 		for _, missing := range []string{"x86_64/demo-9.9-r0.apk", "demo-1.2.3-r0.apk"} {
-			if _, _, err := p.ResolveUpstream(context.Background(), remote, missing, store); !errors.Is(err, provider.ErrUpstreamNotFound) {
+			if _, _, err := p.ResolveUpstream(context.Background(), remote, missing, "https://x", store); !errors.Is(err, provider.ErrUpstreamNotFound) {
 				t.Errorf("%s: err = %v, want ErrUpstreamNotFound", missing, err)
 			}
 		}
@@ -57,7 +63,7 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 func TestGitHubPublicRemoteDoesNotResolve(t *testing.T) {
 	fx := newGitHubFixture(t, true)
 	p := newTestProvider()
-	if _, ok, err := p.ResolveUpstream(context.Background(), fx.remote(), "x86_64/demo-1.2.3-r0.apk", newFakeStore()); ok || err != nil {
+	if _, ok, err := p.ResolveUpstream(context.Background(), fx.remote(), "x86_64/demo-1.2.3-r0.apk", "https://x", newFakeStore()); ok || err != nil {
 		t.Fatalf("remote without github_app must not resolve: ok=%v err=%v", ok, err)
 	}
 }

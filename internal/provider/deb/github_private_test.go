@@ -4,7 +4,6 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
-	"errors"
 	"net/http"
 	"net/http/httptest"
 	"testing"
@@ -50,12 +49,13 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 		if p.ServeRemote(rec, httptest.NewRequest(http.MethodGet, "/x", nil), remote, path, "https://x", store) {
 			t.Fatalf("app remote .deb must fall through to the proxy, got %d", rec.Code)
 		}
-		up, ok, err := p.ResolveUpstream(context.Background(), remote, "./"+path, store)
+		up, ok, err := p.ResolveUpstream(context.Background(), remote, "./"+path, "https://x", store)
 		if err != nil || !ok || up.URL != provider.GitHubAssetAPIURL(remote, g.AssetID(privateDeb)) || up.Accept != "application/octet-stream" {
 			t.Fatalf("ResolveUpstream = %+v, %v, %v", up, ok, err)
 		}
-		if _, _, err := p.ResolveUpstream(context.Background(), remote, "acme/tools/releases/download/v1/gone.deb", store); !errors.Is(err, provider.ErrUpstreamNotFound) {
-			t.Errorf("unsynced .deb: err = %v", err)
+		const legacy = "acme/tools/releases/download/v1/legacy.deb"
+		if up, ok, err := p.ResolveUpstream(context.Background(), remote, legacy, "https://x", store); err != nil || !ok || up.Redirect != "https://x/api/v1/remote/github/"+legacy {
+			t.Errorf("no asset id: ResolveUpstream = %+v, %v, %v; want redirect", up, ok, err)
 		}
 	}
 }
@@ -63,7 +63,7 @@ func TestGitHubPrivateAssetSyncAndResolve(t *testing.T) {
 func TestGitHubPublicRemoteDoesNotResolve(t *testing.T) {
 	fx := newGitHubFixture(t, true)
 	p := newTestProvider()
-	if _, ok, err := p.ResolveUpstream(context.Background(), fx.remote(), demoPath, newFakeStore()); ok || err != nil {
+	if _, ok, err := p.ResolveUpstream(context.Background(), fx.remote(), demoPath, "https://x", newFakeStore()); ok || err != nil {
 		t.Fatalf("remote without github_app must not resolve: ok=%v err=%v", ok, err)
 	}
 }

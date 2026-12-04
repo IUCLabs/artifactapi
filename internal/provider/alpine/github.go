@@ -124,8 +124,8 @@ func (p *GitHubProvider) AuthHeaders(ctx context.Context, remote models.Remote) 
 // ServeRemote answers a request against a github_alpine remote. It refreshes the
 // derived metadata (bounded by mutable_ttl), serves a synthesized per-arch
 // APKINDEX.tar.gz, and 302-redirects .apk downloads to the backend
-// releases_remote. Returns false for paths it does not own and, on GitHub App
-// remotes, for .apk downloads.
+// releases_remote. Returns false for paths it does not own and, on private GitHub
+// App remotes, for .apk downloads.
 func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, remote models.Remote, reqPath, proxyBaseURL string, store provider.RemoteMetadataStore) bool {
 	p.onRequest(remote, store)
 
@@ -139,7 +139,12 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 	}
 
 	if strings.HasSuffix(path, ".apk") {
-		if provider.UsesGitHubAssetAPI(remote) {
+		private, err := provider.GitHubRepoPrivate(r.Context(), remote, store)
+		if err != nil {
+			http.Error(w, err.Error(), http.StatusInternalServerError)
+			return true
+		}
+		if private {
 			return false
 		}
 		if remote.ReleasesRemote == "" {
@@ -174,9 +179,9 @@ func (p *GitHubProvider) serveApkRedirect(w http.ResponseWriter, r *http.Request
 
 // ResolveUpstream maps an .apk download on a GitHub App remote to the asset API
 // URL recorded at sync, so the proxy engine fetches and caches it on this remote.
-func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, reqPath string, store provider.RemoteMetadataStore) (provider.Upstream, bool, error) {
+func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, reqPath, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, bool, error) {
 	path := normalizeIndexPath(reqPath)
-	if !provider.UsesGitHubAssetAPI(remote) || !strings.HasSuffix(path, ".apk") {
+	if remote.GitHubApp == "" || !strings.HasSuffix(path, ".apk") {
 		return provider.Upstream{}, false, nil
 	}
 	row, err := p.findApk(ctx, remote, path, store)
@@ -186,7 +191,7 @@ func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remo
 	if err != nil {
 		return provider.Upstream{}, false, err
 	}
-	return provider.GitHubAssetUpstream(remote, row.AssetID)
+	return provider.GitHubAssetUpstream(remote, row.AssetID, row.FilePath, proxyBaseURL)
 }
 
 var errApkPath = errors.New("apk download must be requested per-arch: <arch>/<name>-<version>.apk")
@@ -377,6 +382,13 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 		return etag, false, errors.New("store does not support alpine metadata reads")
 	}
 
+	private, err := p.repoPrivate(ctx, remote, store)
+	if err != nil {
+		return etag, false, err
+	}
+	if etag, err = provider.SkipStaleETag(ctx, remote, private, store, etag); err != nil {
+		return etag, false, err
+	}
 	releases, newEtag, notModified, err := p.fetchReleases(ctx, remote, etag)
 	if err != nil {
 		return etag, false, err
@@ -421,7 +433,10 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 			seen[fp] = true
 
 			if cur, ok := existingByPath[fp]; ok {
-				if (asset.Digest == "" || cur.ContentHash == asset.Digest) && !provider.GitHubAssetIDStale(remote, cur.AssetID, asset) {
+				if asset.Digest == "" || cur.ContentHash == asset.Digest {
+					if err := provider.SetGitHubAssetID(ctx, remote, store, fp, cur.AssetID, asset); err != nil {
+						failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
+					}
 					continue
 				}
 				_ = deleter.DeleteAlpineMetadata(ctx, remote.Name, fp)
@@ -429,7 +444,7 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 
 			var meta *provider.AlpineMetadata
 			err := provider.Recover(func() (err error) {
-				meta, err = p.deriveAsset(ctx, remote, asset, fp)
+				meta, err = p.deriveAsset(ctx, remote, asset, fp, private)
 				return err
 			})
 			if err != nil {
@@ -463,6 +478,22 @@ type ghRelease struct {
 }
 
 type ghAsset = provider.GitHubAsset
+
+// repoPrivate reads and records whether a GitHub App remote's repo is private;
+// other remotes never use the asset API, so they skip the request.
+func (p *GitHubProvider) repoPrivate(ctx context.Context, remote models.Remote, store provider.RemoteMetadataStore) (bool, error) {
+	if remote.GitHubApp == "" {
+		return false, nil
+	}
+	hdr, err := p.githubHeaders(ctx, remote, true)
+	if err != nil {
+		return false, err
+	}
+	if err := p.limiterWait(ctx); err != nil {
+		return false, err
+	}
+	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store)
+}
 
 // fetchReleases lists a repo's releases, sending the prior ETag as If-None-Match
 // on page 1 so an unchanged repo short-circuits to notModified. Every call waits
@@ -523,8 +554,8 @@ func (p *GitHubProvider) fetchReleases(ctx context.Context, remote models.Remote
 	return all, newEtag, false, nil
 }
 
-func (p *GitHubProvider) deriveAsset(ctx context.Context, remote models.Remote, asset ghAsset, fp string) (*provider.AlpineMetadata, error) {
-	meta, err := p.fetchPkginfo(ctx, remote, asset.DownloadURL(remote))
+func (p *GitHubProvider) deriveAsset(ctx context.Context, remote models.Remote, asset ghAsset, fp string, private bool) (*provider.AlpineMetadata, error) {
+	meta, err := p.fetchPkginfo(ctx, remote, asset.DownloadURL(remote, private))
 	if err != nil {
 		return nil, err
 	}
@@ -639,7 +670,7 @@ func (p *GitHubProvider) rangeGet(ctx context.Context, remote models.Remote, dow
 		return nil, false, err
 	}
 	copyHeaders(req, hdr)
-	provider.SetGitHubAssetAccept(req, remote)
+	provider.SetGitHubAssetAccept(req)
 	req.Header.Set("Range", fmt.Sprintf("bytes=0-%d", n-1))
 
 	if err := p.limiterWait(ctx); err != nil {

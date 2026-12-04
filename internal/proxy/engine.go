@@ -614,6 +614,25 @@ func setUpstreamAccept(req *http.Request, prov provider.Provider, path string, c
 	}
 }
 
+// Cached returns path from the store when it is cached and fresh, without
+// taking the fetch lock or touching upstream. ok is false on a miss.
+func (e *Engine) Cached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*FetchResult, bool) {
+	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+		return nil, false
+	}
+	fresh, err := e.cache.CheckTTL(ctx, remote.Name, path)
+	if err != nil || !fresh || !e.cache.StoreUp(ctx) {
+		return nil, false
+	}
+	result, err := e.serveFromStore(ctx, remote, path)
+	if err != nil {
+		return nil, false
+	}
+	result.Source = "cache"
+	e.logAccess(remote.Name, path, true, result.Size, 0)
+	return result, true
+}
+
 // waitForStore polls the store for an artifact populated by the request that
 // holds the fetch lock, returning it once available or nil if it does not
 // appear within the wait budget (after which the caller fetches upstream

@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 
 	"github.com/jackc/pgx/v5"
 
@@ -93,8 +94,30 @@ func (db *DB) CreateRemote(ctx context.Context, r *models.Remote) error {
 	return err
 }
 
+// UpdateRemote saves r. A changed github_app clears the remote's releases
+// ETags so its next sync re-reads the listing under the new credential.
 func (db *DB) UpdateRemote(ctx context.Context, r *models.Remote) error {
-	_, err := db.Pool.Exec(ctx, `
+	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
+		var oldApp string
+		err := tx.QueryRow(ctx, `SELECT COALESCE(github_app, '') FROM remotes WHERE name = $1 FOR UPDATE`, r.Name).Scan(&oldApp)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := updateRemote(ctx, tx, r); err != nil {
+			return err
+		}
+		if oldApp == r.GitHubApp {
+			return nil
+		}
+		return clearGitHubETags(ctx, tx, r.Name)
+	})
+}
+
+func updateRemote(ctx context.Context, tx pgx.Tx, r *models.Remote) error {
+	_, err := tx.Exec(ctx, `
 		UPDATE remotes SET
 			package_type=$2, repo_type=$3, base_url=$4, mirrorlist=$25, description=$5, username=$6, password=$7,
 			immutable_ttl=$8, mutable_ttl=$9, check_mutable=$10,

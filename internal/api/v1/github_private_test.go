@@ -38,27 +38,9 @@ func proxyGet(h *ProxyHandler, path string) *httptest.ResponseRecorder {
 
 func TestGitHubPrivateAssetDownloadProxiedPerRemote(t *testing.T) {
 	h, _ := npmTestServer(t)
-	app := fmt.Sprintf("ci-%d", time.Now().UnixNano())
-	if _, err := h.db.Pool.Exec(context.Background(),
-		`INSERT INTO github_apps (name, app_id, installation_id, private_key, private_key_fingerprint) VALUES ($1, 1, 2, 'k', 'f')`, app); err != nil {
-		t.Fatal(err)
-	}
-	githubauthtest.InstallApp(t, app, "ghs_app")
+	app := installTestApp(t, h)
 
-	cases := []struct {
-		pt      models.PackageType
-		file    string
-		body    []byte
-		reqPath func(g *testsupport.PrivateGitHub) string
-	}{
-		{models.PackageGitHubRPM, "demo-1.2-3.x86_64.rpm", testsupport.MinimalRPM("demo", "1.2", "3", "x86_64"),
-			func(g *testsupport.PrivateGitHub) string { return g.DownloadPath("demo-1.2-3.x86_64.rpm") }},
-		{models.PackageGitHubDeb, "demo_1.2-3_amd64.deb", testsupport.MinimalDeb("demo", "1.2-3", "amd64"),
-			func(g *testsupport.PrivateGitHub) string { return g.DownloadPath("demo_1.2-3_amd64.deb") }},
-		{models.PackageGitHubAlpine, "demo-1.2.3-r0.apk", testsupport.MinimalApk("demo", "1.2.3-r0", "x86_64"),
-			func(*testsupport.PrivateGitHub) string { return "x86_64/demo-1.2.3-r0.apk" }},
-	}
-	for _, c := range cases {
+	for _, c := range githubPrivateCases {
 		for _, redirect := range []bool{false, true} {
 			g := testsupport.NewPrivateGitHub(t, "ghs_app", redirect, map[string][]byte{c.file: c.body})
 			remote := githubRemote(t, h, c.pt, g.BaseURL(), app)
@@ -76,9 +58,55 @@ func TestGitHubPrivateAssetDownloadProxiedPerRemote(t *testing.T) {
 			if _, presigned, browser := g.Hits(); browser != 0 || (presigned > 0) != redirect {
 				t.Errorf("%s redirect=%v: presigned=%d browser=%d", c.pt, redirect, presigned, browser)
 			}
-			if w := proxyGet(h, "/remote/"+remote+"/acme/tools/releases/download/v1/gone"+c.file); w.Code != http.StatusNotFound {
-				t.Errorf("%s unsynced download = %d, want 404", c.pt, w.Code)
+			if _, err := h.db.Pool.Exec(context.Background(), `UPDATE `+c.table+` SET asset_id = 0 WHERE repo_name = $1`, remote); err != nil {
+				t.Fatal(err)
 			}
+			if w := proxyGet(h, path); w.Code != http.StatusOK || w.Header().Get("X-Artifact-Source") != "cache" {
+				t.Errorf("%s redirect=%v: cached download must not resolve, got %d %s", c.pt, redirect, w.Code, w.Header().Get("Location"))
+			}
+		}
+	}
+}
+
+var githubPrivateCases = []struct {
+	pt      models.PackageType
+	table   string
+	file    string
+	body    []byte
+	reqPath func(g *testsupport.PrivateGitHub) string
+}{
+	{models.PackageGitHubRPM, "rpm_metadata", "demo-1.2-3.x86_64.rpm", testsupport.MinimalRPM("demo", "1.2", "3", "x86_64"),
+		func(g *testsupport.PrivateGitHub) string { return g.DownloadPath("demo-1.2-3.x86_64.rpm") }},
+	{models.PackageGitHubDeb, "deb_metadata", "demo_1.2-3_amd64.deb", testsupport.MinimalDeb("demo", "1.2-3", "amd64"),
+		func(g *testsupport.PrivateGitHub) string { return g.DownloadPath("demo_1.2-3_amd64.deb") }},
+	{models.PackageGitHubAlpine, "alpine_metadata", "demo-1.2.3-r0.apk", testsupport.MinimalApk("demo", "1.2.3-r0", "x86_64"),
+		func(*testsupport.PrivateGitHub) string { return "x86_64/demo-1.2.3-r0.apk" }},
+}
+
+func installTestApp(t *testing.T, h *ProxyHandler) string {
+	t.Helper()
+	app := fmt.Sprintf("ci-%d", time.Now().UnixNano())
+	if _, err := h.db.Pool.Exec(context.Background(),
+		`INSERT INTO github_apps (name, app_id, installation_id, private_key, private_key_fingerprint) VALUES ($1, 1, 2, 'k', 'f')`, app); err != nil {
+		t.Fatal(err)
+	}
+	githubauthtest.InstallApp(t, app, "ghs_app")
+	return app
+}
+
+func TestGitHubPublicAppRemoteDownloadRedirects(t *testing.T) {
+	h, _ := npmTestServer(t)
+	app := installTestApp(t, h)
+	for _, c := range githubPrivateCases {
+		g := testsupport.NewPrivateGitHub(t, "ghs_app", false, map[string][]byte{c.file: c.body})
+		g.SetPublic()
+		remote := githubRemote(t, h, c.pt, g.BaseURL(), app)
+		w := proxyGet(h, "/remote/"+remote+"/"+c.reqPath(g))
+		if want := "https://aa.example/api/v1/remote/github/" + g.DownloadPath(c.file); w.Code != http.StatusFound || w.Header().Get("Location") != want {
+			t.Errorf("%s: got %d Location %q, want 302 %q", c.pt, w.Code, w.Header().Get("Location"), want)
+		}
+		if asset, _, _ := g.Hits(); asset != 0 {
+			t.Errorf("%s: public repo hit the asset API %d times", c.pt, asset)
 		}
 	}
 }

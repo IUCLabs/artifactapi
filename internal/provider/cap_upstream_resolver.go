@@ -9,16 +9,19 @@ import (
 
 // UpstreamResolver maps a request a RemoteServer declined onto the upstream the
 // proxy engine fetches it from, using metadata the provider stored during sync.
-// ok is false for paths it leaves to the provider's UpstreamURL mapping.
+// ok is false for paths it leaves to the provider's UpstreamURL mapping. The
+// proxy consults it only on a cache miss.
 type UpstreamResolver interface {
-	ResolveUpstream(ctx context.Context, remote models.Remote, path string, store RemoteMetadataStore) (up Upstream, ok bool, err error)
+	ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store RemoteMetadataStore) (up Upstream, ok bool, err error)
 }
 
 // Upstream is a resolved upstream fetch. Accept, when set, replaces the
-// client's Accept header on the upstream request.
+// client's Accept header on the upstream request. Redirect, when set, answers
+// the request with a 302 there instead of fetching.
 type Upstream struct {
-	URL    string
-	Accept string
+	URL      string
+	Accept   string
+	Redirect string
 }
 
 // ErrUpstreamNotFound means the resolver owns the path but has no record of it.

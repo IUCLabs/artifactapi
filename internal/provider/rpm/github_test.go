@@ -26,6 +26,8 @@ import (
 // fakeStore is an in-memory provider.RemoteMetadataStore keyed by file_path,
 // mirroring the (repo_name, file_path) uniqueness of the real table.
 type fakeStore struct {
+	testsupport.RepoVisibility
+	deletes    int
 	mu         sync.Mutex
 	rows       map[string]provider.RPMMetadata
 	insertFail map[string]int // package name -> inserts left to fail
@@ -56,6 +58,7 @@ func (f *fakeStore) InsertRPMMetadata(_ context.Context, m *provider.RPMMetadata
 func (f *fakeStore) DeleteRPMMetadata(_ context.Context, _, filePath string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
+	f.deletes++
 	delete(f.rows, filePath)
 	return nil
 }
@@ -435,3 +438,26 @@ func TestGitHubAssetPatternFilter(t *testing.T) {
 		t.Fatalf("pattern filter failed, rows=%+v", rows)
 	}
 }
+
+func (f *fakeStore) HasMissingGitHubAssetIDs(context.Context, models.PackageType, string) (bool, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	for _, m := range f.rows {
+		if m.AssetID == 0 {
+			return true, nil
+		}
+	}
+	return false, nil
+}
+
+func (f *fakeStore) SetGitHubAssetID(_ context.Context, _ models.PackageType, _, filePath string, id int64) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	if m, ok := f.rows[filePath]; ok {
+		m.AssetID = id
+		f.rows[filePath] = m
+	}
+	return nil
+}
+
+var _ provider.GitHubAssetStore = (*fakeStore)(nil)

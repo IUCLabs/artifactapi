@@ -139,13 +139,9 @@ func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, r
 		h.writeFetchResult(w, r, &unpinned, prov, cachePath, result)
 		return nil, nil, "", false
 	}
-	up, err := res.ResolveUpstream(r.Context(), *remote, cachePath, fmt.Sprintf("%s://%s", requrl.Scheme(r), r.Host), h.db)
-	switch {
-	case err != nil:
+	up, err := res.ResolveUpstream(r.Context(), *remote, cachePath, h.db)
+	if err != nil {
 		writeResolveError(w, remote.Name, path, err)
-		return nil, nil, "", false
-	case up.Redirect != "":
-		http.Redirect(w, r, up.Redirect, http.StatusFound)
 		return nil, nil, "", false
 	}
 	return &unpinned, provider.WithUpstream(prov, up), cachePath, true

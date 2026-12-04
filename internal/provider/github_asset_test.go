@@ -9,20 +9,14 @@ import (
 )
 
 func TestGitHubAssetUpstreamZeroID(t *testing.T) {
-	remote := models.Remote{PackageType: models.PackageGitHubRPM, BaseURL: "https://api.github.com/repos/a/b", ReleasesRemote: "github", GitHubApp: "ci"}
+	remote := models.Remote{PackageType: models.PackageGitHubRPM, BaseURL: "https://api.github.com/repos/a/b", ReleasesRemote: "github", GitHubApp: "ci", GitHubPrivate: true}
 
-	up, err := GitHubAssetUpstream(remote, GitHubAssetRef{}, "a/x.rpm", "https://aa/")
-	if err != nil || up.Redirect != "https://aa/api/v1/remote/github/a/x.rpm" {
-		t.Fatalf("public = %+v, %v; want redirect", up, err)
+	if up, err := GitHubAssetUpstream(remote, GitHubAssetRef{}); !errors.Is(err, ErrUpstreamPending) {
+		t.Fatalf("no id = %+v, %v; want ErrUpstreamPending", up, err)
 	}
-
-	remote.GitHubPrivate = true
-	if up, err := GitHubAssetUpstream(remote, GitHubAssetRef{}, "a/x.rpm", "https://aa/"); !errors.Is(err, ErrUpstreamPending) {
-		t.Fatalf("private = %+v, %v; want ErrUpstreamPending", up, err)
-	}
-	up, err = GitHubAssetUpstream(remote, GitHubAssetRef{ID: 7, Size: 3}, "a/x.rpm", "https://aa/")
+	up, err := GitHubAssetUpstream(remote, GitHubAssetRef{ID: 7, Size: 3})
 	if err != nil || up != (Upstream{URL: "https://api.github.com/repos/a/b/releases/assets/7", Accept: GitHubAssetAccept, Size: 3}) {
-		t.Fatalf("private with id = %+v, %v", up, err)
+		t.Fatalf("with id = %+v, %v", up, err)
 	}
 }
 

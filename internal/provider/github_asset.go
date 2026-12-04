@@ -183,21 +183,13 @@ func SetGitHubAssetAccept(req *http.Request) {
 	}
 }
 
-// GitHubAssetUpstream resolves a download to its asset API URL. With no
-// recorded asset id a private remote answers ErrUpstreamPending until sync
-// records one; a public remote redirects to releases_remote.
-func GitHubAssetUpstream(remote models.Remote, asset GitHubAssetRef, filePath, proxyBaseURL string) (Upstream, error) {
-	if asset.ID != 0 {
-		return Upstream{URL: GitHubAssetAPIURL(remote, asset.ID), Accept: GitHubAssetAccept, Size: asset.Size}, nil
-	}
-	if GitHubPrivateDownloads(remote) {
+// GitHubAssetUpstream resolves a download to its asset API URL, or
+// ErrUpstreamPending until sync records the row's asset id.
+func GitHubAssetUpstream(remote models.Remote, asset GitHubAssetRef) (Upstream, error) {
+	if asset.ID == 0 {
 		return Upstream{}, ErrUpstreamPending
 	}
-	if remote.ReleasesRemote == "" {
-		return Upstream{}, fmt.Errorf("%s remote has no releases_remote configured for downloads", remote.PackageType)
-	}
-	loc := strings.TrimRight(proxyBaseURL, "/") + "/api/v1/remote/" + remote.ReleasesRemote + "/" + strings.TrimLeft(filePath, "/")
-	return Upstream{Redirect: loc}, nil
+	return Upstream{URL: GitHubAssetAPIURL(remote, asset.ID), Accept: GitHubAssetAccept, Size: asset.Size}, nil
 }
 
 // GitHubDownloadPath is the path a private remote caches a download under: the

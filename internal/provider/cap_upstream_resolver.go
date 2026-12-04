@@ -14,18 +14,16 @@ import (
 // UpstreamURL mapping. The proxy resolves owned paths only on a cache miss.
 type UpstreamResolver interface {
 	UpstreamPath(remote models.Remote, path string) (cachePath string, ok bool)
-	ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store RemoteMetadataStore) (Upstream, error)
+	ResolveUpstream(ctx context.Context, remote models.Remote, path string, store RemoteMetadataStore) (Upstream, error)
 }
 
 // Upstream is a resolved upstream fetch. Accept, when set, replaces the
-// client's Accept header on the upstream request. Redirect, when set, answers
-// the request with a 302 there instead of fetching. Size, when known, answers
-// a HEAD without asking upstream.
+// client's Accept header on the upstream request. Size, when known, answers a
+// HEAD without asking upstream.
 type Upstream struct {
-	URL      string
-	Accept   string
-	Redirect string
-	Size     int64
+	URL    string
+	Accept string
+	Size   int64
 }
 
 // ErrUpstreamNotFound means the resolver owns the path but has no record of it.

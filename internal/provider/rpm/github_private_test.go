@@ -90,7 +90,7 @@ func TestGitHubPrivateAppRemoteDownloadUsesAssetAPI(t *testing.T) {
 	if !owned || cachePath != path {
 		t.Fatalf("UpstreamPath = %q, %v; want %q, true", cachePath, owned, path)
 	}
-	up, err := p.ResolveUpstream(context.Background(), remote, cachePath, "https://aa", store)
+	up, err := p.ResolveUpstream(context.Background(), remote, cachePath, store)
 	want := provider.Upstream{URL: provider.GitHubAssetAPIURL(remote, g.AssetID(privateRPM)), Accept: "application/octet-stream", Size: int64(len(body))}
 	if err != nil || up != want {
 		t.Fatalf("ResolveUpstream = %+v, %v; want %+v", up, err, want)
@@ -202,7 +202,7 @@ func TestGitHubStaleAssetIDUpdatedInPlace(t *testing.T) {
 	}
 }
 
-func TestGitHubZeroAssetIDFallsBackToRedirect(t *testing.T) {
+func TestGitHubZeroAssetIDPending(t *testing.T) {
 	g, remote, _ := privateFixture(t, false)
 	p := newTestProvider()
 	store := newFakeStore()
@@ -214,13 +214,9 @@ func TestGitHubZeroAssetIDFallsBackToRedirect(t *testing.T) {
 	legacy.AssetID = 0
 	store.rows[path] = legacy
 
-	up, err := p.ResolveUpstream(context.Background(), remote, path, "https://aa", store)
-	if err != nil || up != (provider.Upstream{Redirect: "https://aa/api/v1/remote/github/" + path}) {
-		t.Fatalf("public: ResolveUpstream = %+v, %v; want redirect", up, err)
-	}
 	remote.GitHubPrivate = true
-	if up, err := p.ResolveUpstream(context.Background(), remote, path, "https://aa", store); !errors.Is(err, provider.ErrUpstreamPending) {
-		t.Fatalf("private: ResolveUpstream = %+v, %v; want ErrUpstreamPending", up, err)
+	if up, err := p.ResolveUpstream(context.Background(), remote, path, store); !errors.Is(err, provider.ErrUpstreamPending) {
+		t.Fatalf("ResolveUpstream = %+v, %v; want ErrUpstreamPending", up, err)
 	}
 }
 
@@ -228,7 +224,7 @@ func TestGitHubUnknownPathNotFound(t *testing.T) {
 	_, remote, _ := privateFixture(t, false)
 	remote.GitHubPrivate = true
 	p := newTestProvider()
-	up, err := p.ResolveUpstream(context.Background(), remote, "acme/tools/releases/download/v1/unknown.rpm", "https://aa", newFakeStore())
+	up, err := p.ResolveUpstream(context.Background(), remote, "acme/tools/releases/download/v1/unknown.rpm", newFakeStore())
 	if !errors.Is(err, provider.ErrUpstreamNotFound) {
 		t.Fatalf("ResolveUpstream = %+v, %v; want ErrUpstreamNotFound", up, err)
 	}

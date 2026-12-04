@@ -21,7 +21,7 @@ func (*decliningResolver) UpstreamPath(_ models.Remote, path string) (string, bo
 	return path, false
 }
 
-func (d *decliningResolver) ResolveUpstream(context.Context, models.Remote, string, string, provider.RemoteMetadataStore) (provider.Upstream, error) {
+func (d *decliningResolver) ResolveUpstream(context.Context, models.Remote, string, provider.RemoteMetadataStore) (provider.Upstream, error) {
 	d.resolves++
 	return provider.Upstream{}, nil
 }

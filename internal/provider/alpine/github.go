@@ -181,7 +181,7 @@ func (p *GitHubProvider) UpstreamPath(remote models.Remote, reqPath string) (str
 
 // ResolveUpstream maps an owned .apk download to the asset API URL recorded at
 // sync, so the proxy engine fetches and caches it on this remote.
-func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
+func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remote, path string, store provider.RemoteMetadataStore) (provider.Upstream, error) {
 	row, err := p.findApk(ctx, remote, path, store)
 	if errors.Is(err, errApkPath) {
 		return provider.Upstream{}, provider.ErrUpstreamNotFound
@@ -189,7 +189,7 @@ func (p *GitHubProvider) ResolveUpstream(ctx context.Context, remote models.Remo
 	if err != nil {
 		return provider.Upstream{}, err
 	}
-	return provider.GitHubAssetUpstream(remote, provider.GitHubAssetRef{ID: row.AssetID, Size: row.DownloadSize}, row.FilePath, proxyBaseURL)
+	return provider.GitHubAssetUpstream(remote, provider.GitHubAssetRef{ID: row.AssetID, Size: row.DownloadSize})
 }
 
 // apkDownloadPath is the per-arch path apk requests a row's download under.

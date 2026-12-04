@@ -52,7 +52,7 @@ func TestWriteResolveError(t *testing.T) {
 		retryAfter string
 	}{
 		{fmt.Errorf("lookup: %w", provider.ErrUpstreamNotFound), http.StatusNotFound, ""},
-		{provider.ErrUpstreamPending, http.StatusServiceUnavailable, "5"},
+		{provider.ErrUpstreamPending, http.StatusServiceUnavailable, "60"},
 		{errors.New("db down"), http.StatusInternalServerError, ""},
 	} {
 		w := httptest.NewRecorder()

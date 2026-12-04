@@ -152,7 +152,7 @@ func writeResolveError(w http.ResponseWriter, remoteName, path string, err error
 	case errors.Is(err, provider.ErrUpstreamNotFound):
 		http.Error(w, "not found", http.StatusNotFound)
 	case errors.Is(err, provider.ErrUpstreamPending):
-		w.Header().Set("Retry-After", "5")
+		w.Header().Set("Retry-After", "60")
 		http.Error(w, "download is being prepared, retry shortly", http.StatusServiceUnavailable)
 	default:
 		slog.Error("upstream resolve failed", "remote", remoteName, "path", path, "error", err)

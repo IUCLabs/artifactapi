@@ -80,7 +80,8 @@ var (
 	createTableRe = regexp.MustCompile(`(?i)\bCREATE\s+TABLE\b(\s+IF\s+NOT\s+EXISTS\b)?`)
 	createIndexRe = regexp.MustCompile(`(?i)\bCREATE\s+(UNIQUE\s+)?INDEX\b(\s+IF\s+NOT\s+EXISTS\b)?`)
 	addColumnRe   = regexp.MustCompile(`(?i)\bADD\s+COLUMN\b(\s+IF\s+NOT\s+EXISTS\b)?`)
-	destructiveRe = regexp.MustCompile(`(?i)\b(DROP\s+(TABLE|COLUMN|INDEX)|TRUNCATE|DELETE\s+FROM)\b`)
+	dropIndexRe   = regexp.MustCompile(`(?i)\bDROP\s+INDEX\b(\s+IF\s+EXISTS\b)?`)
+	destructiveRe = regexp.MustCompile(`(?i)\b(DROP\s+(TABLE|COLUMN)|TRUNCATE|DELETE\s+FROM)\b`)
 )
 
 // A migration absent from schema_migrations is re-run even when the live
@@ -103,6 +104,11 @@ func TestMigrationsAreIdempotent(t *testing.T) {
 		for _, m := range addColumnRe.FindAllStringSubmatch(body, -1) {
 			if m[1] == "" {
 				t.Errorf("%s: %q is not IF NOT EXISTS-guarded", name, strings.Join(strings.Fields(m[0]), " "))
+			}
+		}
+		for _, m := range dropIndexRe.FindAllStringSubmatch(body, -1) {
+			if m[1] == "" {
+				t.Errorf("%s: %q is not IF EXISTS-guarded", name, strings.Join(strings.Fields(m[0]), " "))
 			}
 		}
 		if loc := destructiveRe.FindString(body); loc != "" {

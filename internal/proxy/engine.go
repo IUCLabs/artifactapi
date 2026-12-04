@@ -476,11 +476,7 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 			req.Header.Add(k, v)
 		}
 	}
-	if clientHeaders != nil {
-		if accept := clientHeaders.Get("Accept"); accept != "" {
-			req.Header.Set("Accept", accept)
-		}
-	}
+	setUpstreamAccept(req, prov, path, clientHeaders)
 
 	resp, err := clientForRemote(remote).Do(req)
 	if err != nil {
@@ -493,11 +489,7 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 		if err == nil && token != "" {
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 			req2.Header.Set("Authorization", "Bearer "+token)
-			if clientHeaders != nil {
-				if accept := clientHeaders.Get("Accept"); accept != "" {
-					req2.Header.Set("Accept", accept)
-				}
-			}
+			setUpstreamAccept(req2, prov, path, clientHeaders)
 			resp, err = clientForRemote(remote).Do(req2)
 			if err != nil {
 				return nil, &UpstreamError{Err: err}
@@ -605,6 +597,21 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 		Size:        casResult.SizeBytes,
 		Source:      "remote",
 	}, nil
+}
+
+// setUpstreamAccept forwards the client's Accept unless the provider pins one.
+func setUpstreamAccept(req *http.Request, prov provider.Provider, path string, clientHeaders http.Header) {
+	if a, ok := prov.(provider.UpstreamAccepter); ok {
+		if accept := a.UpstreamAccept(path); accept != "" {
+			req.Header.Set("Accept", accept)
+			return
+		}
+	}
+	if clientHeaders != nil {
+		if accept := clientHeaders.Get("Accept"); accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+	}
 }
 
 // waitForStore polls the store for an artifact populated by the request that

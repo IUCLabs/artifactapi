@@ -14,8 +14,8 @@ func (db *DB) InsertAlpineMetadata(ctx context.Context, meta *provider.AlpineMet
 			name, version, arch, download_size, installed_size,
 			description, url, license, origin, maintainer,
 			build_time, commit_hash, provider_priority,
-			depends, provides, install_if
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20)
+			depends, provides, install_if, asset_id
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21)
 		ON CONFLICT (repo_name, file_path) DO NOTHING
 	`,
 		meta.RepoName, meta.FilePath, meta.ContentHash, meta.Checksum,
@@ -23,6 +23,7 @@ func (db *DB) InsertAlpineMetadata(ctx context.Context, meta *provider.AlpineMet
 		meta.Description, meta.URL, meta.License, meta.Origin, meta.Maintainer,
 		meta.BuildTime, meta.Commit, meta.ProviderPriority,
 		strings.Join(meta.Depends, " "), strings.Join(meta.Provides, " "), strings.Join(meta.InstallIf, " "),
+		meta.AssetID,
 	)
 	return err
 }
@@ -38,7 +39,7 @@ func (db *DB) ListAlpineMetadataEntries(ctx context.Context, repoName string) ([
 			name, version, arch, download_size, installed_size,
 			description, url, license, origin, maintainer,
 			build_time, commit_hash, provider_priority,
-			depends, provides, install_if
+			depends, provides, install_if, asset_id
 		FROM alpine_metadata
 		WHERE repo_name = $1
 		ORDER BY name, version, arch, file_path
@@ -57,7 +58,7 @@ func (db *DB) ListAlpineMetadataEntries(ctx context.Context, repoName string) ([
 			&m.Name, &m.Version, &m.Arch, &m.DownloadSize, &m.InstalledSize,
 			&m.Description, &m.URL, &m.License, &m.Origin, &m.Maintainer,
 			&m.BuildTime, &m.Commit, &m.ProviderPriority,
-			&depends, &provides, &installIf,
+			&depends, &provides, &installIf, &m.AssetID,
 		); err != nil {
 			return nil, err
 		}

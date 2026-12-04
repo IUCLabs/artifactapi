@@ -50,6 +50,12 @@ func (f *fakeStore) DeleteDebMetadata(_ context.Context, _, filePath string) err
 	return nil
 }
 
+func (f *fakeStore) DebAssetID(_ context.Context, _, filePath string) (int64, error) {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return f.rows[filePath].AssetID, nil
+}
+
 func (f *fakeStore) InsertRPMMetadata(context.Context, *provider.RPMMetadata) error { return nil }
 func (f *fakeStore) DeleteRPMMetadata(context.Context, string, string) error        { return nil }
 func (f *fakeStore) ListRPMMetadataEntries(context.Context, string) ([]provider.RPMMetadata, error) {

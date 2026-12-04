@@ -24,15 +24,15 @@ func (db *DB) InsertRPMMetadata(ctx context.Context, meta *provider.RPMMetadata)
 			name, epoch, version, release, arch,
 			summary, description, rpm_size, installed_size,
 			license, vendor, build_group, build_host, source_rpm, url, packager,
-			requires, provides, conflicts, obsoletes, files, changelogs
-		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25)
+			requires, provides, conflicts, obsoletes, files, changelogs, asset_id
+		) VALUES ($1,$2,$3,$4,$5,$6,$7,$8,$9,$10,$11,$12,$13,$14,$15,$16,$17,$18,$19,$20,$21,$22,$23,$24,$25,$26)
 		ON CONFLICT (repo_name, file_path) DO NOTHING
 	`,
 		meta.RepoName, meta.FilePath, meta.ContentHash,
 		meta.Name, meta.Epoch, meta.Version, meta.Release, meta.Arch,
 		meta.Summary, meta.Description, meta.RPMSize, meta.InstalledSize,
 		meta.License, meta.Vendor, meta.Group, meta.BuildHost, meta.SourceRPM, meta.URL, meta.Packager,
-		requiresJSON, providesJSON, conflictsJSON, obsoletesJSON, filesJSON, changelogsJSON,
+		requiresJSON, providesJSON, conflictsJSON, obsoletesJSON, filesJSON, changelogsJSON, meta.AssetID,
 	)
 	return err
 }
@@ -48,6 +48,11 @@ func (db *DB) DeleteRPMMetadata(ctx context.Context, repoName, filePath string) 
 func (db *DB) RPMMetadataFingerprint(ctx context.Context, repoName string) (count, maxID int64, err error) {
 	err = db.Pool.QueryRow(ctx, `SELECT count(*), coalesce(max(id), 0) FROM rpm_metadata WHERE repo_name = $1`, repoName).Scan(&count, &maxID)
 	return count, maxID, err
+}
+
+// RPMAssetID returns the GitHub release asset id recorded for a synced file, or 0.
+func (db *DB) RPMAssetID(ctx context.Context, repoName, filePath string) (int64, error) {
+	return assetID(ctx, db, "rpm_metadata", repoName, filePath)
 }
 
 type RPMMetadataRow struct {
@@ -76,6 +81,7 @@ type RPMMetadataRow struct {
 	Obsoletes     json.RawMessage
 	Files         json.RawMessage
 	Changelogs    json.RawMessage
+	AssetID       int64
 	CreatedAt     time.Time
 }
 
@@ -112,6 +118,7 @@ func rpmEntriesFromRows(rows []RPMMetadataRow) []provider.RPMMetadata {
 			SourceRPM:     r.SourceRPM,
 			URL:           r.URL,
 			Packager:      r.Packager,
+			AssetID:       r.AssetID,
 			CreatedAt:     r.CreatedAt,
 		}
 		for _, f := range []struct {
@@ -146,7 +153,7 @@ func (db *DB) ListRPMMetadata(ctx context.Context, repoName string) ([]RPMMetada
 			summary, description, rpm_size, installed_size,
 			license, vendor, build_group, build_host, source_rpm, url, packager,
 			requires, provides, conflicts, obsoletes, files, changelogs,
-			created_at
+			asset_id, created_at
 		FROM rpm_metadata
 		WHERE repo_name = $1
 		ORDER BY name, epoch, version, release, arch, file_path
@@ -165,7 +172,7 @@ func (db *DB) ListRPMMetadata(ctx context.Context, repoName string) ([]RPMMetada
 			&r.Summary, &r.Description, &r.RPMSize, &r.InstalledSize,
 			&r.License, &r.Vendor, &r.Group, &r.BuildHost, &r.SourceRPM, &r.URL, &r.Packager,
 			&r.Requires, &r.Provides, &r.Conflicts, &r.Obsoletes, &r.Files, &r.Changelogs,
-			&r.CreatedAt,
+			&r.AssetID, &r.CreatedAt,
 		); err != nil {
 			return nil, err
 		}

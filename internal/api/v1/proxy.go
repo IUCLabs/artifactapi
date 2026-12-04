@@ -114,6 +114,31 @@ func (h *ProxyHandler) serveRemote(w http.ResponseWriter, r *http.Request, remot
 	return ok && rs.ServeRemote(w, r, *remote, path, fmt.Sprintf("%s://%s", requrl.Scheme(r), r.Host), h.db)
 }
 
+// resolveUpstream binds a request a RemoteServer declined to the upstream its
+// provider resolves from stored metadata. Remote patterns already chose which
+// assets were synced, so they are not re-applied to the request path.
+func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string) (*models.Remote, provider.Provider, bool, bool) {
+	res, ok := prov.(provider.UpstreamResolver)
+	if !ok {
+		return remote, prov, false, true
+	}
+	up, ok, err := res.ResolveUpstream(r.Context(), *remote, path, h.db)
+	switch {
+	case errors.Is(err, provider.ErrUpstreamNotFound):
+		http.Error(w, "not found", http.StatusNotFound)
+		return nil, nil, false, false
+	case err != nil:
+		slog.Error("upstream resolve failed", "remote", remote.Name, "path", path, "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+		return nil, nil, false, false
+	case !ok:
+		return remote, prov, false, true
+	}
+	resolved := *remote
+	resolved.Patterns = nil
+	return &resolved, provider.WithUpstream(prov, up), true, true
+}
+
 func (h *ProxyHandler) handleProxy(w http.ResponseWriter, r *http.Request) {
 	remote, prov, ok := h.remoteFor(w, r)
 	if !ok {
@@ -124,6 +149,10 @@ func (h *ProxyHandler) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.serveRemote(w, r, remote, prov, path) {
+		return
+	}
+	remote, prov, _, ok = h.resolveUpstream(w, r, remote, prov, path)
+	if !ok {
 		return
 	}
 	h.serveFetch(w, r, remote, prov, path)
@@ -239,7 +268,11 @@ func (h *ProxyHandler) handleProxyHead(w http.ResponseWriter, r *http.Request) {
 	if h.serveRemote(w, r, remote, prov, path) {
 		return
 	}
-	if rewritesMutable(prov, path) {
+	remote, prov, resolved, ok := h.resolveUpstream(w, r, remote, prov, path)
+	if !ok {
+		return
+	}
+	if resolved || rewritesMutable(prov, path) {
 		h.serveFetch(w, r, remote, prov, path)
 		return
 	}

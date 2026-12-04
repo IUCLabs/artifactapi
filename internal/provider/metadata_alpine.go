@@ -46,4 +46,5 @@ type AlpineMetadata struct {
 	Depends          []string // D:
 	Provides         []string // p:
 	InstallIf        []string // i:
+	AssetID          int64    // GitHub release asset a github_alpine row was derived from
 }

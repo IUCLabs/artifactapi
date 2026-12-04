@@ -304,7 +304,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	}
 }
 
-func TestGitHubPublicAppRederiveEvicts(t *testing.T) {
+func TestGitHubPublicRederiveDoesNotEvict(t *testing.T) {
 	g, remote, _ := privateFixture(t, false)
 	g.SetPublic()
 	p := newTestProvider()
@@ -318,27 +318,12 @@ func TestGitHubPublicAppRederiveEvicts(t *testing.T) {
 	if err := p.scan(context.Background(), remote, store); err != nil {
 		t.Fatalf("rescan: %v", err)
 	}
-	g.Remove(privateRPM)
-	if err := p.scan(context.Background(), remote, store); err != nil {
-		t.Fatalf("prune scan: %v", err)
-	}
-	want := remote.Name + "/" + g.DownloadPath(privateRPM)
-	if got := ev.Paths(); len(got) != 2 || got[0] != want || got[1] != want {
-		t.Fatalf("public app remote evicted %v; bytes cached while private must go", got)
-	}
-}
-
-func TestGitHubNoAppRemoteDoesNotEvict(t *testing.T) {
-	ev := &testsupport.EvictRecorder{}
-	if err := provider.EvictGitHubDownload(context.Background(), ev, models.Remote{Name: "r", GitHubPrivate: true}, "a/x.rpm"); err != nil {
-		t.Fatal(err)
-	}
 	if got := ev.Paths(); len(got) != 0 {
-		t.Fatalf("remote without github_app evicted %v", got)
+		t.Fatalf("public remote evicted %v; it caches nothing", got)
 	}
 }
 
-func TestGitHubVisibilityCheckedOnlyOnChangedListing(t *testing.T) {
+func TestGitHubVisibilityCheckUsesETag(t *testing.T) {
 	g, remote, _ := privateFixture(t, false)
 	p := newTestProvider()
 	store := newFakeStore()
@@ -347,22 +332,10 @@ func TestGitHubVisibilityCheckedOnlyOnChangedListing(t *testing.T) {
 		t.Fatalf("scan: %v", err)
 	}
 	if _, repoETag, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); repoETag == "" {
-		t.Fatal("first sync did not record the repo ETag")
+		t.Fatal("sync did not store the repo ETag")
 	}
-	if total, _ := g.RepoHits(); total != 1 {
-		t.Fatalf("first sync repo API hits %d, want 1", total)
-	}
-
-	if _, changed, err := p.scanWithState(context.Background(), remote, store, etag); err != nil || changed {
-		t.Fatalf("rescan: changed=%v err=%v", changed, err)
-	}
-	if total, _ := g.RepoHits(); total != 1 {
-		t.Fatalf("an unchanged listing must not check visibility: repo API hits %d", total)
-	}
-
-	g.Replace(privateRPM, testsupport.MinimalRPM("demo", "1.2", "4", "x86_64"))
-	if _, changed, err := p.scanWithState(context.Background(), remote, store, etag); err != nil || !changed {
-		t.Fatalf("changed rescan: changed=%v err=%v", changed, err)
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
+		t.Fatalf("rescan: %v", err)
 	}
 	if total, notModified := g.RepoHits(); total != 2 || notModified != 1 {
 		t.Fatalf("repo API hits %d, 304s %d; want 2, 1", total, notModified)
@@ -372,24 +345,41 @@ func TestGitHubVisibilityCheckedOnlyOnChangedListing(t *testing.T) {
 	}
 }
 
-func TestGitHubVisibilityCheckedWhenNeverRecorded(t *testing.T) {
+func TestGitHubPrivateToPublicFlipEvictsRemote(t *testing.T) {
 	g, remote, _ := privateFixture(t, false)
 	p := newTestProvider()
+	ev := &testsupport.EvictRecorder{}
+	p.evictor = ev
 	store := newFakeStore()
 	etag, _, err := p.scanWithState(context.Background(), remote, store, "")
 	if err != nil {
 		t.Fatalf("scan: %v", err)
 	}
-	if err := store.SetGitHubRepoState(context.Background(), remote.PackageType, remote.Name, false, ""); err != nil {
-		t.Fatal(err)
+
+	g.SetPublic()
+	ev.Err = errors.New("redis down")
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err == nil {
+		t.Fatal("failed flip eviction must fail the sync")
 	}
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
+		t.Fatal("failed flip eviction must not record public")
+	}
+
+	ev.Err = nil
 	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
 		t.Fatalf("rescan: %v", err)
 	}
-	if total, _ := g.RepoHits(); total != 2 {
-		t.Fatalf("unrecorded visibility must be checked before a 304: repo API hits %d, want 2", total)
+	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); private {
+		t.Fatal("flip not recorded")
 	}
-	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
-		t.Fatal("visibility not re-recorded")
+	if got := ev.Paths(); len(got) != 1 || got[0] != remote.Name+"/*" {
+		t.Fatalf("evicted %v, want [%s/*]", got, remote.Name)
+	}
+
+	if _, _, err := p.scanWithState(context.Background(), remote, store, etag); err != nil {
+		t.Fatalf("public rescan: %v", err)
+	}
+	if got := ev.Paths(); len(got) != 1 {
+		t.Fatalf("flip eviction repeated: %v", got)
 	}
 }

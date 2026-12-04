@@ -380,15 +380,9 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 		return etag, false, errors.New("store does not support alpine metadata reads")
 	}
 
-	private, known, err := provider.StoredGitHubPrivate(ctx, remote, store)
+	private, err := p.repoPrivate(ctx, remote, store)
 	if err != nil {
 		return etag, false, err
-	}
-	checked := !known || etag == ""
-	if checked {
-		if private, err = p.repoPrivate(ctx, remote, store); err != nil {
-			return etag, false, err
-		}
 	}
 	if etag, err = provider.SkipStaleETag(ctx, remote, private, store, etag); err != nil {
 		return etag, false, err
@@ -399,11 +393,6 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 	}
 	if notModified {
 		return etag, false, nil
-	}
-	if !checked {
-		if private, err = p.repoPrivate(ctx, remote, store); err != nil {
-			return etag, false, err
-		}
 	}
 
 	existing, err := reader.ListAlpineMetadataEntries(ctx, remote.Name)
@@ -448,7 +437,7 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 					}
 					continue
 				}
-				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, apkDownloadPath(cur)); err != nil {
+				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, apkDownloadPath(cur)); err != nil {
 					failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
 					continue
 				}
@@ -480,7 +469,7 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 		if seen[fp] {
 			continue
 		}
-		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, apkDownloadPath(cur)); err != nil {
+		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, apkDownloadPath(cur)); err != nil {
 			failed = append(failed, err)
 			continue
 		}
@@ -510,7 +499,7 @@ func (p *GitHubProvider) repoPrivate(ctx context.Context, remote models.Remote, 
 	if err := p.limiterWait(ctx); err != nil {
 		return false, err
 	}
-	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store)
+	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store, p.evictor)
 }
 
 // fetchReleases lists a repo's releases, sending the prior ETag as If-None-Match

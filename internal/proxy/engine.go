@@ -264,6 +264,11 @@ func (e *Engine) Evict(ctx context.Context, remoteName, path string) error {
 	return e.evictPrefix(ctx, remoteName, prefix)
 }
 
+// EvictRemote drops every path remoteName has cached from every cache layer.
+func (e *Engine) EvictRemote(ctx context.Context, remoteName string) error {
+	return e.evictPrefix(ctx, remoteName, "")
+}
+
 // fetchLockName is the lock identity Fetch holds for path: sumdb paths of a
 // goproxy remote fetch through the derived sumdb remote.
 func fetchLockName(remote models.Remote, path string) string {

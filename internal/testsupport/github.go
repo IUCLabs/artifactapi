@@ -305,6 +305,10 @@ func (e *EvictRecorder) Evict(_ context.Context, remoteName, path string) error 
 	return nil
 }
 
+func (e *EvictRecorder) EvictRemote(ctx context.Context, remoteName string) error {
+	return e.Evict(ctx, remoteName, "*")
+}
+
 // Paths returns the evicted "remote/path" keys in order.
 func (e *EvictRecorder) Paths() []string {
 	e.mu.Lock()

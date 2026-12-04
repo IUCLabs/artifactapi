@@ -60,8 +60,9 @@ func GitHubPrivateDownloads(remote models.Remote) bool {
 
 // FetchGitHubRepoPrivate reads the repo's private flag from GET base_url and
 // records it on store. It sends the stored repo ETag, so an unchanged repo is
-// an uncounted 304 answered from the stored flag.
-func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote models.Remote, hdr http.Header, store any) (bool, error) {
+// an uncounted 304 answered from the stored flag. A private→public flip first
+// evicts every download the remote cached and records nothing if that fails.
+func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote models.Remote, hdr http.Header, store any, ev CacheEvictor) (bool, error) {
 	s, hasStore := store.(GitHubAssetStore)
 	var stored bool
 	var etag string
@@ -104,6 +105,11 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	if repo.Private == nil {
 		return false, errors.New("github repo API " + u + ": no private field")
 	}
+	if hasStore && stored && !*repo.Private && ev != nil {
+		if err := ev.EvictRemote(ctx, remote.Name); err != nil {
+			return false, fmt.Errorf("evict %s after private→public flip: %w", remote.Name, err)
+		}
+	}
 	if hasStore {
 		if err := s.SetGitHubRepoState(ctx, remote.PackageType, remote.Name, *repo.Private, resp.Header.Get("ETag")); err != nil {
 			return false, err
@@ -112,32 +118,18 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	return *repo.Private, nil
 }
 
-// StoredGitHubPrivate returns the repo visibility the last sync recorded for
-// an app remote. known is false when none was recorded, so the caller must ask
-// GitHub; remotes without an app never use the asset API and are always known.
-func StoredGitHubPrivate(ctx context.Context, remote models.Remote, store any) (private, known bool, err error) {
-	if remote.GitHubApp == "" {
-		return false, true, nil
-	}
-	s, ok := store.(GitHubAssetStore)
-	if !ok {
-		return false, false, nil
-	}
-	private, etag, err := s.GitHubRepoState(ctx, remote.PackageType, remote.Name)
-	return private, etag != "", err
-}
-
-// CacheEvictor drops a remote path from every cache layer.
+// CacheEvictor drops a remote path, or everything a remote cached, from every
+// cache layer.
 type CacheEvictor interface {
 	Evict(ctx context.Context, remoteName, path string) error
+	EvictRemote(ctx context.Context, remoteName string) error
 }
 
-// EvictGitHubDownload drops the bytes an app remote may have cached for a
-// download whose metadata row is being deleted or re-derived, so the cache
-// cannot serve an asset that no longer matches the index. It runs whatever the
-// current visibility, since bytes cached while private outlive a flip.
-func EvictGitHubDownload(ctx context.Context, ev CacheEvictor, remote models.Remote, cachePath string) error {
-	if remote.GitHubApp == "" || ev == nil {
+// EvictGitHubDownload drops the bytes a private remote cached for a download
+// whose metadata row is being deleted or re-derived, so the cache cannot serve
+// an asset that no longer matches the index.
+func EvictGitHubDownload(ctx context.Context, ev CacheEvictor, remote models.Remote, private bool, cachePath string) error {
+	if !private || ev == nil {
 		return nil
 	}
 	if err := ev.Evict(ctx, remote.Name, cachePath); err != nil {

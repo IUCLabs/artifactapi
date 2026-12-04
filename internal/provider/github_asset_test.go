@@ -1,7 +1,6 @@
 package provider
 
 import (
-	"context"
 	"errors"
 	"reflect"
 	"testing"
@@ -24,41 +23,6 @@ func TestGitHubAssetUpstreamZeroID(t *testing.T) {
 	up, err = GitHubAssetUpstream(remote, GitHubAssetRef{ID: 7, Size: 3}, "a/x.rpm", "https://aa/")
 	if err != nil || up != (Upstream{URL: "https://api.github.com/repos/a/b/releases/assets/7", Accept: GitHubAssetAccept, Size: 3}) {
 		t.Fatalf("private with id = %+v, %v", up, err)
-	}
-}
-
-type repoStateStore struct {
-	GitHubAssetStore
-	private bool
-	etag    string
-	err     error
-}
-
-func (s repoStateStore) GitHubRepoState(context.Context, models.PackageType, string) (bool, string, error) {
-	return s.private, s.etag, s.err
-}
-
-func TestStoredGitHubPrivate(t *testing.T) {
-	app := models.Remote{Name: "r", PackageType: models.PackageGitHubRPM, GitHubApp: "ci"}
-	for _, c := range []struct {
-		name          string
-		remote        models.Remote
-		store         any
-		private, know bool
-	}{
-		{"no app", models.Remote{Name: "r"}, nil, false, true},
-		{"no store", app, nil, false, false},
-		{"never recorded", app, repoStateStore{}, false, false},
-		{"recorded private", app, repoStateStore{private: true, etag: `"e"`}, true, true},
-		{"recorded public", app, repoStateStore{etag: `"e"`}, false, true},
-	} {
-		private, known, err := StoredGitHubPrivate(context.Background(), c.remote, c.store)
-		if err != nil || private != c.private || known != c.know {
-			t.Errorf("%s: = %v, %v, %v; want %v, %v", c.name, private, known, err, c.private, c.know)
-		}
-	}
-	if _, _, err := StoredGitHubPrivate(context.Background(), app, repoStateStore{err: errors.New("db down")}); err == nil {
-		t.Error("store error must surface")
 	}
 }
 

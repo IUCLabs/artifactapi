@@ -328,15 +328,9 @@ func (p *GitHubProvider) scan(ctx context.Context, remote models.Remote, store p
 // the release assets against the cache, derives only new/changed assets, prunes
 // assets that disappeared, and returns the new ETag.
 func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote, store provider.RemoteMetadataStore, etag string) (newEtag string, changed bool, err error) {
-	private, known, err := provider.StoredGitHubPrivate(ctx, remote, store)
+	private, err := p.repoPrivate(ctx, remote, store)
 	if err != nil {
 		return etag, false, err
-	}
-	checked := !known || etag == ""
-	if checked {
-		if private, err = p.repoPrivate(ctx, remote, store); err != nil {
-			return etag, false, err
-		}
 	}
 	if etag, err = provider.SkipStaleETag(ctx, remote, private, store, etag); err != nil {
 		return etag, false, err
@@ -347,11 +341,6 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 	}
 	if notModified {
 		return etag, false, nil
-	}
-	if !checked {
-		if private, err = p.repoPrivate(ctx, remote, store); err != nil {
-			return etag, false, err
-		}
 	}
 
 	reader, ok := store.(provider.DebMetadataReader)
@@ -400,7 +389,7 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 					}
 					continue
 				}
-				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, fp); err != nil {
+				if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, fp); err != nil {
 					failed = append(failed, fmt.Errorf("%s: %w", asset.Name, err))
 					continue
 				}
@@ -432,7 +421,7 @@ func (p *GitHubProvider) scanWithState(ctx context.Context, remote models.Remote
 		if seen[fp] {
 			continue
 		}
-		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, fp); err != nil {
+		if err := provider.EvictGitHubDownload(ctx, p.evictor, remote, private, fp); err != nil {
 			failed = append(failed, err)
 			continue
 		}
@@ -462,7 +451,7 @@ func (p *GitHubProvider) repoPrivate(ctx context.Context, remote models.Remote, 
 	if err := p.limiterWait(ctx); err != nil {
 		return false, err
 	}
-	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store)
+	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store, p.evictor)
 }
 
 // fetchReleases lists a repo's releases, sending the prior ETag as If-None-Match

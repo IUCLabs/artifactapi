@@ -2,9 +2,13 @@ package provider
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"reflect"
+	"sync/atomic"
 	"testing"
 
 	"github.com/IUCLabs/artifactapi/internal/testsupport"
@@ -51,11 +55,15 @@ func (*flipStore) SetGitHubAssetID(context.Context, models.PackageType, string, 
 
 type flipEvictor struct {
 	failOn string
+	err    error
 	paths  []string
 }
 
 func (e *flipEvictor) Evict(_ context.Context, remoteName, path string) error {
 	if remoteName == e.failOn {
+		if e.err != nil {
+			return e.err
+		}
 		return errors.New("redis down")
 	}
 	e.paths = append(e.paths, remoteName+"/"+path)
@@ -165,19 +173,152 @@ func TestFetchGitHubRepoPrivateFlipWithoutReleasesRemote(t *testing.T) {
 	}
 }
 
-func TestGitHubRepoPath(t *testing.T) {
-	for in, want := range map[string]string{
-		"https://api.github.com/repos/acme/tools":  "acme/tools",
-		"https://api.github.com/repos/acme/tools/": "acme/tools",
-		"http://127.0.0.1:1/repos/a/b":             "a/b",
-	} {
-		if got, err := githubRepoPath(in); err != nil || got != want {
-			t.Errorf("%q = %q, %v; want %q", in, got, err, want)
+func flipRepoServer(t *testing.T, fullName string) (*httptest.Server, *atomic.Bool) {
+	t.Helper()
+	var private atomic.Bool
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_ = json.NewEncoder(w).Encode(map[string]any{"full_name": fullName, "private": private.Load()})
+	}))
+	t.Cleanup(srv.Close)
+	return srv, &private
+}
+
+func flip(t *testing.T, remote models.Remote, private *atomic.Bool, store any, ev CacheEvictor) error {
+	t.Helper()
+	ctx := context.Background()
+	if _, err := FetchGitHubRepoPrivate(ctx, http.DefaultClient, remote, nil, store, ev); err != nil {
+		t.Fatalf("public sync: %v", err)
+	}
+	private.Store(true)
+	_, err := FetchGitHubRepoPrivate(ctx, http.DefaultClient, remote, nil, store, ev)
+	return err
+}
+
+func TestFetchGitHubRepoPrivateFlipUsesFullName(t *testing.T) {
+	srv, private := flipRepoServer(t, "Acme/Tools")
+	remote := models.Remote{Name: "acme-rpm", PackageType: models.PackageGitHubRPM, BaseURL: srv.URL + "/repos/ACME/TOOLS", ReleasesRemote: "github", GitHubApp: "ci"}
+	ev := &flipEvictor{}
+	if err := flip(t, remote, private, &flipStore{}, ev); err != nil {
+		t.Fatal(err)
+	}
+	if want := []string{"acme-rpm/*", "github/Acme/Tools/releases/download/*"}; !reflect.DeepEqual(ev.paths, want) {
+		t.Fatalf("evicted %v, want %v", ev.paths, want)
+	}
+}
+
+func TestFetchGitHubRepoPrivateFlipRejectsBadFullName(t *testing.T) {
+	for _, name := range []string{"", "acme", "acme/tools/x", "acme/*", "acme/../x/y"} {
+		srv, private := flipRepoServer(t, name)
+		remote := models.Remote{Name: "acme-rpm", PackageType: models.PackageGitHubRPM, BaseURL: srv.URL, ReleasesRemote: "github", GitHubApp: "ci"}
+		store, ev := &flipStore{}, &flipEvictor{}
+		if err := flip(t, remote, private, store, ev); err == nil {
+			t.Fatalf("full_name %q: flip succeeded, evicted %v", name, ev.paths)
+		}
+		if p, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); p {
+			t.Fatalf("full_name %q: flip recorded", name)
+		}
+		if len(ev.paths) != 0 {
+			t.Fatalf("full_name %q: evicted %v", name, ev.paths)
 		}
 	}
-	for _, in := range []string{"https://api.github.com/acme/tools", "https://api.github.com/repos/acme", "://bad"} {
-		if got, err := githubRepoPath(in); err == nil {
-			t.Errorf("%q = %q, want error", in, got)
-		}
+}
+
+func TestFetchGitHubRepoPrivateFlipMissingReleasesRemote(t *testing.T) {
+	srv, private := flipRepoServer(t, "acme/tools")
+	remote := models.Remote{Name: "acme-rpm", PackageType: models.PackageGitHubRPM, BaseURL: srv.URL, ReleasesRemote: "gone", GitHubApp: "ci"}
+	store := &flipStore{}
+	ev := &flipEvictor{failOn: "gone", err: fmt.Errorf("wrapped: %w", ErrRemoteNotFound)}
+	if err := flip(t, remote, private, store, ev); err != nil {
+		t.Fatalf("flip with a missing releases_remote: %v", err)
+	}
+	if p, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !p {
+		t.Fatal("flip not recorded")
+	}
+	if want := []string{"acme-rpm/*"}; !reflect.DeepEqual(ev.paths, want) {
+		t.Fatalf("evicted %v, want %v", ev.paths, want)
+	}
+}
+
+type listingStore struct {
+	flipStore
+	cached []string
+	calls  int
+	err    error
+}
+
+func (s *listingStore) ReleaseDownloadPaths(_ context.Context, remoteName, fullName string, limit int) ([]string, error) {
+	s.calls++
+	if s.err != nil {
+		return nil, s.err
+	}
+	if remoteName != "github" || fullName != "acme/tools" {
+		return nil, fmt.Errorf("listed %s %s", remoteName, fullName)
+	}
+	n := min(limit, len(s.cached))
+	out := s.cached[:n]
+	s.cached = s.cached[n:]
+	return out, nil
+}
+
+func TestFetchGitHubRepoPrivateFlipEvictsListedVariants(t *testing.T) {
+	srv, private := flipRepoServer(t, "acme/tools")
+	remote := models.Remote{Name: "acme-rpm", PackageType: models.PackageGitHubRPM, BaseURL: srv.URL, ReleasesRemote: "github", GitHubApp: "ci"}
+	store := &listingStore{cached: []string{"ACME/TOOLS/releases/download/v1/a.rpm", "%61cme/tools/releases/download/v1/a.rpm"}}
+	ev := &flipEvictor{}
+	if err := flip(t, remote, private, store, ev); err != nil {
+		t.Fatal(err)
+	}
+	want := []string{
+		"acme-rpm/*",
+		"github/acme/tools/releases/download/*",
+		"github/ACME/TOOLS/releases/download/v1/a.rpm",
+		"github/%61cme/tools/releases/download/v1/a.rpm",
+	}
+	if !reflect.DeepEqual(ev.paths, want) {
+		t.Fatalf("evicted %v, want %v", ev.paths, want)
+	}
+}
+
+func TestFetchGitHubRepoPrivateFlipBatchesListedVariants(t *testing.T) {
+	srv, private := flipRepoServer(t, "acme/tools")
+	remote := models.Remote{Name: "acme-rpm", PackageType: models.PackageGitHubRPM, BaseURL: srv.URL, ReleasesRemote: "github", GitHubApp: "ci"}
+	cached := make([]string, releaseEvictBatch+1)
+	for i := range cached {
+		cached[i] = fmt.Sprintf("ACME/tools/releases/download/v1/%d", i)
+	}
+	store, ev := &listingStore{cached: cached}, &flipEvictor{}
+	if err := flip(t, remote, private, store, ev); err != nil {
+		t.Fatal(err)
+	}
+	if store.calls != 2 || len(ev.paths) != 2+len(cached) {
+		t.Fatalf("calls = %d, evicted %d", store.calls, len(ev.paths))
+	}
+
+	srv, private = flipRepoServer(t, "acme/tools")
+	remote.BaseURL = srv.URL
+	endless := &listingStore{cached: make([]string, releaseEvictBatch*(releaseEvictMaxBatches+1))}
+	for i := range endless.cached {
+		endless.cached[i] = fmt.Sprintf("ACME/tools/releases/download/v1/%d", i)
+	}
+	if err := flip(t, remote, private, endless, &flipEvictor{}); err == nil {
+		t.Fatal("unbounded listing must fail the flip")
+	}
+	if endless.calls != releaseEvictMaxBatches {
+		t.Fatalf("calls = %d, want %d", endless.calls, releaseEvictMaxBatches)
+	}
+	if p, _, _ := endless.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); p {
+		t.Fatal("unfinished eviction recorded the flip")
+	}
+}
+
+func TestFetchGitHubRepoPrivateFlipListFailureKeepsFlag(t *testing.T) {
+	srv, private := flipRepoServer(t, "acme/tools")
+	remote := models.Remote{Name: "acme-rpm", PackageType: models.PackageGitHubRPM, BaseURL: srv.URL, ReleasesRemote: "github", GitHubApp: "ci"}
+	store := &listingStore{err: errors.New("db down")}
+	if err := flip(t, remote, private, store, &flipEvictor{}); err == nil {
+		t.Fatal("failed listing must fail the flip")
+	}
+	if p, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); p {
+		t.Fatal("failed listing recorded the flip")
 	}
 }

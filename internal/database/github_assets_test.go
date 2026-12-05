@@ -2,6 +2,8 @@ package database
 
 import (
 	"errors"
+	"reflect"
+	"sort"
 	"testing"
 
 	"github.com/IUCLabs/artifactapi/internal/provider"
@@ -154,5 +156,55 @@ func TestFindAlpineApk(t *testing.T) {
 		if _, err := testDB.FindAlpineApk(ctx(), repo, c[0], c[1]); !errors.Is(err, provider.ErrUpstreamNotFound) {
 			t.Errorf("%s/%s: err = %v, want ErrUpstreamNotFound", c[0], c[1], err)
 		}
+	}
+}
+
+func TestReleaseDownloadPaths(t *testing.T) {
+	requireDB(t)
+	seedRemote(t, "rel-gh")
+	seedRemote(t, "rel-other")
+	t.Cleanup(func() {
+		_ = testDB.DeleteRemote(ctx(), "rel-gh")
+		_ = testDB.DeleteRemote(ctx(), "rel-other")
+	})
+	hash := seedBlob(t, "releasedownloadpaths")
+	match := []string{
+		"%41cme/tools/releases/download/v1/a.rpm",
+		"%61cme/tools/releases/download/v1/a.rpm",
+		"ACME/TOOLS/releases/download/v1/a.rpm",
+		"Acme/T%4fols/Releases/Download/v1/a.rpm?x=1",
+		"acme/tools/releases/download/v1/a.rpm",
+		"acme%2Ftools/releases/download/v1/a.rpm",
+	}
+	keep := []string{
+		"acme/tools2/releases/download/v1/a.rpm",
+		"acme/tool/releases/download/v1/a.rpm",
+		"other/tools/releases/download/v1/a.rpm",
+		"acme/tools/archive/v1.tar.gz",
+		"x/acme/tools/releases/download/v1/a.rpm",
+	}
+	for _, p := range append(append([]string{}, match...), keep...) {
+		if err := testDB.UpsertArtifact(ctx(), "rel-gh", p, hash, ""); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := testDB.UpsertArtifact(ctx(), "rel-other", match[4], hash, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	got, err := testDB.ReleaseDownloadPaths(ctx(), "rel-gh", "Acme/Tools", 100)
+	if err != nil {
+		t.Fatal(err)
+	}
+	sort.Strings(got)
+	sort.Strings(match)
+	if !reflect.DeepEqual(got, match) {
+		t.Fatalf("paths = %q, want %q", got, match)
+	}
+	if got, err := testDB.ReleaseDownloadPaths(ctx(), "rel-gh", "acme/tools", 2); err != nil || len(got) != 2 {
+		t.Fatalf("limited paths = %q, %v; want 2", got, err)
+	}
+	if got, err := testDB.ReleaseDownloadPaths(ctx(), "rel-gh", "acme.tools/x", 100); err != nil || len(got) != 0 {
+		t.Fatalf("dot must not match any byte: %q, %v", got, err)
 	}
 }

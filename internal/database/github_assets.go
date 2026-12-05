@@ -4,11 +4,46 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strings"
 
 	"github.com/jackc/pgx/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
+
+var _ provider.ReleaseDownloadLister = (*DB)(nil)
+
+// ReleaseDownloadPaths lists up to limit paths remoteName cached whose
+// percent-decoded, lowercased start is "<lowercased fullName>/releases/download/".
+func (db *DB) ReleaseDownloadPaths(ctx context.Context, remoteName, fullName string, limit int) ([]string, error) {
+	rows, err := db.Pool.Query(ctx, `
+		SELECT path FROM artifacts WHERE remote_name = $1 AND path ~* $2 LIMIT $3
+	`, remoteName, releaseDownloadPattern(fullName), limit)
+	if err != nil {
+		return nil, err
+	}
+	return pgx.CollectRows(rows, pgx.RowTo[string])
+}
+
+// releaseDownloadPattern is a case-insensitive regex anchored on
+// "<fullName>/releases/download/" where each byte may also be percent-encoded.
+func releaseDownloadPattern(fullName string) string {
+	var b strings.Builder
+	b.WriteByte('^')
+	for _, c := range []byte(strings.ToLower(fullName) + "/releases/download/") {
+		lit := string(c)
+		if c < 'a' || c > 'z' {
+			if c < '0' || c > '9' {
+				lit = `\` + lit
+			}
+			fmt.Fprintf(&b, "(?:%s|%%%02x)", lit, c)
+			continue
+		}
+		fmt.Fprintf(&b, "(?:%s|%%%02x|%%%02x)", lit, c-'a'+'A', c)
+	}
+	return b.String()
+}
 
 func githubTables(pt models.PackageType) (syncState, metadata string, err error) {
 	switch pt {

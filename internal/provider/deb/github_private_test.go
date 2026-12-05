@@ -7,6 +7,7 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"reflect"
 	"testing"
 	"time"
 
@@ -104,7 +105,8 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[path]; row.Version != "1.2-4" || row.AssetID != g.AssetID(privateDeb) {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	if got := ev.Paths(); len(got) != 3 || got[2] != remote.Name+"/"+path {
-		t.Fatalf("evicted %v, want [%s/* github/acme/tools/releases/download/* %s/%s]", got, remote.Name, remote.Name, path)
+	want := []string{remote.Name + "/*", "github/acme/tools/releases/download/*", remote.Name + "/" + path}
+	if got := ev.Paths(); !reflect.DeepEqual(got, want) {
+		t.Fatalf("evicted %v, want %v", got, want)
 	}
 }

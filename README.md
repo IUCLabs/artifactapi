@@ -127,7 +127,9 @@ assets through the asset API (`/releases/assets/{id}`) and serves and caches
 package downloads itself: an unknown package is a `404`, and one whose asset id
 is not yet recorded is a `503` with `Retry-After`. A public repo keeps
 redirecting downloads to `releases_remote`; when a public repo turns private,
-the next sync evicts everything the remote cached before recording it.
+the next sync evicts everything the remote cached, and every copy
+`releases_remote` cached of the repo's release downloads under any casing or
+percent-encoding of its `full_name`, before recording it.
 
 ```hcl
 resource "artifactapi_github_app" "ci" {

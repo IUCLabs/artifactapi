@@ -286,8 +286,9 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[path]; row.Release != "4" || row.AssetID != g.AssetID(privateRPM) {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	if got := ev.Paths(); len(got) != 3 || got[2] != remote.Name+"/"+path {
-		t.Fatalf("evicted %v, want %v + [%s/%s]", got, flip, remote.Name, path)
+	rederived := append(append([]string{}, flip...), remote.Name+"/"+path)
+	if got := ev.Paths(); !reflect.DeepEqual(got, rederived) {
+		t.Fatalf("evicted %v, want %v", got, rederived)
 	}
 
 	g.Remove(privateRPM)
@@ -297,8 +298,9 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if _, ok := store.rows[path]; ok {
 		t.Fatal("removed asset row not pruned")
 	}
-	if got := ev.Paths(); len(got) != 4 || got[3] != remote.Name+"/"+path {
-		t.Fatalf("prune evicted %v", got)
+	pruned := append(rederived, remote.Name+"/"+path)
+	if got := ev.Paths(); !reflect.DeepEqual(got, pruned) {
+		t.Fatalf("prune evicted %v, want %v", got, pruned)
 	}
 }
 
@@ -389,7 +391,7 @@ func TestGitHubPublicToPrivateFlipEvictsRemote(t *testing.T) {
 	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); private {
 		t.Fatal("private→public flip not recorded")
 	}
-	if got := ev.Paths(); len(got) != len(flip) {
+	if got := ev.Paths(); !reflect.DeepEqual(got, flip) {
 		t.Fatalf("eviction repeated or ran on private→public: %v", got)
 	}
 }

@@ -9,6 +9,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/IUCLabs/artifactapi/internal/provider"
 	_ "github.com/IUCLabs/artifactapi/internal/provider/rpm"
 	"github.com/IUCLabs/artifactapi/internal/storage"
 	"github.com/IUCLabs/artifactapi/pkg/models"
@@ -165,8 +166,8 @@ func TestEvictRejectsNonDirectoryWildcard(t *testing.T) {
 func TestEvictUnknownRemote(t *testing.T) {
 	requireStack(t)
 	var pe *ProxyError
-	if err := testEngine.Evict(context.Background(), "evict-no-such-remote", "a/b"); !errors.As(err, &pe) || pe.Status != http.StatusNotFound {
-		t.Fatalf("evict unknown remote = %v, want 404", err)
+	if err := testEngine.Evict(context.Background(), "evict-no-such-remote", "a/b"); !errors.As(err, &pe) || pe.Status != http.StatusNotFound || !errors.Is(err, provider.ErrRemoteNotFound) {
+		t.Fatalf("evict unknown remote = %v, want 404 ErrRemoteNotFound", err)
 	}
 }
 

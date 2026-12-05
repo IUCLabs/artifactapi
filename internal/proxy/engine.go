@@ -267,7 +267,7 @@ func (e *Engine) Evict(ctx context.Context, remoteName, path string) error {
 	}
 	remote, err := e.db.GetRemote(ctx, remoteName)
 	if errors.Is(err, pgx.ErrNoRows) {
-		return &ProxyError{Status: http.StatusNotFound, Message: fmt.Sprintf("remote %q not found", remoteName)}
+		return &ProxyError{Status: http.StatusNotFound, Message: fmt.Sprintf("remote %q not found", remoteName), Err: provider.ErrRemoteNotFound}
 	} else if err != nil {
 		return fmt.Errorf("get remote: %w", err)
 	}
@@ -1013,9 +1013,12 @@ type ProxyError struct {
 	RetryAfter int
 	// Upstream marks a status relayed from an upstream reply.
 	Upstream bool
+	Err      error
 }
 
 func (e *ProxyError) Error() string { return e.Message }
+
+func (e *ProxyError) Unwrap() error { return e.Err }
 
 // Quarantined reports whether err is a quarantine refusal.
 func Quarantined(err error) bool {

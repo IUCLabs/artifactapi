@@ -7,8 +7,8 @@ import (
 	"fmt"
 	"io"
 	"net/http"
-	"net/url"
 	"path"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -99,7 +99,8 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 		return false, NewUpstreamStatusError("github repo API "+u, resp)
 	}
 	var repo struct {
-		Private *bool `json:"private"`
+		Private  *bool  `json:"private"`
+		FullName string `json:"full_name"`
 	}
 	if err := json.NewDecoder(io.LimitReader(resp.Body, 1<<20)).Decode(&repo); err != nil {
 		return false, fmt.Errorf("decode repo: %w", err)
@@ -108,10 +109,13 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 		return false, errors.New("github repo API " + u + ": no private field")
 	}
 	if hasStore && !stored && *repo.Private && ev != nil {
+		if remote.ReleasesRemote != "" && !githubFullName.MatchString(repo.FullName) {
+			return false, fmt.Errorf("github repo API %s: bad full_name %q", u, repo.FullName)
+		}
 		if err := ev.EvictRemote(ctx, remote.Name); err != nil {
 			return false, fmt.Errorf("evict %s on public→private flip: %w", remote.Name, err)
 		}
-		if err := evictReleasesRemote(ctx, ev, remote); err != nil {
+		if err := evictReleasesRemote(ctx, ev, store, remote, repo.FullName); err != nil {
 			return false, err
 		}
 	}
@@ -123,36 +127,55 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	return *repo.Private, nil
 }
 
+// ErrRemoteNotFound is wrapped by a CacheEvictor error for a remote that does
+// not exist.
+var ErrRemoteNotFound = errors.New("remote not found")
+
+// ReleaseDownloadLister lists up to limit paths remoteName cached whose
+// percent-decoded, lowercased start is "<lowercased fullName>/releases/download/".
+type ReleaseDownloadLister interface {
+	ReleaseDownloadPaths(ctx context.Context, remoteName, fullName string, limit int) ([]string, error)
+}
+
+const (
+	releaseEvictBatch      = 500
+	releaseEvictMaxBatches = 20
+)
+
+var githubFullName = regexp.MustCompile(`^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$`)
+
 // evictReleasesRemote drops the repo's release downloads that the shared
-// releases_remote cached while the repo was public.
-func evictReleasesRemote(ctx context.Context, ev CacheEvictor, remote models.Remote) error {
+// releases_remote cached while the repo was public, under the canonical
+// full_name and under any other casing or encoding a client requested.
+func evictReleasesRemote(ctx context.Context, ev CacheEvictor, store any, remote models.Remote, fullName string) error {
 	if remote.ReleasesRemote == "" {
 		return nil
 	}
-	repo, err := githubRepoPath(remote.BaseURL)
-	if err != nil {
-		return err
-	}
-	prefix := repo + "/releases/download/*"
-	if err := ev.Evict(ctx, remote.ReleasesRemote, prefix); err != nil {
+	prefix := fullName + "/releases/download/*"
+	if err := ev.Evict(ctx, remote.ReleasesRemote, prefix); errors.Is(err, ErrRemoteNotFound) {
+		return nil
+	} else if err != nil {
 		return fmt.Errorf("evict %s/%s on public→private flip: %w", remote.ReleasesRemote, prefix, err)
 	}
-	return nil
-}
-
-// githubRepoPath is "<owner>/<repo>" from a repo API base URL
-// (https://api.github.com/repos/<owner>/<repo>).
-func githubRepoPath(baseURL string) (string, error) {
-	u, err := url.Parse(baseURL)
-	if err != nil {
-		return "", fmt.Errorf("parse base_url: %w", err)
+	l, ok := store.(ReleaseDownloadLister)
+	if !ok {
+		return nil
 	}
-	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
-	n := len(parts)
-	if n < 3 || parts[n-3] != "repos" || parts[n-2] == "" || parts[n-1] == "" {
-		return "", fmt.Errorf("base_url %q is not a .../repos/<owner>/<repo> URL", baseURL)
+	for range releaseEvictMaxBatches {
+		paths, err := l.ReleaseDownloadPaths(ctx, remote.ReleasesRemote, fullName, releaseEvictBatch)
+		if err != nil {
+			return fmt.Errorf("list %s downloads of %s: %w", remote.ReleasesRemote, fullName, err)
+		}
+		for _, p := range paths {
+			if err := ev.Evict(ctx, remote.ReleasesRemote, p); err != nil {
+				return fmt.Errorf("evict %s/%s on public→private flip: %w", remote.ReleasesRemote, p, err)
+			}
+		}
+		if len(paths) < releaseEvictBatch {
+			return nil
+		}
 	}
-	return parts[n-2] + "/" + parts[n-1], nil
+	return fmt.Errorf("%s still caches downloads of %s after %d evictions", remote.ReleasesRemote, fullName, releaseEvictBatch*releaseEvictMaxBatches)
 }
 
 // CacheEvictor drops a remote path, or everything a remote cached, from every

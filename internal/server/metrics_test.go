@@ -56,10 +56,11 @@ func TestRemoteStorage(t *testing.T) {
 	if err := testSrv.db.UpsertArtifact(ctx, r.Name, "a.bin", "sha256:metstorage", ""); err != nil {
 		t.Fatal(err)
 	}
-	rows, err := testSrv.remoteStorage(ctx)
+	dbRows, err := testSrv.db.GetRemoteStorage(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	rows := storageMetrics(dbRows)
 	for _, row := range rows {
 		if row.Remote == r.Name {
 			if row.Objects != 1 || row.Bytes != 123 {
@@ -120,10 +121,11 @@ func TestRemoteStorageIncludesLocalFiles(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	rows, err := testSrv.remoteStorage(ctx)
+	dbRows, err := testSrv.db.GetRemoteStorage(ctx)
 	if err != nil {
 		t.Fatal(err)
 	}
+	rows := storageMetrics(dbRows)
 	for _, row := range rows {
 		if row.Remote == r.Name {
 			if row.Objects != 2 || row.Bytes != 40 {

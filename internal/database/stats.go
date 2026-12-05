@@ -2,8 +2,20 @@ package database
 
 import (
 	"context"
+	"sync"
+	"time"
+
+	"github.com/IUCLabs/golib/pg"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/IUCLabs/artifactapi/pkg/models"
+)
+
+const (
+	storageLockName         = "artifactapi-storage-metrics"
+	storageStatementTimeout = "60s"
+	storageUnlockWait       = 5 * time.Second
 )
 
 func (db *DB) GetOverviewStats(ctx context.Context) (*models.OverviewStats, error) {
@@ -162,7 +174,27 @@ type RemoteStorageRow struct {
 // bytes of the distinct blobs they reference, zero when empty; a blob shared
 // across repos counts under each.
 func (db *DB) GetRemoteStorage(ctx context.Context) ([]RemoteStorageRow, error) {
-	rows, err := db.Pool.Query(ctx, `
+	conn, err := db.Pool.Acquire(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer conn.Release()
+	return remoteStorage(ctx, conn)
+}
+
+func remoteStorage(ctx context.Context, conn *pgxpool.Conn) ([]RemoteStorageRow, error) {
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = tx.Rollback(context.WithoutCancel(ctx)) }()
+	if _, err := tx.Exec(ctx, `SET LOCAL statement_timeout = '`+storageStatementTimeout+`'`); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(ctx, `SET LOCAL max_parallel_workers_per_gather = 0`); err != nil {
+		return nil, err
+	}
+	rows, err := tx.Query(ctx, `
 		SELECT r.name, COALESCE(s.cnt, 0), COALESCE(s.total_bytes, 0)
 		FROM remotes r
 		LEFT JOIN (
@@ -183,15 +215,87 @@ func (db *DB) GetRemoteStorage(ctx context.Context) ([]RemoteStorageRow, error) 
 	if err != nil {
 		return nil, err
 	}
-	defer rows.Close()
-
-	var result []RemoteStorageRow
-	for rows.Next() {
+	return pgx.CollectRows(rows, func(row pgx.CollectableRow) (RemoteStorageRow, error) {
 		var r RemoteStorageRow
-		if err := rows.Scan(&r.Name, &r.ObjectCount, &r.TotalBytes); err != nil {
-			return nil, err
+		err := row.Scan(&r.Name, &r.ObjectCount, &r.TotalBytes)
+		return r, err
+	})
+}
+
+// StorageLeader runs the storage query on at most one replica: it holds a
+// session advisory lock on a dedicated connection until a ping or query fails
+// or Release is called. A crashed leader's lock frees when postgres notices
+// its session is gone; behind a session-mode pooler a lost node can hold it
+// until TCP keepalive gives up.
+type StorageLeader struct {
+	db   *DB
+	mu   sync.Mutex
+	conn *pgxpool.Conn
+}
+
+func (db *DB) NewStorageLeader() *StorageLeader { return &StorageLeader{db: db} }
+
+// RemoteStorage returns GetRemoteStorage's rows and true when this replica
+// holds the lock, or false without querying when another replica does.
+func (l *StorageLeader) RemoteStorage(ctx context.Context) ([]RemoteStorageRow, bool, error) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.conn != nil {
+		if err := l.conn.Ping(ctx); err != nil {
+			l.drop(ctx)
 		}
-		result = append(result, r)
 	}
-	return result, rows.Err()
+	if l.conn == nil {
+		conn, err := l.db.Pool.Acquire(ctx)
+		if err != nil {
+			return nil, false, err
+		}
+		var ok bool
+		if err := conn.QueryRow(ctx, `SELECT pg_try_advisory_lock($1)`, pg.LockKey(storageLockName)).Scan(&ok); err != nil {
+			conn.Release()
+			return nil, false, err
+		}
+		if !ok {
+			conn.Release()
+			return nil, false, nil
+		}
+		l.conn = conn
+	}
+	rows, err := remoteStorage(ctx, l.conn)
+	if err != nil {
+		l.release(ctx)
+		return nil, false, err
+	}
+	return rows, true, nil
+}
+
+// Release gives up the lock, if held.
+func (l *StorageLeader) Release(ctx context.Context) {
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	l.release(ctx)
+}
+
+func (l *StorageLeader) release(ctx context.Context) {
+	conn := l.conn
+	if conn == nil {
+		return
+	}
+	l.conn = nil
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storageUnlockWait)
+	defer cancel()
+	if _, err := conn.Exec(ctx, `SELECT pg_advisory_unlock($1)`, pg.LockKey(storageLockName)); err != nil {
+		_ = conn.Hijack().Close(ctx)
+		return
+	}
+	conn.Release()
+}
+
+// drop closes the held connection without unlocking, ending its session.
+func (l *StorageLeader) drop(ctx context.Context) {
+	conn := l.conn
+	l.conn = nil
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storageUnlockWait)
+	defer cancel()
+	_ = conn.Hijack().Close(ctx)
 }

@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"log/slog"
+	"math/rand/v2"
 	"strings"
 	"sync"
 	"time"
@@ -97,27 +98,40 @@ func SetStorage(rows []RemoteStorage) {
 	storedRemotes = next
 }
 
-// RunRefresh calls refresh now and every interval until ctx ends, so scrapes
-// never hit the database.
-func RunRefresh(ctx context.Context, interval time.Duration, refresh func(context.Context) error) {
+// RunRefresh calls refresh after a random delay under jitter, then every
+// interval give or take jitter/2, until ctx ends, so scrapes never hit the
+// database and replicas started together drift apart.
+func RunRefresh(ctx context.Context, interval, jitter time.Duration, refresh func(context.Context) error) {
 	run := func() {
-		rctx, cancel := context.WithTimeout(ctx, time.Minute)
+		rctx, cancel := context.WithTimeout(ctx, refreshTimeout)
 		defer cancel()
 		if err := refresh(rctx); err != nil {
 			slog.Warn("metrics refresh failed", "error", err)
 		}
 	}
-	run()
-	t := time.NewTicker(interval)
-	defer t.Stop()
+	delay := jitterDelay(0, jitter, rand.Int64N)
 	for {
+		t := time.NewTimer(delay)
 		select {
 		case <-ctx.Done():
+			t.Stop()
 			return
 		case <-t.C:
-			run()
 		}
+		run()
+		delay = jitterDelay(interval-jitter/2, jitter, rand.Int64N)
 	}
+}
+
+const refreshTimeout = 2 * time.Minute
+
+// jitterDelay returns base plus a uniform draw from [0, jitter), never less than zero.
+func jitterDelay(base, jitter time.Duration, int64n func(int64) int64) time.Duration {
+	d := base
+	if jitter > 0 {
+		d += time.Duration(int64n(int64(jitter)))
+	}
+	return max(d, 0)
 }
 
 // KnownGitHubApps lists the API-managed app names that currently have series.

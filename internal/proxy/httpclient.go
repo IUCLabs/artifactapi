@@ -34,9 +34,9 @@ var (
 	remoteClients sync.Map
 )
 
-type remoteClientKey struct {
-	clientKey
-	remote string
+type remoteClient struct {
+	key    clientKey
+	client *http.Client
 }
 
 // upstreamClientFor returns an HTTP client configured with the given timeouts,
@@ -81,37 +81,35 @@ func upstreamClientFor(dial, tls, respHeader time.Duration) *http.Client {
 
 // clientForRemote returns the upstream client for a remote, applying its
 // per-remote timeout overrides (in seconds) on top of the defaults. Its
-// transport records upstream metrics under the remote's name.
+// transport records upstream metrics under the remote's name. A remote has one
+// cached client, replaced when its timeouts change.
 func clientForRemote(remote models.Remote) *http.Client {
-	key := remoteClientKey{clientKey{
+	key := clientKey{
 		dial:       time.Duration(remote.UpstreamDialTimeout) * time.Second,
 		tls:        time.Duration(remote.UpstreamTLSTimeout) * time.Second,
 		respHeader: time.Duration(remote.UpstreamResponseHeaderTimeout) * time.Second,
-	}, remote.Name}
-	if c, ok := remoteClients.Load(key); ok {
-		return c.(*http.Client)
+	}
+	cur, ok := remoteClients.Load(remote.Name)
+	if ok && cur.(*remoteClient).key == key {
+		return cur.(*remoteClient).client
 	}
 	base := upstreamClientFor(key.dial, key.tls, key.respHeader)
-	c, _ := remoteClients.LoadOrStore(key, &http.Client{Transport: &metrics.Transport{Base: base.Transport, Remote: remote.Name}})
-	return c.(*http.Client)
+	next := &remoteClient{key: key, client: &http.Client{Transport: &metrics.Transport{Base: base.Transport, Remote: remote.Name}}}
+	remoteClients.Store(remote.Name, next)
+	return next.client
 }
 
 // PruneRemoteClients drops the cached clients of remotes not in keep.
 func PruneRemoteClients(keep map[string]bool) {
 	remoteClients.Range(func(k, _ any) bool {
-		if !keep[k.(remoteClientKey).remote] {
+		if !keep[k.(string)] {
 			remoteClients.Delete(k)
 		}
 		return true
 	})
 }
 
-// ForgetRemoteClients drops the cached clients of remote name.
+// ForgetRemoteClients drops the cached client of remote name.
 func ForgetRemoteClients(name string) {
-	remoteClients.Range(func(k, _ any) bool {
-		if k.(remoteClientKey).remote == name {
-			remoteClients.Delete(k)
-		}
-		return true
-	})
+	remoteClients.Delete(name)
 }

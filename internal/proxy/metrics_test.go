@@ -123,7 +123,7 @@ func TestPruneRemoteClients(t *testing.T) {
 	ForgetRemoteClients("prune-c")
 	var names []string
 	remoteClients.Range(func(k, _ any) bool {
-		if n := k.(remoteClientKey).remote; n == "prune-a" || n == "prune-b" {
+		if n := k.(string); n == "prune-a" || n == "prune-b" {
 			names = append(names, n)
 		}
 		return true
@@ -137,6 +137,34 @@ func TestPruneRemoteClients(t *testing.T) {
 	ForgetRemoteClients("prune-a")
 	if clientForRemote(models.Remote{Name: "prune-a"}) == a {
 		t.Error("forgotten client was reused")
+	}
+}
+
+func TestRemoteClientReplacedOnTimeoutChange(t *testing.T) {
+	t.Cleanup(func() { ForgetRemoteClients("retimed") })
+	a := clientForRemote(models.Remote{Name: "retimed"})
+	if clientForRemote(models.Remote{Name: "retimed"}) != a {
+		t.Fatal("unchanged remote got a new client")
+	}
+	b := clientForRemote(models.Remote{Name: "retimed", UpstreamResponseHeaderTimeout: 5})
+	if b == a {
+		t.Fatal("timeout change reused the old client")
+	}
+	n := 0
+	remoteClients.Range(func(k, v any) bool {
+		if k.(string) == "retimed" {
+			n++
+			if v.(*remoteClient).client != b {
+				t.Error("cached client is not the current one")
+			}
+		}
+		return true
+	})
+	if n != 1 {
+		t.Errorf("cached clients for remote = %d, want 1", n)
+	}
+	if clientForRemote(models.Remote{Name: "retimed", UpstreamResponseHeaderTimeout: 5}) != b {
+		t.Error("current client was rebuilt")
 	}
 }
 

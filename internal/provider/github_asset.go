@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"net/url"
 	"path"
 	"strconv"
 	"strings"
@@ -61,7 +62,8 @@ func GitHubPrivateDownloads(remote models.Remote) bool {
 // FetchGitHubRepoPrivate reads the repo's private flag from GET base_url and
 // records it on store. It sends the stored repo ETag, so an unchanged repo is
 // an uncounted 304 answered from the stored flag. A public→private flip first
-// evicts every download the remote cached and records nothing if that fails.
+// evicts every download the remote cached, and the repo's downloads in its
+// releases_remote, and records nothing if that fails.
 func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote models.Remote, hdr http.Header, store any, ev CacheEvictor) (bool, error) {
 	s, hasStore := store.(GitHubAssetStore)
 	var stored bool
@@ -109,6 +111,9 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 		if err := ev.EvictRemote(ctx, remote.Name); err != nil {
 			return false, fmt.Errorf("evict %s on public→private flip: %w", remote.Name, err)
 		}
+		if err := evictReleasesRemote(ctx, ev, remote); err != nil {
+			return false, err
+		}
 	}
 	if hasStore {
 		if err := s.SetGitHubRepoState(ctx, remote.PackageType, remote.Name, *repo.Private, resp.Header.Get("ETag")); err != nil {
@@ -116,6 +121,38 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 		}
 	}
 	return *repo.Private, nil
+}
+
+// evictReleasesRemote drops the repo's release downloads that the shared
+// releases_remote cached while the repo was public.
+func evictReleasesRemote(ctx context.Context, ev CacheEvictor, remote models.Remote) error {
+	if remote.ReleasesRemote == "" {
+		return nil
+	}
+	repo, err := githubRepoPath(remote.BaseURL)
+	if err != nil {
+		return err
+	}
+	prefix := repo + "/releases/download/*"
+	if err := ev.Evict(ctx, remote.ReleasesRemote, prefix); err != nil {
+		return fmt.Errorf("evict %s/%s on public→private flip: %w", remote.ReleasesRemote, prefix, err)
+	}
+	return nil
+}
+
+// githubRepoPath is "<owner>/<repo>" from a repo API base URL
+// (https://api.github.com/repos/<owner>/<repo>).
+func githubRepoPath(baseURL string) (string, error) {
+	u, err := url.Parse(baseURL)
+	if err != nil {
+		return "", fmt.Errorf("parse base_url: %w", err)
+	}
+	parts := strings.Split(strings.Trim(u.Path, "/"), "/")
+	n := len(parts)
+	if n < 3 || parts[n-3] != "repos" || parts[n-2] == "" || parts[n-1] == "" {
+		return "", fmt.Errorf("base_url %q is not a .../repos/<owner>/<repo> URL", baseURL)
+	}
+	return parts[n-2] + "/" + parts[n-1], nil
 }
 
 // CacheEvictor drops a remote path, or everything a remote cached, from every

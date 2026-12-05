@@ -371,8 +371,8 @@ additive and idempotent for the same reason; a test enforces it.
 - **Upstream** series count every upstream round trip, including GitHub syncer calls; a round trip canceled by its client is not counted. GitHub syncer scans count under `syncer` `github_rpm`, `github_deb` or `github_alpine`.
 - `get` S3 latency is the time to object metadata; not-found is a miss, not an error. Redis errors exclude nil replies. A call canceled by its client is not an S3 or Redis error.
 - `stored_*` gauges are refreshed from the database about every 15 minutes, never per scrape, and only one replica (the holder of a database advisory lock) exports them; sum them across pods without double counting. If the leader's node is lost, its pooled session can keep the lock, and no replica exports the gauges, until TCP keepalive drops it (about two hours by default). Every configured remote and local repo has a series, `0` when empty; they cover cached artifacts of remotes and files of local repos, each under the repo name; `stored_bytes` sums the distinct blobs a repo references, so a blob shared across repos counts under each.
-- `app/<name>` series are dropped when the GitHub App is deleted and on the next refresh, which catches a token mint or GitHub call still in flight at deletion.
-- Series labelled with a remote are dropped when it is deleted and on the next refresh; a request still in flight at deletion can recreate them until that refresh.
+- `app/<name>` series are dropped when the GitHub App is deleted and again on the next refresh (about every 15 minutes), which catches a token mint or GitHub call still in flight at deletion.
+- Series labelled with a remote are dropped when it is deleted and again on the next refresh (about every 15 minutes); a request still in flight at deletion can recreate them until then.
 
 ## Environment Variables
 

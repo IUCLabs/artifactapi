@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io"
-	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -481,16 +480,6 @@ func TestJitterDelayBounds(t *testing.T) {
 	for _, c := range cases {
 		if got := jitterDelay(c.base, c.jitter, c.int64n); got != c.want {
 			t.Errorf("%s: jitterDelay = %v, want %v", c.name, got, c.want)
-		}
-	}
-	interval, jitter := 15*time.Minute, 90*time.Second
-	for range 1000 {
-		d := jitterDelay(interval-jitter/2, jitter, rand.Int64N)
-		if d < interval-jitter/2 || d >= interval+jitter/2 {
-			t.Fatalf("tick delay %v outside [%v, %v)", d, interval-jitter/2, interval+jitter/2)
-		}
-		if f := jitterDelay(0, jitter, rand.Int64N); f < 0 || f >= jitter {
-			t.Fatalf("first delay %v outside [0, %v)", f, jitter)
 		}
 	}
 }

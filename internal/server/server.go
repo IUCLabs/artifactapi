@@ -388,8 +388,7 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		metrics.RunRefresh(ctx, metricsRefreshInterval, metricsRefreshInterval/10, s.refreshMetrics)
-		s.storage.Release(ctx)
+		runMetricsRefresh(ctx, s.storage, s.refreshMetrics)
 	}()
 	go s.gc.Run(ctx)
 	go s.syncer.Run(ctx)
@@ -401,10 +400,19 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 
 const metricsRefreshInterval = 15 * time.Minute
 
+func runMetricsRefresh(ctx context.Context, storage storageSource, refresh func(context.Context) error) {
+	metrics.RunRefresh(ctx, metricsRefreshInterval, metricsRefreshInterval/10, refresh)
+	storage.Release(ctx)
+}
+
 // refreshMetrics reloads per-remote storage gauges and drops series and
 // upstream clients of remotes, and series of GitHub Apps, that are no longer
 // configured.
 func (s *Server) refreshMetrics(ctx context.Context) error {
+	return errors.Join(s.forgetDeleted(ctx), s.refreshStorage(ctx))
+}
+
+func (s *Server) forgetDeleted(ctx context.Context) error {
 	known := metrics.KnownRemotes()
 	knownApps := metrics.KnownGitHubApps()
 	remotes, err := s.db.ListRemotes(ctx)
@@ -428,10 +436,7 @@ func (s *Server) refreshMetrics(ctx context.Context) error {
 			metrics.ForgetRemote(name)
 		}
 	}
-	if err := s.forgetDeletedApps(ctx, knownApps); err != nil {
-		return err
-	}
-	return s.refreshStorage(ctx)
+	return s.forgetDeletedApps(ctx, knownApps)
 }
 
 type storageSource interface {

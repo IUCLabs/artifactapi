@@ -234,7 +234,10 @@ func (h *LocalHandler) download(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Debug("response copy aborted", "path", r.URL.Path, "error", err)
 	}
-	remote := file.Remote
+	remote := models.Remote{Name: repoName}
+	if rm, err := h.db.GetRemote(context.WithoutCancel(r.Context()), repoName); err == nil {
+		remote = *rm
+	}
 	prov, _ := provider.Get(remote.PackageType)
 	mutability := metrics.Mutability(false)
 	if prov != nil {

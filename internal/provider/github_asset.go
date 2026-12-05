@@ -11,6 +11,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/IUCLabs/artifactapi/internal/githubauth"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -62,7 +63,7 @@ func GitHubPrivateDownloads(remote models.Remote) bool {
 // records it on store. It sends the stored repo ETag, so an unchanged repo is
 // an uncounted 304 answered from the stored flag. A public→private flip first
 // evicts every download the remote cached and records nothing if that fails.
-func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote models.Remote, hdr http.Header, store any, ev CacheEvictor) (bool, error) {
+func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, server githubauth.Credential, remote models.Remote, hdr http.Header, store any, ev CacheEvictor) (bool, error) {
 	s, hasStore := store.(GitHubAssetStore)
 	var stored bool
 	var etag string
@@ -85,7 +86,7 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	if etag != "" {
 		req.Header.Set("If-None-Match", etag)
 	}
-	resp, err := client.Do(req)
+	resp, err := githubauth.Do(client, req, remote, server)
 	if err != nil {
 		return false, err
 	}

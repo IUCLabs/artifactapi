@@ -1,10 +1,13 @@
 package models
 
 import (
+	"errors"
 	"fmt"
 	"hash/fnv"
 	"net/url"
 	"regexp"
+	"slices"
+	"strings"
 	"time"
 )
 
@@ -56,6 +59,9 @@ type Remote struct {
 	// remote's GitHub requests, overriding username/password and the server
 	// credential.
 	GitHubApp string `json:"github_app,omitempty"`
+	// VaultCredentialsPath is the Vault logical path (after /v1/) of a secret
+	// whose username and password fields authenticate upstream requests.
+	VaultCredentialsPath string `json:"vault_credentials_path,omitempty"`
 	// GitHubPrivate is the repo visibility the last sync of a github_* remote
 	// recorded.
 	GitHubPrivate bool `json:"-"`
@@ -261,6 +267,46 @@ func (r *Remote) ValidatePatterns() error {
 		}
 	}
 	return nil
+}
+
+// ValidateVaultCredentials checks vault_credentials_path is a secret path on
+// a remote repository that does not also use a GitHub App.
+func (r *Remote) ValidateVaultCredentials() error {
+	p := r.VaultCredentialsPath
+	if p == "" {
+		return nil
+	}
+	if r.RepoType != RepoTypeRemote {
+		return errors.New("vault_credentials_path is only allowed on remote repositories")
+	}
+	if r.GitHubApp != "" {
+		return errors.New("vault_credentials_path cannot be combined with github_app")
+	}
+	if !validVaultPath(p) {
+		return fmt.Errorf("invalid vault_credentials_path %q: want a KV secret path such as kv/data/artifactapi/dockerhub", p)
+	}
+	return nil
+}
+
+var reservedVaultMounts = []string{"sys", "auth", "identity", "cubbyhole"}
+
+// validVaultPath reports whether p is a relative Vault logical path with
+// non-empty segments, no traversal, query or fragment, outside Vault's system
+// mounts and not a KV v2 metadata path.
+func validVaultPath(p string) bool {
+	if p == "" || strings.ContainsAny(p, "?#%\\ ") {
+		return false
+	}
+	segs := strings.Split(p, "/")
+	if slices.Contains(reservedVaultMounts, segs[0]) {
+		return false
+	}
+	for i, seg := range segs {
+		if seg == "" || seg == "." || seg == ".." || (i > 0 && seg == "metadata") {
+			return false
+		}
+	}
+	return true
 }
 
 type RemoteWithStats struct {

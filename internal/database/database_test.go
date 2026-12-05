@@ -105,6 +105,30 @@ func TestRemotesCRUD(t *testing.T) {
 	}
 }
 
+func TestRemoteVaultCredentialsPathRoundTrip(t *testing.T) {
+	requireDB(t)
+	r := &models.Remote{
+		Name: "r-vault-creds", PackageType: models.PackageDocker, RepoType: models.RepoTypeRemote,
+		BaseURL: "https://registry-1.docker.io", VaultCredentialsPath: "kv/data/dockerhub",
+	}
+	if err := testDB.CreateRemote(ctx(), r); err != nil {
+		t.Fatalf("create: %v", err)
+	}
+	got, err := testDB.GetRemote(ctx(), r.Name)
+	if err != nil || got.VaultCredentialsPath != "kv/data/dockerhub" {
+		t.Fatalf("get after create = %v, %v", got, err)
+	}
+	for _, want := range []string{"kv/data/rotated", ""} {
+		got.VaultCredentialsPath = want
+		if err := testDB.UpdateRemote(ctx(), got); err != nil {
+			t.Fatalf("update: %v", err)
+		}
+		if got, _ = testDB.GetRemote(ctx(), r.Name); got.VaultCredentialsPath != want {
+			t.Errorf("vault_credentials_path = %q, want %q", got.VaultCredentialsPath, want)
+		}
+	}
+}
+
 func TestRemoteMirrorlistRoundTrip(t *testing.T) {
 	requireDB(t)
 	mirrors := []string{"https://b.example", "https://c.example"}

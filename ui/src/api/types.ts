@@ -5,6 +5,7 @@ export interface Remote {
   base_url: string;
   description: string;
   username?: string;
+  vault_credentials_path?: string;
   immutable_ttl: number;
   mutable_ttl: number;
   check_mutable: boolean;

@@ -16,12 +16,15 @@ import (
 )
 
 // registry mimics Docker Hub: manifests need a bearer token from /token, and
-// either side can be switched to fail with a given status.
+// either side can be switched to fail with a given status. With requireAuth,
+// only the token issued for bot/pat basic credentials is accepted.
 type registry struct {
 	*httptest.Server
 	manifestStatus atomic.Int32
 	tokenStatus    atomic.Int32
 	manifestGET    atomic.Int64
+	requireAuth    atomic.Bool
+	tokenAuths     atomic.Int64
 	manifestHits   atomic.Int64
 	tokenRealm     atomic.Pointer[string]
 }
@@ -35,14 +38,19 @@ func newRegistry(t *testing.T) *registry {
 				w.WriteHeader(int(s))
 				return
 			}
-			_, _ = w.Write([]byte(`{"token":"anonymous","expires_in":300}`))
+			tok := "anonymous"
+			if u, p, ok := r.BasicAuth(); ok && u == "bot" && p == "pat" {
+				reg.tokenAuths.Add(1)
+				tok = "authed"
+			}
+			_, _ = w.Write([]byte(`{"token":"` + tok + `","expires_in":300}`))
 		case "/v2/library/alpine/manifests/latest":
 			reg.manifestHits.Add(1)
 			if s := reg.manifestStatus.Load(); s != 0 {
 				w.WriteHeader(int(s))
 				return
 			}
-			if r.Header.Get("Authorization") == "" {
+			if auth := r.Header.Get("Authorization"); auth == "" || (reg.requireAuth.Load() && auth != "Bearer authed") {
 				realm := reg.URL + "/token"
 				if p := reg.tokenRealm.Load(); p != nil {
 					realm = *p

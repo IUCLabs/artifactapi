@@ -44,12 +44,14 @@ type Vault struct {
 	// SysHealthCode is the GET /v1/sys/health status; zero means 200.
 	SysHealthCode int
 	SysHealths    int
-	tokens        map[string]bool
-	n             int
-	JWTs          []string
-	Renews        int
-	Lookups       int
-	Transit       int
+	// KV maps a logical path (after /v1/) to the "data" a GET returns.
+	KV      map[string]any
+	tokens  map[string]bool
+	n       int
+	JWTs    []string
+	Renews  int
+	Lookups int
+	Transit int
 }
 
 // NewVault starts the fake and writes a service account token file "jwt-1".
@@ -154,6 +156,19 @@ func (v *Vault) serve(w http.ResponseWriter, r *http.Request) {
 			w.WriteHeader(v.SysHealthCode)
 		}
 		_, _ = w.Write([]byte(`{"initialized":true}`))
+		return
+	}
+	if r.Method == http.MethodGet {
+		path := strings.TrimPrefix(r.URL.Path, "/v1/")
+		data, ok := v.KV[path]
+		switch {
+		case !v.tokens[r.Header.Get("X-Vault-Token")]:
+			vaultError(w, http.StatusForbidden, "permission denied")
+		case !ok:
+			vaultError(w, http.StatusNotFound, "")
+		default:
+			_ = json.NewEncoder(w).Encode(map[string]any{"data": data})
+		}
 		return
 	}
 	var body map[string]string

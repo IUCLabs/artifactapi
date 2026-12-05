@@ -8,6 +8,9 @@ Shared classification, TTL and eviction rules: [caching](../common/caching.md).
 
 A `429` from the registry or its token endpoint serves the cached copy; with `stale_on_error`, so do network errors and `5xx`. See `stale_on_error` in [caching](../common/caching.md).
 
+Set `vault_credentials_path` for authenticated pull limits; see
+[upstream credentials](../../README.md#upstream-credentials-from-vault).
+
 ## Terraform
 
 ```hcl

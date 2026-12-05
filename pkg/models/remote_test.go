@@ -190,3 +190,35 @@ func TestSyncSchedule(t *testing.T) {
 		t.Fatalf("phases bunched: %d distinct, spread %v of %v", len(phases), hi-lo, period)
 	}
 }
+
+func TestValidateVaultCredentials(t *testing.T) {
+	for _, p := range []string{"kv/data/artifactapi/dockerhub", "secret/dockerhub", "metadata/dockerhub"} {
+		ok := Remote{RepoType: RepoTypeRemote, VaultCredentialsPath: p}
+		if err := ok.ValidateVaultCredentials(); err != nil {
+			t.Errorf("valid path %q rejected: %v", p, err)
+		}
+	}
+	if err := (&Remote{RepoType: RepoTypeLocal}).ValidateVaultCredentials(); err != nil {
+		t.Errorf("unset path rejected: %v", err)
+	}
+	bad := map[string]Remote{
+		"local repo":     {RepoType: RepoTypeLocal, VaultCredentialsPath: "kv/data/x"},
+		"with app":       {RepoType: RepoTypeRemote, VaultCredentialsPath: "kv/data/x", GitHubApp: "a"},
+		"leading slash":  {RepoType: RepoTypeRemote, VaultCredentialsPath: "/kv/data/x"},
+		"traversal":      {RepoType: RepoTypeRemote, VaultCredentialsPath: "kv/data/../../sys/raw"},
+		"query":          {RepoType: RepoTypeRemote, VaultCredentialsPath: "kv/data/x?version=1"},
+		"empty segment":  {RepoType: RepoTypeRemote, VaultCredentialsPath: "kv//x"},
+		"percent escape": {RepoType: RepoTypeRemote, VaultCredentialsPath: "kv/data/%2e%2e"},
+		"sys mount":      {RepoType: RepoTypeRemote, VaultCredentialsPath: "sys/raw/core"},
+		"auth mount":     {RepoType: RepoTypeRemote, VaultCredentialsPath: "auth/token/lookup-self"},
+		"identity mount": {RepoType: RepoTypeRemote, VaultCredentialsPath: "identity/oidc/token/x"},
+		"cubbyhole":      {RepoType: RepoTypeRemote, VaultCredentialsPath: "cubbyhole/x"},
+		"kv metadata":    {RepoType: RepoTypeRemote, VaultCredentialsPath: "kv/metadata/x"},
+		"metadata leaf":  {RepoType: RepoTypeRemote, VaultCredentialsPath: "kv/metadata"},
+	}
+	for name, r := range bad {
+		if err := r.ValidateVaultCredentials(); err == nil {
+			t.Errorf("%s: accepted %q", name, r.VaultCredentialsPath)
+		}
+	}
+}

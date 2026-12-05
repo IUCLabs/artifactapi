@@ -56,6 +56,7 @@ type Engine struct {
 	inflight sync.Map
 	// evictLockWait bounds how long Evict waits on a held fetch lock.
 	evictLockWait time.Duration
+	creds         *credentials
 }
 
 func NewEngine(db *database.DB, c *cache.Redis, s *storage.S3) *Engine {
@@ -280,6 +281,17 @@ func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, p
 		defer func() { _ = e.cache.ReleaseLock(context.WithoutCancel(ctx), remote.BreakerName(), path, token) }()
 	}
 
+	remote, err = e.withCredentials(ctx, remote)
+	if err != nil {
+		if remote.StaleOnError {
+			if stale := e.serveStale(ctx, remote, path, up, err); stale != nil {
+				_ = e.cache.SetTTL(ctx, remote.Name, path, staleTTL(ttl))
+				return stale, nil
+			}
+		}
+		return nil, err
+	}
+
 	if up && class == ClassMutable && remote.CheckMutable {
 		etag, _ := e.cache.GetETag(ctx, remote.Name, path)
 		if etag != "" {
@@ -318,6 +330,7 @@ func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, p
 	result, err := e.fetchFromUpstream(ctx, remote, path, prov, class, ttl, fwdHeaders, up)
 	upstreamMS := int(time.Since(start).Milliseconds())
 	if err != nil {
+		e.rejectedCredentials(remote, err)
 		if isNetworkError(err) {
 			e.circuit.RecordFailure(ctx, remote.BreakerName())
 		}
@@ -504,7 +517,15 @@ func (e *Engine) head(ctx context.Context, remote models.Remote, path string, pr
 		}
 	}
 
-	return e.headUpstream(ctx, remote, path, prov, class)
+	remote, err := e.withCredentials(ctx, remote)
+	if err != nil {
+		return nil, err
+	}
+	res, err := e.headUpstream(ctx, remote, path, prov, class)
+	if err != nil {
+		e.rejectedCredentials(remote, err)
+	}
+	return res, err
 }
 
 // HeadCached answers a HEAD for a cached path from its artifact row or index
@@ -1040,9 +1061,10 @@ func sha256Hash(data []byte) string {
 }
 
 // cachedBearerToken returns a bearer token for the given challenge, reusing a
-// Redis-cached token for the same remote+challenge while it is still valid.
+// Redis-cached token for the same remote, credentials and challenge while it
+// is still valid.
 func (e *Engine) cachedBearerToken(ctx context.Context, wwwAuth string, remote models.Remote) (string, error) {
-	key := remote.Name + ":" + sha256Hash([]byte(wwwAuth))
+	key := remote.Name + ":" + sha256Hash([]byte(remote.Username+"\x00"+remote.Password+"\x00"+wwwAuth))
 	if tok, err := e.cache.GetToken(ctx, key); err == nil && tok != "" {
 		return tok, nil
 	}

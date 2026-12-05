@@ -319,8 +319,15 @@ func TestLocalFiles(t *testing.T) {
 	if err != nil || f == nil {
 		t.Fatalf("get local file: %v %v", f, err)
 	}
-	if f.Remote.Name != "r-local" || f.Remote.PackageType != models.PackageGeneric {
-		t.Errorf("local file remote = %q/%q, want r-local/generic", f.Remote.Name, f.Remote.PackageType)
+	f, remote, err := testDB.GetLocalFileWithRemote(ctx(), "r-local", "foo/foo-1.0.whl")
+	if err != nil || f == nil {
+		t.Fatalf("get local file with remote: %v %v", f, err)
+	}
+	if remote.Name != "r-local" || remote.PackageType != models.PackageGeneric {
+		t.Errorf("remote = %q/%q, want r-local/generic", remote.Name, remote.PackageType)
+	}
+	if f, _, err := testDB.GetLocalFileWithRemote(ctx(), "r-local", "missing"); err != nil || f != nil {
+		t.Errorf("missing file = %v %v, want nil", f, err)
 	}
 	if files, err := testDB.ListLocalFiles(ctx(), "r-local", 10, 0); err != nil || len(files) != 1 {
 		t.Fatalf("list: %v %v", len(files), err)
@@ -339,6 +346,22 @@ func TestLocalFiles(t *testing.T) {
 	}
 	if err := testDB.DeleteLocalFile(ctx(), "r-local", "foo/foo-1.0.whl"); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestGetLocalFileWithRemoteMissingRow(t *testing.T) {
+	requireDB(t)
+	hash := seedBlob(t, "orphanhash")
+	if err := testDB.CreateLocalFile(ctx(), "r-orphan", "pkg.bin", hash); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = testDB.DeleteLocalFile(ctx(), "r-orphan", "pkg.bin") }()
+	f, remote, err := testDB.GetLocalFileWithRemote(ctx(), "r-orphan", "pkg.bin")
+	if err != nil || f == nil {
+		t.Fatalf("get orphan local file: %v %v", f, err)
+	}
+	if remote.Name != "r-orphan" || remote.PackageType != "" || remote.Patterns != nil {
+		t.Errorf("remote = %+v, want name-only fallback", remote)
 	}
 }
 

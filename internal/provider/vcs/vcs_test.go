@@ -12,7 +12,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/IUCLabs/artifactapi/internal/githubauth"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -374,5 +377,63 @@ func TestServeRemotePassesThroughAndRejects(t *testing.T) {
 	}
 	if w, handled := serve(p, remote, "o/r/raw/main/x"); !handled || w.Code != http.StatusNotFound {
 		t.Errorf("unsupported path: handled=%v code=%d", handled, w.Code)
+	}
+}
+
+func cacheResults(remote string) map[string]float64 {
+	got := map[string]float64{}
+	for _, m := range []string{"mutable", "immutable"} {
+		for _, res := range []string{"denied", "notfound", "error", "client_error", "miss", "hit"} {
+			if n := testutil.ToFloat64(metrics.CacheResults.WithLabelValues(remote, string(models.PackageVCS), m, res)); n != 0 {
+				got[res] += n
+			}
+		}
+	}
+	return got
+}
+
+func TestServeRemoteCountsFailures(t *testing.T) {
+	branch := "o/r/archive/refs/heads/main.tar.gz"
+	for _, tc := range []struct {
+		name   string
+		status int
+		header http.Header
+		remote models.Remote
+		path   string
+		code   int
+		want   string
+	}{
+		{"unsupported", 0, nil, models.Remote{}, "o/r/raw/main/x", http.StatusNotFound, "notfound"},
+		{"denied", 0, nil, models.Remote{Patterns: []string{"^allowed/"}}, branch, http.StatusForbidden, "denied"},
+		{"blocked target", 0, nil, models.Remote{Blocklist: []string{"/archive/" + shaA}}, branch, http.StatusForbidden, "denied"},
+		{"missing branch", http.StatusNotFound, nil, models.Remote{}, branch, http.StatusNotFound, "notfound"},
+		{"rate limited", http.StatusTooManyRequests, http.Header{"Retry-After": {"5"}}, models.Remote{}, branch, http.StatusServiceUnavailable, "error"},
+		{"bad gateway", http.StatusInternalServerError, nil, models.Remote{}, branch, http.StatusBadGateway, "error"},
+		{"redirect", 0, nil, models.Remote{}, branch, http.StatusFound, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			u := newUpstream(t, true)
+			if tc.status != 0 {
+				u.status.Store(int32(tc.status))
+			}
+			if tc.header != nil {
+				u.header.Store(tc.header)
+			}
+			remote := tc.remote
+			remote.Name = "count-" + strings.ReplaceAll(tc.name, " ", "-")
+			remote.PackageType = models.PackageVCS
+			remote.BaseURL = u.srv.URL
+			w, _ := serve(New(), remote, tc.path)
+			if w.Code != tc.code {
+				t.Fatalf("code = %d, want %d", w.Code, tc.code)
+			}
+			want := map[string]float64{}
+			if tc.want != "" {
+				want[tc.want] = 1
+			}
+			if got := cacheResults(remote.Name); fmt.Sprint(got) != fmt.Sprint(want) {
+				t.Fatalf("cache results = %v, want %v", got, want)
+			}
+		})
 	}
 }

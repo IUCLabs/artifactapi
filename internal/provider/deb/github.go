@@ -451,7 +451,7 @@ func (p *GitHubProvider) repoPrivate(ctx context.Context, remote models.Remote, 
 	if err := p.limiterWait(ctx); err != nil {
 		return false, err
 	}
-	return provider.FetchGitHubRepoPrivate(ctx, p.client, remote, hdr, store, p.evictor)
+	return provider.FetchGitHubRepoPrivate(ctx, p.client, p.serverCredential(), remote, hdr, store, p.evictor)
 }
 
 // fetchReleases lists a repo's releases, sending the prior ETag as If-None-Match

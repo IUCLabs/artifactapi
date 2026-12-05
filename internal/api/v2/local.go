@@ -209,7 +209,7 @@ func (h *LocalHandler) download(w http.ResponseWriter, r *http.Request) {
 	repoName := chi.URLParam(r, "name")
 	filePath := chi.URLParam(r, "*")
 
-	file, err := h.db.GetLocalFile(r.Context(), repoName, filePath)
+	file, remote, err := h.db.GetLocalFileWithRemote(r.Context(), repoName, filePath)
 	if err != nil {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
@@ -234,7 +234,6 @@ func (h *LocalHandler) download(w http.ResponseWriter, r *http.Request) {
 	if err != nil {
 		slog.Debug("response copy aborted", "path", r.URL.Path, "error", err)
 	}
-	remote := file.Remote
 	prov, _ := provider.Get(remote.PackageType)
 	mutability := metrics.Mutability(false)
 	if prov != nil {

@@ -168,41 +168,40 @@ func validRefName(s string) bool {
 // ServeRemote rejects unsupported paths and redirects branch archives to the
 // immutable archive of the branch's current commit; everything else is proxied.
 func (p *Provider) ServeRemote(w http.ResponseWriter, r *http.Request, remote models.Remote, path, proxyBaseURL string, _ provider.RemoteMetadataStore) bool {
+	fail := func(status int, msg string, err error) bool {
+		proxy.CountFailure(r.Context(), remote, p, path, err)
+		http.Error(w, msg, status)
+		return true
+	}
 	ref, ok := parsePath(path)
 	if !ok {
-		http.Error(w, "unsupported vcs path", http.StatusNotFound)
-		return true
+		return fail(http.StatusNotFound, "unsupported vcs path", provider.ErrUpstreamNotFound)
 	}
 	if ref.Kind != branchArchive {
 		return false
 	}
 	classifier := proxy.NewClassifier(p)
 	if classifier.Classify(remote, path) == proxy.ClassDenied {
-		http.Error(w, "access denied", http.StatusForbidden)
-		return true
+		return fail(http.StatusForbidden, "access denied", proxy.ErrDenied)
 	}
 	commit, err := p.resolve(r.Context(), remote, ref)
 	var se *provider.UpstreamStatusError
 	switch {
 	case errors.Is(err, errNotFound):
-		http.Error(w, "branch not found", http.StatusNotFound)
-		return true
+		return fail(http.StatusNotFound, "branch not found", provider.ErrUpstreamNotFound)
 	case errors.As(err, &se) && (se.Status == http.StatusTooManyRequests || se.Status == http.StatusForbidden && !se.RetryAt.IsZero()):
 		secs := 60
 		if !se.RetryAt.IsZero() {
 			secs = max(1, int(time.Until(se.RetryAt).Seconds()+1))
 		}
 		w.Header().Set("Retry-After", strconv.Itoa(secs))
-		http.Error(w, "upstream rate limited", http.StatusServiceUnavailable)
-		return true
+		return fail(http.StatusServiceUnavailable, "upstream rate limited", err)
 	case err != nil:
-		http.Error(w, "bad gateway", http.StatusBadGateway)
-		return true
+		return fail(http.StatusBadGateway, "bad gateway", err)
 	}
 	target := ref.Owner + "/" + ref.Repo + "/archive/" + commit + ref.Ext
 	if classifier.Classify(remote, target) == proxy.ClassDenied {
-		http.Error(w, "access denied", http.StatusForbidden)
-		return true
+		return fail(http.StatusForbidden, "access denied", proxy.ErrDenied)
 	}
 	http.Redirect(w, r, strings.TrimRight(proxyBaseURL, "/")+provider.RemoteMountPath+remote.Name+"/"+target, http.StatusFound)
 	return true

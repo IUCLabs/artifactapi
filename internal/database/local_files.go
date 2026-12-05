@@ -19,8 +19,6 @@ type LocalFile struct {
 	FilePath    string    `json:"file_path"`
 	ContentHash string    `json:"content_hash"`
 	CreatedAt   time.Time `json:"created_at"`
-	// Remote holds the owning repo's package type and patterns; empty if the repo row is gone.
-	Remote models.Remote `json:"-"`
 }
 
 var ErrAlreadyExists = fmt.Errorf("file already exists")
@@ -56,6 +54,26 @@ func (db *DB) UpsertLocalFile(ctx context.Context, repoName, filePath, contentHa
 
 func (db *DB) GetLocalFile(ctx context.Context, repoName, filePath string) (*LocalFile, error) {
 	row := db.Pool.QueryRow(ctx, `
+		SELECT id, repo_name, file_path, content_hash, created_at
+		FROM local_files
+		WHERE repo_name = $1 AND file_path = $2
+	`, repoName, filePath)
+
+	var f LocalFile
+	if err := row.Scan(&f.ID, &f.RepoName, &f.FilePath, &f.ContentHash, &f.CreatedAt); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return &f, nil
+}
+
+// GetLocalFileWithRemote fetches a local file and its repo's settings in one
+// query; when the repo row is gone the remote carries only the repo name.
+func (db *DB) GetLocalFileWithRemote(ctx context.Context, repoName, filePath string) (*LocalFile, models.Remote, error) {
+	remote := models.Remote{Name: repoName}
+	row := db.Pool.QueryRow(ctx, `
 		SELECT f.id, f.repo_name, f.file_path, f.content_hash, f.created_at,
 			COALESCE(r.package_type, ''), r.patterns, r.blocklist, r.mutable_patterns, r.immutable_patterns
 		FROM local_files f
@@ -65,14 +83,13 @@ func (db *DB) GetLocalFile(ctx context.Context, repoName, filePath string) (*Loc
 
 	var f LocalFile
 	if err := row.Scan(&f.ID, &f.RepoName, &f.FilePath, &f.ContentHash, &f.CreatedAt,
-		&f.Remote.PackageType, &f.Remote.Patterns, &f.Remote.Blocklist, &f.Remote.MutablePatterns, &f.Remote.ImmutablePatterns); err != nil {
+		&remote.PackageType, &remote.Patterns, &remote.Blocklist, &remote.MutablePatterns, &remote.ImmutablePatterns); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
-			return nil, nil
+			return nil, remote, nil
 		}
-		return nil, err
+		return nil, remote, err
 	}
-	f.Remote.Name = f.RepoName
-	return &f, nil
+	return &f, remote, nil
 }
 
 func (db *DB) ListLocalFiles(ctx context.Context, repoName string, limit, offset int) ([]LocalFile, error) {

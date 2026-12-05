@@ -223,6 +223,7 @@ const (
 
 var (
 	errDenied      = &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+	ErrDenied      = errDenied
 	errCircuitOpen = &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
 
 	errPassthroughCircuitOpen = &ProxyError{Status: http.StatusBadGateway, Message: "upstream circuit open"}

@@ -363,8 +363,7 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 	sw := &servedWriter{ResponseWriter: w}
 	h.serveVirtual(sw, r, virt, path)
 	// A 200 virtual body is merged from every member, so no member's patterns apply.
-	prov, _ := provider.Get(virt.PackageType)
-	sw.observe(r, virt.Name, virt.PackageType, mutabilityFor(models.Remote{}, prov, path), metrics.SourceVirtual, provider.IsArtifact(prov, path))
+	sw.observePath(r, models.Remote{Name: virt.Name, PackageType: virt.PackageType}, metrics.SourceVirtual, path)
 }
 
 func (h *ProxyHandler) serveVirtual(w http.ResponseWriter, r *http.Request, virt *models.Virtual, path string) {
@@ -434,7 +433,7 @@ func (h *ProxyHandler) handleLocal(w http.ResponseWriter, r *http.Request) {
 	prov, _ := provider.Get(remote.PackageType)
 	sw := &servedWriter{ResponseWriter: w}
 	h.serveLocal(sw, r, remote, prov, path)
-	sw.observe(r, remote.Name, remote.PackageType, mutabilityFor(*remote, prov, path), metrics.SourceLocal, provider.IsArtifact(prov, path))
+	sw.observePath(r, *remote, metrics.SourceLocal, path)
 }
 
 func (h *ProxyHandler) serveLocal(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string) {

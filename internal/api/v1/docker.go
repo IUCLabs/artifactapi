@@ -19,7 +19,6 @@ import (
 
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/metrics"
-	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/storage"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -253,9 +252,7 @@ func (h *ProxyHandler) dockerLocalGet(w http.ResponseWriter, r *http.Request, re
 		dockerError(w, http.StatusNotFound, "NAME_UNKNOWN", "unrecognised registry path")
 		return
 	}
-	prov, _ := provider.Get(remote.PackageType)
-	path := chi.URLParam(r, "*")
-	sw.observe(r, remote.Name, remote.PackageType, mutabilityFor(*remote, prov, path), metrics.SourceLocal, provider.IsArtifact(prov, path))
+	sw.observePath(r, *remote, metrics.SourceLocal, chi.URLParam(r, "*"))
 }
 
 // dockerServeRef streams the blob backing a local_files path. isManifest

@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"github.com/prometheus/client_golang/prometheus"
@@ -96,6 +97,59 @@ func TestServedWriterObserve(t *testing.T) {
 	aborted.observe(get, repo, models.PackageGeneric, "immutable", metrics.SourceVirtual, true)
 	if got := sizeCount(t, models.PackageGeneric, "immutable", "virtual"); got != before {
 		t.Errorf("aborted write observed a size (%d -> %d)", before, got)
+	}
+}
+
+const countingType models.PackageType = "served-counting"
+
+type countingProvider struct {
+	provider.Provider
+	calls atomic.Int64
+}
+
+func (p *countingProvider) Type() models.PackageType { return countingType }
+
+func (p *countingProvider) Classify(string) provider.Mutability {
+	p.calls.Add(1)
+	return provider.Immutable
+}
+
+var counting = &countingProvider{}
+
+func init() { provider.Register(counting) }
+
+func TestServedWriterObservePathClassifiesOnlyCounted(t *testing.T) {
+	repo := models.Remote{Name: "served-path", PackageType: countingType, MutablePatterns: []string{`\.json$`}}
+	get := httptest.NewRequest(http.MethodGet, "/", nil)
+	start := counting.calls.Load()
+
+	head := &servedWriter{ResponseWriter: httptest.NewRecorder()}
+	_, _ = head.Write([]byte("ignored"))
+	head.observePath(httptest.NewRequest(http.MethodHead, "/", nil), repo, metrics.SourceLocal, "a.bin")
+
+	missing := &servedWriter{ResponseWriter: httptest.NewRecorder()}
+	http.NotFound(missing, get)
+	missing.observePath(get, repo, metrics.SourceLocal, "a.bin")
+
+	if got := counting.calls.Load() - start; got != 0 {
+		t.Errorf("HEAD and 404 classified %d times, want 0", got)
+	}
+
+	ok := &servedWriter{ResponseWriter: httptest.NewRecorder()}
+	_, _ = ok.Write([]byte("bytes"))
+	ok.observePath(get, repo, metrics.SourceLocal, "a.bin")
+	if got := counting.calls.Load() - start; got == 0 {
+		t.Error("200 GET was not classified")
+	}
+	if got := servedBytes(repo.Name, countingType, "immutable", "local"); got != 5 {
+		t.Errorf("immutable served = %v, want 5", got)
+	}
+
+	meta := &servedWriter{ResponseWriter: httptest.NewRecorder()}
+	_, _ = meta.Write([]byte("{}"))
+	meta.observePath(get, repo, metrics.SourceLocal, "a.json")
+	if got := servedBytes(repo.Name, countingType, "mutable", "local"); got != 2 {
+		t.Errorf("pattern-mutable served = %v, want 2", got)
 	}
 }
 

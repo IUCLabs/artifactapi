@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/proxy"
@@ -58,6 +59,12 @@ func (h *ProbeHandler) probe(w http.ResponseWriter, r *http.Request) {
 	}
 
 	remote, err := h.db.GetRemote(r.Context(), req.Remote)
+	if err != nil && !apierr.NotFound(err) {
+		if apierr.Unavailable(w, r, "remote", req.Remote, err) {
+			writeJSON(w, http.StatusOK, probeResponse{Status: http.StatusServiceUnavailable, Error: apierr.UnavailableMsg})
+		}
+		return
+	}
 	if err != nil {
 		writeJSON(w, http.StatusOK, probeResponse{
 			Status: 404,

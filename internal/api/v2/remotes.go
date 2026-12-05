@@ -10,6 +10,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/proxy"
@@ -64,7 +65,7 @@ func (h *RemotesHandler) get(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	remote, err := h.db.GetRemote(r.Context(), name)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("remote %q not found", name), http.StatusNotFound)
+		apierr.Lookup(w, r, "remote", name, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, remote)
@@ -137,9 +138,14 @@ func (h *RemotesHandler) create(w http.ResponseWriter, r *http.Request) {
 func (h *RemotesHandler) update(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	// Capture the current backend before the update so we can tell whether the
-	// remote's base_url (its upstream) changed. A read failure just means we
-	// skip the freshness flush; it must not block the update.
+	// remote's base_url (its upstream) changed.
 	existing, err := h.db.GetRemote(r.Context(), name)
+	if err != nil && !apierr.NotFound(err) {
+		if apierr.Unavailable(w, r, "remote", name, err) {
+			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		}
+		return
+	}
 	oldKnown := err == nil
 	var remote models.Remote
 	if oldKnown {

@@ -14,8 +14,8 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
-	"github.com/jackc/pgx/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/api/requrl"
 	v2 "github.com/IUCLabs/artifactapi/internal/api/v2"
 	"github.com/IUCLabs/artifactapi/internal/database"
@@ -91,13 +91,7 @@ func (h *ProxyHandler) remoteFor(w http.ResponseWriter, r *http.Request) (*model
 	remoteName := chi.URLParam(r, "remoteName")
 	remote, err := h.db.GetRemote(r.Context(), remoteName)
 	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) && goproxy.ParseSumDB(chi.URLParam(r, "*")) != goproxy.SumDBNone {
-			// A 404 here would make the go command silently bypass the proxy for sum.golang.org.
-			slog.Error("sumdb remote lookup failed", "remote", remoteName, "error", err)
-			http.Error(w, "bad gateway", http.StatusBadGateway)
-			return nil, nil, false
-		}
-		http.Error(w, fmt.Sprintf("remote %q not found", remoteName), http.StatusNotFound)
+		apierr.Lookup(w, r, "remote", remoteName, err)
 		return nil, nil, false
 	}
 	prov, err := provider.Get(remote.PackageType)
@@ -346,13 +340,7 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 
 	virt, err := h.db.GetVirtual(r.Context(), virtualName)
 	if err != nil {
-		if !errors.Is(err, pgx.ErrNoRows) && goproxy.ParseSumDB(path) != goproxy.SumDBNone {
-			// A 404 here would make the go command silently bypass the proxy for sum.golang.org.
-			slog.Error("sumdb virtual lookup failed", "virtual", virtualName, "error", err)
-			http.Error(w, "bad gateway", http.StatusBadGateway)
-			return
-		}
-		http.Error(w, fmt.Sprintf("virtual %q not found", virtualName), http.StatusNotFound)
+		apierr.Lookup(w, r, "virtual", virtualName, err)
 		return
 	}
 	if virt.PackageType == models.PackageGoProxy && goproxy.ParseSumDB(path) != goproxy.SumDBNone {
@@ -427,7 +415,7 @@ func (h *ProxyHandler) handleLocal(w http.ResponseWriter, r *http.Request) {
 
 	remote, err := h.db.GetRemote(r.Context(), localName)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("local %q not found", localName), http.StatusNotFound)
+		apierr.Lookup(w, r, "local", localName, err)
 		return
 	}
 	prov, _ := provider.Get(remote.PackageType)

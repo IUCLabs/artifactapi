@@ -17,6 +17,7 @@ import (
 	"github.com/go-chi/chi/v5"
 	"github.com/google/uuid"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/storage"
@@ -124,12 +125,19 @@ func parseDockerPath(rest string) (dockerReq, bool) {
 func isDigest(ref string) bool { return strings.HasPrefix(ref, "sha256:") }
 
 // localDockerRemote returns the repo if name is a local docker repository.
-func (h *ProxyHandler) localDockerRemote(r *http.Request, name string) (*models.Remote, bool) {
+// ok is false once a lookup failure has been answered.
+func (h *ProxyHandler) localDockerRemote(w http.ResponseWriter, r *http.Request, name string) (remote *models.Remote, local, ok bool) {
 	remote, err := h.db.GetRemote(r.Context(), name)
-	if err != nil {
-		return nil, false
+	if apierr.NotFound(err) {
+		return nil, false, true
 	}
-	return remote, remote.RepoType == models.RepoTypeLocal && remote.PackageType == models.PackageDocker
+	if err != nil {
+		if apierr.Unavailable(w, r, "remote", name, err) {
+			dockerError(w, http.StatusServiceUnavailable, "UNAVAILABLE", apierr.UnavailableMsg)
+		}
+		return nil, false, false
+	}
+	return remote, remote.RepoType == models.RepoTypeLocal && remote.PackageType == models.PackageDocker, true
 }
 
 func dockerError(w http.ResponseWriter, status int, code, msg string) {
@@ -143,7 +151,11 @@ func dockerError(w http.ResponseWriter, status int, code, msg string) {
 // repos and falls through to the upstream proxy for everything else.
 func (h *ProxyHandler) dockerGet(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "remoteName")
-	if remote, ok := h.localDockerRemote(r, name); ok {
+	remote, local, ok := h.localDockerRemote(w, r, name)
+	if !ok {
+		return
+	}
+	if local {
 		h.dockerLocalGet(w, r, remote, false)
 		return
 	}
@@ -152,7 +164,11 @@ func (h *ProxyHandler) dockerGet(w http.ResponseWriter, r *http.Request) {
 
 func (h *ProxyHandler) dockerHead(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "remoteName")
-	if remote, ok := h.localDockerRemote(r, name); ok {
+	remote, local, ok := h.localDockerRemote(w, r, name)
+	if !ok {
+		return
+	}
+	if local {
 		h.dockerLocalGet(w, r, remote, true)
 		return
 	}
@@ -161,8 +177,11 @@ func (h *ProxyHandler) dockerHead(w http.ResponseWriter, r *http.Request) {
 
 func (h *ProxyHandler) dockerPost(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "remoteName")
-	remote, ok := h.localDockerRemote(r, name)
+	remote, local, ok := h.localDockerRemote(w, r, name)
 	if !ok {
+		return
+	}
+	if !local {
 		dockerError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "push is only supported for local docker repositories")
 		return
 	}
@@ -171,8 +190,11 @@ func (h *ProxyHandler) dockerPost(w http.ResponseWriter, r *http.Request) {
 
 func (h *ProxyHandler) dockerPatch(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "remoteName")
-	remote, ok := h.localDockerRemote(r, name)
+	remote, local, ok := h.localDockerRemote(w, r, name)
 	if !ok {
+		return
+	}
+	if !local {
 		dockerError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "push is only supported for local docker repositories")
 		return
 	}
@@ -181,8 +203,11 @@ func (h *ProxyHandler) dockerPatch(w http.ResponseWriter, r *http.Request) {
 
 func (h *ProxyHandler) dockerPut(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "remoteName")
-	remote, ok := h.localDockerRemote(r, name)
+	remote, local, ok := h.localDockerRemote(w, r, name)
 	if !ok {
+		return
+	}
+	if !local {
 		dockerError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "push is only supported for local docker repositories")
 		return
 	}
@@ -203,8 +228,11 @@ func (h *ProxyHandler) dockerPut(w http.ResponseWriter, r *http.Request) {
 
 func (h *ProxyHandler) dockerDelete(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "remoteName")
-	remote, ok := h.localDockerRemote(r, name)
+	remote, local, ok := h.localDockerRemote(w, r, name)
 	if !ok {
+		return
+	}
+	if !local {
 		dockerError(w, http.StatusMethodNotAllowed, "UNSUPPORTED", "delete is only supported for local docker repositories")
 		return
 	}

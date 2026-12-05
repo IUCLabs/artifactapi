@@ -64,11 +64,11 @@ func TestRemotesErrorPaths(t *testing.T) {
 	if c := do(t, h, "POST", "/", `{"name":"x","package_type":"generic","repo_type":"remote","base_url":"https://x"}`); c != 500 {
 		t.Errorf("create with dead db = %d, want 500", c)
 	}
-	if c := do(t, h, "PUT", "/x", `{"package_type":"generic","base_url":"https://x"}`); c != 500 {
-		t.Errorf("update with dead db = %d, want 500", c)
+	if c := do(t, h, "PUT", "/x", `{"package_type":"generic","base_url":"https://x"}`); c != 503 {
+		t.Errorf("update with dead db = %d, want 503", c)
 	}
-	if c := do(t, h, "GET", "/x", ""); c != 404 {
-		t.Errorf("get missing = %d, want 404", c)
+	if c := do(t, h, "GET", "/x", ""); c != 503 {
+		t.Errorf("get with dead db = %d, want 503", c)
 	}
 	if c := do(t, h, "DELETE", "/x", ""); c != 500 {
 		t.Errorf("delete with dead db = %d, want 500", c)
@@ -84,8 +84,8 @@ func TestVirtualsErrorPaths(t *testing.T) {
 	if c := do(t, h, "GET", "/", ""); c != 500 {
 		t.Errorf("list = %d, want 500", c)
 	}
-	if c := do(t, h, "GET", "/x", ""); c != 404 {
-		t.Errorf("get missing = %d, want 404", c)
+	if c := do(t, h, "GET", "/x", ""); c != 503 {
+		t.Errorf("get with dead db = %d, want 503", c)
 	}
 	if c := do(t, h, "POST", "/", `{"name":"v","package_type":"helm","members":["a"]}`); c != 500 {
 		t.Errorf("create = %d, want 500", c)
@@ -109,9 +109,8 @@ func TestStatsErrorPaths(t *testing.T) {
 
 func TestLocalErrorPaths(t *testing.T) {
 	h := NewLocalHandler(closedDB(t), nil).Routes()
-	// GetRemote fails on the closed db -> not found.
-	if c := do(t, h, "PUT", "/x/files/a.bin", "data"); c != 404 {
-		t.Errorf("upload unknown repo = %d, want 404", c)
+	if c := do(t, h, "PUT", "/x/files/a.bin", "data"); c != 503 {
+		t.Errorf("upload with dead db = %d, want 503", c)
 	}
 	// download / remove hit the db and 500.
 	if c := do(t, h, "GET", "/x/files/a.bin", ""); c != 500 {

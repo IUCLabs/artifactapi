@@ -19,6 +19,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/api/requrl"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/storage"
@@ -38,12 +39,19 @@ var (
 	npmMaxPublishBytes int64 = 256 << 20
 )
 
-func (h *ProxyHandler) localNPMRemote(r *http.Request, name string) (*models.Remote, bool) {
+func (h *ProxyHandler) localNPMRemote(w http.ResponseWriter, r *http.Request, name string) (*models.Remote, bool) {
 	remote, err := h.db.GetRemote(r.Context(), name)
-	if err != nil {
+	switch {
+	case err != nil && !apierr.NotFound(err):
+		if apierr.Unavailable(w, r, "local", name, err) {
+			npmError(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		}
+		return nil, false
+	case err != nil || remote.RepoType != models.RepoTypeLocal || remote.PackageType != models.PackageNPM:
+		npmError(w, http.StatusMethodNotAllowed, "publish is only supported on local npm repositories")
 		return nil, false
 	}
-	return remote, remote.RepoType == models.RepoTypeLocal && remote.PackageType == models.PackageNPM
+	return remote, true
 }
 
 // npmPackageName returns the package a packument/publish path addresses, or ""
@@ -153,9 +161,8 @@ func npmError(w http.ResponseWriter, status int, msg string) {
 }
 
 func (h *ProxyHandler) handleLocalPut(w http.ResponseWriter, r *http.Request) {
-	remote, ok := h.localNPMRemote(r, chi.URLParam(r, "localName"))
+	remote, ok := h.localNPMRemote(w, r, chi.URLParam(r, "localName"))
 	if !ok {
-		npmError(w, http.StatusMethodNotAllowed, "publish is only supported on local npm repositories")
 		return
 	}
 	pkg := npmPackageName(chi.URLParam(r, "*"))

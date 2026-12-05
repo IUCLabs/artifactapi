@@ -1,13 +1,11 @@
 package v1
 
 import (
-	"errors"
 	"io"
 	"log/slog"
 	"net/http"
 
-	"github.com/jackc/pgx/v5"
-
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
 	"github.com/IUCLabs/artifactapi/internal/proxy"
@@ -74,10 +72,10 @@ func (h *ProxyHandler) serveVirtualGoSumDB(w http.ResponseWriter, r *http.Reques
 	}
 	for _, name := range virt.Members {
 		m, err := h.db.GetRemote(r.Context(), name)
-		if err != nil && !errors.Is(err, pgx.ErrNoRows) {
-			// A 404 here would make the go command silently bypass the proxy for sum.golang.org.
-			slog.Error("virtual sumdb member lookup failed", "virtual", virt.Name, "member", name, "error", err)
-			http.Error(w, "bad gateway", http.StatusBadGateway)
+		if err != nil && !apierr.NotFound(err) {
+			if apierr.Unavailable(w, r, "remote", name, err) {
+				http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+			}
 			return true
 		}
 		if err == nil && m.RepoType == models.RepoTypeRemote && m.PackageType == models.PackageGoProxy {

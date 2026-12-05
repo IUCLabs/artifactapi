@@ -13,6 +13,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/api/requrl"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	tfprov "github.com/IUCLabs/artifactapi/internal/provider/terraform"
@@ -84,6 +85,9 @@ type providerFile struct {
 // is matched by type across whatever in-repo folder it was uploaded under.
 func (h *Handler) resolve(r *http.Request, namespace, typeName string) ([]providerFile, error) {
 	remote, err := h.db.GetRemote(r.Context(), namespace)
+	if err != nil && !apierr.NotFound(err) {
+		return nil, err
+	}
 	if err != nil || remote.PackageType != models.PackageTerraform {
 		return nil, nil
 	}
@@ -120,7 +124,9 @@ func (h *Handler) versions(w http.ResponseWriter, r *http.Request) {
 
 	files, err := h.resolve(r, namespace, typeName)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if apierr.Unavailable(w, r, "terraform", namespace, err) {
+			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		}
 		return
 	}
 	if len(files) == 0 {
@@ -177,7 +183,9 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request) {
 
 	files, err := h.resolve(r, namespace, typeName)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if apierr.Unavailable(w, r, "terraform", namespace, err) {
+			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		}
 		return
 	}
 
@@ -266,7 +274,9 @@ func (h *Handler) buildSums(w http.ResponseWriter, r *http.Request) ([]byte, boo
 
 	files, err := h.resolve(r, namespace, typeName)
 	if err != nil {
-		http.Error(w, err.Error(), http.StatusInternalServerError)
+		if apierr.Unavailable(w, r, "terraform", namespace, err) {
+			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		}
 		return nil, false
 	}
 

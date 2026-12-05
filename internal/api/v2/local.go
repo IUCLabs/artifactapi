@@ -11,6 +11,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
@@ -52,7 +53,7 @@ func (h *LocalHandler) upload(w http.ResponseWriter, r *http.Request) {
 
 	remote, err := h.db.GetRemote(r.Context(), repoName)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("remote %q not found", repoName), http.StatusNotFound)
+		apierr.Lookup(w, r, "remote", repoName, err)
 		return
 	}
 	if remote.RepoType != models.RepoTypeLocal {

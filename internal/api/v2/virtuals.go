@@ -2,11 +2,11 @@ package v2
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
@@ -43,7 +43,7 @@ func (h *VirtualsHandler) get(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	virt, err := h.db.GetVirtual(r.Context(), name)
 	if err != nil {
-		http.Error(w, fmt.Sprintf("virtual %q not found", name), http.StatusNotFound)
+		apierr.Lookup(w, r, "virtual", name, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, virt)

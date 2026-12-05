@@ -295,6 +295,9 @@ func TestLocalFiles(t *testing.T) {
 	if err != nil || f == nil {
 		t.Fatalf("get local file: %v %v", f, err)
 	}
+	if f.Remote.Name != "r-local" || f.Remote.PackageType != models.PackageGeneric {
+		t.Errorf("local file remote = %q/%q, want r-local/generic", f.Remote.Name, f.Remote.PackageType)
+	}
 	if files, err := testDB.ListLocalFiles(ctx(), "r-local", 10, 0); err != nil || len(files) != 1 {
 		t.Fatalf("list: %v %v", len(files), err)
 	}

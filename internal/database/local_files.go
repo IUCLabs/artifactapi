@@ -19,6 +19,8 @@ type LocalFile struct {
 	FilePath    string    `json:"file_path"`
 	ContentHash string    `json:"content_hash"`
 	CreatedAt   time.Time `json:"created_at"`
+	// Remote holds the owning repo's package type and patterns; empty if the repo row is gone.
+	Remote models.Remote `json:"-"`
 }
 
 var ErrAlreadyExists = fmt.Errorf("file already exists")
@@ -54,18 +56,22 @@ func (db *DB) UpsertLocalFile(ctx context.Context, repoName, filePath, contentHa
 
 func (db *DB) GetLocalFile(ctx context.Context, repoName, filePath string) (*LocalFile, error) {
 	row := db.Pool.QueryRow(ctx, `
-		SELECT id, repo_name, file_path, content_hash, created_at
-		FROM local_files
-		WHERE repo_name = $1 AND file_path = $2
+		SELECT f.id, f.repo_name, f.file_path, f.content_hash, f.created_at,
+			COALESCE(r.package_type, ''), r.patterns, r.blocklist, r.mutable_patterns, r.immutable_patterns
+		FROM local_files f
+		LEFT JOIN remotes r ON r.name = f.repo_name
+		WHERE f.repo_name = $1 AND f.file_path = $2
 	`, repoName, filePath)
 
 	var f LocalFile
-	if err := row.Scan(&f.ID, &f.RepoName, &f.FilePath, &f.ContentHash, &f.CreatedAt); err != nil {
+	if err := row.Scan(&f.ID, &f.RepoName, &f.FilePath, &f.ContentHash, &f.CreatedAt,
+		&f.Remote.PackageType, &f.Remote.Patterns, &f.Remote.Blocklist, &f.Remote.MutablePatterns, &f.Remote.ImmutablePatterns); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil, nil
 		}
 		return nil, err
 	}
+	f.Remote.Name = f.RepoName
 	return &f, nil
 }
 

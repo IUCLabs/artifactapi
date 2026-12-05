@@ -6,6 +6,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -30,7 +31,13 @@ type clientKey struct {
 var (
 	clientCacheMu sync.Mutex
 	clientCache   = map[clientKey]*http.Client{}
+	remoteClients sync.Map
 )
+
+type remoteClient struct {
+	key    clientKey
+	client *http.Client
+}
 
 // upstreamClientFor returns an HTTP client configured with the given timeouts,
 // reusing a cached client (and its connection pool) for identical timeout sets.
@@ -73,11 +80,36 @@ func upstreamClientFor(dial, tls, respHeader time.Duration) *http.Client {
 }
 
 // clientForRemote returns the upstream client for a remote, applying its
-// per-remote timeout overrides (in seconds) on top of the defaults.
+// per-remote timeout overrides (in seconds) on top of the defaults. Its
+// transport records upstream metrics under the remote's name. A remote has one
+// cached client, replaced when its timeouts change.
 func clientForRemote(remote models.Remote) *http.Client {
-	return upstreamClientFor(
-		time.Duration(remote.UpstreamDialTimeout)*time.Second,
-		time.Duration(remote.UpstreamTLSTimeout)*time.Second,
-		time.Duration(remote.UpstreamResponseHeaderTimeout)*time.Second,
-	)
+	key := clientKey{
+		dial:       time.Duration(remote.UpstreamDialTimeout) * time.Second,
+		tls:        time.Duration(remote.UpstreamTLSTimeout) * time.Second,
+		respHeader: time.Duration(remote.UpstreamResponseHeaderTimeout) * time.Second,
+	}
+	cur, ok := remoteClients.Load(remote.Name)
+	if ok && cur.(*remoteClient).key == key {
+		return cur.(*remoteClient).client
+	}
+	base := upstreamClientFor(key.dial, key.tls, key.respHeader)
+	next := &remoteClient{key: key, client: &http.Client{Transport: &metrics.Transport{Base: base.Transport, Remote: remote.Name}}}
+	remoteClients.Store(remote.Name, next)
+	return next.client
+}
+
+// PruneRemoteClients drops the cached clients of remotes not in keep.
+func PruneRemoteClients(keep map[string]bool) {
+	remoteClients.Range(func(k, _ any) bool {
+		if !keep[k.(string)] {
+			remoteClients.Delete(k)
+		}
+		return true
+	})
+}
+
+// ForgetRemoteClients drops the cached client of remote name.
+func ForgetRemoteClients(name string) {
+	remoteClients.Delete(name)
 }

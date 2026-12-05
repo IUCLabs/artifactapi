@@ -60,6 +60,10 @@ func (p *Provider) Classify(path string) provider.Mutability {
 	return provider.Immutable
 }
 
+func (p *Provider) IsArtifact(path string) bool {
+	return strings.HasSuffix(path, ".zip")
+}
+
 func (p *Provider) ContentType(path string) string {
 	lower := strings.ToLower(path)
 	if strings.HasSuffix(lower, ".zip") {

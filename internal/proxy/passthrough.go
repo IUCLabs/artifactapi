@@ -23,7 +23,7 @@ type PassthroughResult struct {
 // other status leaves it untouched.
 func (e *Engine) Passthrough(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*PassthroughResult, error) {
 	if e.circuit.IsOpen(ctx, remote.BreakerName()) {
-		return nil, &ProxyError{Status: http.StatusBadGateway, Message: "upstream circuit open"}
+		return nil, errPassthroughCircuitOpen
 	}
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, prov.UpstreamURL(remote, path), nil)
 	if err != nil {

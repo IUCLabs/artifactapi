@@ -16,6 +16,6 @@ FROM gcr.io/distroless/static-debian12:nonroot
 
 COPY --from=builder /build/artifactapi /usr/local/bin/artifactapi
 
-EXPOSE 8000
+EXPOSE 8000 9090
 
 ENTRYPOINT ["artifactapi"]

@@ -92,6 +92,7 @@ func TestMain(m *testing.M) {
 	os.Setenv("MINIO_BUCKET", "artifacts-test")
 	os.Setenv("MINIO_SECURE", "false")
 	os.Setenv("LISTEN_ADDR", ":0")
+	os.Setenv("METRICS_ADDR", "127.0.0.1:0")
 
 	cfg, err := config.Load()
 	if err != nil {

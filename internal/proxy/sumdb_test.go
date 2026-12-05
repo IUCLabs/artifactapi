@@ -68,8 +68,12 @@ func TestPassthroughOpensBreakerOnNetworkErrors(t *testing.T) {
 		}
 	}
 	var pe *ProxyError
-	if err := passthrough(r); !errors.As(err, &pe) || pe.Status != http.StatusBadGateway {
+	err := passthrough(r)
+	if !errors.As(err, &pe) || pe.Status != http.StatusBadGateway {
 		t.Fatalf("passthrough with open breaker = %v, want 502", err)
+	}
+	if got := failureOutcome(context.Background(), err); got != cacheCircuitOpen {
+		t.Errorf("open breaker outcome = %q, want %q", got, cacheCircuitOpen)
 	}
 	if n, _ := testCache.GetCircuitFailures(context.Background(), r.Name); n != 0 {
 		t.Errorf("module breaker failures = %d, want 0", n)

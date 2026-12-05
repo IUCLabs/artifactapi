@@ -12,6 +12,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -108,7 +109,7 @@ func (a *Apps) refresh(ctx context.Context, name string) (Credential, error) {
 		updatedAt, err := a.store.GitHubAppUpdatedAt(ctx, name)
 		switch {
 		case errors.Is(err, models.ErrGitHubAppNotFound):
-			a.forget(name)
+			a.drop(name)
 			return nil, fmt.Errorf("github app %q: %w", name, err)
 		case err != nil:
 			return serveStale("revalidation", err), nil
@@ -119,7 +120,7 @@ func (a *Apps) refresh(ctx context.Context, name string) (Credential, error) {
 
 	app, err := a.store.GetGitHubApp(ctx, name)
 	if errors.Is(err, models.ErrGitHubAppNotFound) {
-		a.forget(name)
+		a.drop(name)
 		return nil, fmt.Errorf("github app %q: %w", name, err)
 	}
 	if err != nil {
@@ -151,8 +152,10 @@ func (a *Apps) build(app *models.GitHubApp) (*appCredential, error) {
 	if err != nil {
 		return nil, err
 	}
-	return newAppCredentialFromKey(strconv.FormatInt(app.AppID, 10), strconv.FormatInt(app.InstallationID, 10),
-		key, apiBase, a.client), nil
+	c := newAppCredentialFromKey(strconv.FormatInt(app.AppID, 10), strconv.FormatInt(app.InstallationID, 10),
+		key, apiBase, a.client)
+	c.name = app.Name
+	return c, nil
 }
 
 // Prime seeds the cache with already-decrypted apps (as loaded at startup).
@@ -193,6 +196,12 @@ func (a *Apps) forget(name string) {
 	a.mu.Unlock()
 }
 
+// drop forgets an app that no longer exists, along with its metric series.
+func (a *Apps) drop(name string) {
+	a.forget(name)
+	metrics.ForgetGitHubApp(name)
+}
+
 var (
 	appsMu sync.RWMutex
 	apps   *Apps
@@ -229,6 +238,20 @@ func AppToken(ctx context.Context, reg *Apps, name string) (string, error) {
 	return c.Token(ctx)
 }
 
+// CredentialLabel names, for metrics, the credential RemoteToken picks for
+// remote: "app/<name>", "basic", "server" or "anonymous".
+func CredentialLabel(remote models.Remote, server Credential) string {
+	switch {
+	case remote.GitHubApp != "":
+		return "app/" + remote.GitHubApp
+	case remote.Password != "", remote.Username != "":
+		return "basic"
+	case server != nil:
+		return "server"
+	}
+	return "anonymous"
+}
+
 // RemoteToken resolves the bearer token for a remote's GitHub requests:
 // github_app, then the remote's password, then its username, then server,
 // else anonymous ("").
@@ -244,4 +267,17 @@ func RemoteToken(ctx context.Context, reg *Apps, remote models.Remote, server Cr
 		return server.Token(ctx)
 	}
 	return "", nil
+}
+
+// Do sends a GitHub request for remote, recording the round trip as an upstream
+// request and the rate limit seen under its credential label. A remote's own
+// basic credential is not recorded: one series cannot tell those remotes apart.
+func Do(client httpDoer, req *http.Request, remote models.Remote, server Credential) (*http.Response, error) {
+	start := time.Now()
+	resp, err := client.Do(req)
+	metrics.ObserveUpstream(remote.Name, start, resp, err)
+	if label := CredentialLabel(remote, server); err == nil && label != "basic" {
+		metrics.ObserveGitHubRateLimit(label, resp.Header)
+	}
+	return resp, err
 }

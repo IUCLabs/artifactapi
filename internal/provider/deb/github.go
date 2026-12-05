@@ -477,7 +477,7 @@ func (p *GitHubProvider) fetchReleases(ctx context.Context, remote models.Remote
 		if err := p.limiterWait(ctx); err != nil {
 			return nil, "", false, err
 		}
-		resp, err := p.client.Do(req)
+		resp, err := githubauth.Do(p.client, req, remote, p.serverCredential())
 		if err != nil {
 			return nil, "", false, err
 		}
@@ -647,7 +647,7 @@ func (p *GitHubProvider) rangeGet(ctx context.Context, remote models.Remote, dow
 	if err := p.limiterWait(ctx); err != nil {
 		return nil, false, err
 	}
-	resp, err := p.client.Do(req)
+	resp, err := githubauth.Do(p.client, req, remote, p.serverCredential())
 	if err != nil {
 		return nil, false, err
 	}
@@ -673,7 +673,7 @@ func (p *GitHubProvider) computeSHA256(ctx context.Context, remote models.Remote
 	if err := p.limiterWait(ctx); err != nil {
 		return "", err
 	}
-	resp, err := p.client.Do(req)
+	resp, err := githubauth.Do(p.client, req, remote, p.serverCredential())
 	if err != nil {
 		return "", err
 	}

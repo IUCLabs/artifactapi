@@ -7,6 +7,7 @@ import (
 	"log/slog"
 	"net"
 	"net/http"
+	"sync"
 	"time"
 
 	"github.com/go-chi/chi/v5"
@@ -23,6 +24,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/gc"
 	"github.com/IUCLabs/artifactapi/internal/githubauth"
 	"github.com/IUCLabs/artifactapi/internal/keycrypt"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	_ "github.com/IUCLabs/artifactapi/internal/provider/all"
 	"github.com/IUCLabs/artifactapi/internal/provider/alpine"
 	"github.com/IUCLabs/artifactapi/internal/provider/deb"
@@ -188,6 +190,7 @@ func (s *Server) routes() chi.Router {
 	r := chi.NewRouter()
 
 	r.Use(middleware.RequestID)
+	r.Use(metrics.Middleware)
 	// The ingress appends the peer it saw to X-Forwarded-For; entries left of it are client-supplied.
 	r.Use(middleware.ClientIPFromXFFTrustedProxies(1))
 	r.Use(NewStructuredLogger())
@@ -300,11 +303,14 @@ func (s *Server) newHTTPServer() *http.Server {
 }
 
 func (s *Server) Run(ctx context.Context) error {
-	go s.gc.Run(ctx)
-	go s.syncer.Run(ctx)
-	go s.debSyncer.Run(ctx)
-	go s.alpineSyncer.Run(ctx)
-	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
+	ctx, cancel := context.WithCancel(ctx)
+	wait, err := s.startBackground(ctx)
+	if err != nil {
+		cancel()
+		return err
+	}
+	defer wait()
+	defer cancel()
 
 	httpServer := s.newHTTPServer()
 
@@ -324,11 +330,14 @@ func (s *Server) Run(ctx context.Context) error {
 }
 
 func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
-	go s.gc.Run(ctx)
-	go s.syncer.Run(ctx)
-	go s.debSyncer.Run(ctx)
-	go s.alpineSyncer.Run(ctx)
-	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
+	ctx, cancel := context.WithCancel(ctx)
+	wait, err := s.startBackground(ctx)
+	if err != nil {
+		cancel()
+		return err
+	}
+	defer wait()
+	defer cancel()
 
 	httpServer := s.newHTTPServer()
 
@@ -344,6 +353,109 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 		return err
 	}
 	return nil
+}
+
+// startBackground starts the metrics listener and background loops; the
+// returned func waits for the metrics server and refresh loop to stop.
+func (s *Server) startBackground(ctx context.Context) (func(), error) {
+	if err := metrics.RegisterPool(s.db.Pool.Stat); err != nil {
+		return nil, fmt.Errorf("db pool collector: %w", err)
+	}
+	var wg sync.WaitGroup
+	if s.cfg.MetricsAddr != "" {
+		ln, err := net.Listen("tcp", s.cfg.MetricsAddr)
+		if err != nil {
+			return nil, fmt.Errorf("metrics listener: %w", err)
+		}
+		slog.Info("starting metrics server", "addr", ln.Addr().String())
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if err := metrics.Serve(ctx, ln); err != nil {
+				slog.Error("metrics server failed", "error", err)
+			}
+		}()
+	}
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		metrics.RunRefresh(ctx, metricsRefreshInterval, s.refreshMetrics)
+	}()
+	go s.gc.Run(ctx)
+	go s.syncer.Run(ctx)
+	go s.debSyncer.Run(ctx)
+	go s.alpineSyncer.Run(ctx)
+	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
+	return wg.Wait, nil
+}
+
+const metricsRefreshInterval = 5 * time.Minute
+
+// refreshMetrics reloads per-remote storage gauges and drops series and
+// upstream clients of remotes, and series of GitHub Apps, that are no longer
+// configured.
+func (s *Server) refreshMetrics(ctx context.Context) error {
+	known := metrics.KnownRemotes()
+	knownApps := metrics.KnownGitHubApps()
+	remotes, err := s.db.ListRemotes(ctx)
+	if err != nil {
+		return err
+	}
+	virtuals, err := s.db.ListVirtuals(ctx)
+	if err != nil {
+		return err
+	}
+	configured := make(map[string]bool, len(remotes)+len(virtuals))
+	for _, r := range remotes {
+		configured[r.Name] = true
+	}
+	proxy.PruneRemoteClients(configured)
+	for _, v := range virtuals {
+		configured[v.Name] = true
+	}
+	for _, name := range known {
+		if !configured[name] {
+			metrics.ForgetRemote(name)
+		}
+	}
+	if err := s.forgetDeletedApps(ctx, knownApps); err != nil {
+		return err
+	}
+	rows, err := s.remoteStorage(ctx)
+	if err != nil {
+		return err
+	}
+	metrics.SetStorage(rows)
+	return nil
+}
+
+func (s *Server) forgetDeletedApps(ctx context.Context, known []string) error {
+	apps, err := s.db.ListGitHubApps(ctx)
+	if err != nil {
+		return err
+	}
+	stored := make(map[string]bool, len(apps))
+	for _, a := range apps {
+		stored[a.Name] = true
+	}
+	for _, name := range known {
+		if !stored[name] {
+			metrics.ForgetGitHubApp(name)
+		}
+	}
+	return nil
+}
+
+func (s *Server) remoteStorage(ctx context.Context) ([]metrics.RemoteStorage, error) {
+	rows, err := s.db.GetRemoteStorage(ctx)
+	if err != nil {
+		return nil, err
+	}
+	out := make([]metrics.RemoteStorage, len(rows))
+	for i, r := range rows {
+		out[i] = metrics.RemoteStorage{Remote: r.Name, Objects: r.ObjectCount, Bytes: r.TotalBytes}
+	}
+	return out, nil
 }
 
 func vaultHealthOptions(cfg *config.Config) keycrypt.HealthOptions {

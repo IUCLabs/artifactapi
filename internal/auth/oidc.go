@@ -13,6 +13,8 @@ import (
 	"time"
 
 	"github.com/coreos/go-oidc/v3/oidc"
+
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 )
 
 // BearerOIDC verifies `Authorization: Bearer <jwt>` against an OIDC issuer's
@@ -31,7 +33,30 @@ type BearerOIDC struct {
 	failedAt time.Time
 }
 
-var errIssuerUnavailable = errors.New("oidc issuer unavailable")
+var (
+	errIssuerUnavailable = errors.New("oidc issuer unavailable")
+	errAudience          = errors.New("audience not allowed")
+	errNoSub             = errors.New("token has no sub claim")
+	errMissing           = errors.New("missing token")
+)
+
+// observe counts a verification outcome under a bounded reason.
+func observe(err error) {
+	switch {
+	case err == nil:
+		metrics.AuthAccepted.Inc()
+	case errors.Is(err, errMissing):
+		metrics.AuthRejected.WithLabelValues("missing").Inc()
+	case errors.Is(err, errIssuerUnavailable):
+		metrics.AuthRejected.WithLabelValues("issuer_unavailable").Inc()
+	case errors.Is(err, errAudience):
+		metrics.AuthRejected.WithLabelValues("audience").Inc()
+	case errors.Is(err, errNoSub):
+		metrics.AuthRejected.WithLabelValues("no_sub").Inc()
+	default:
+		metrics.AuthRejected.WithLabelValues("invalid").Inc()
+	}
+}
 
 type subjectKey struct{}
 
@@ -125,10 +150,12 @@ func (b *BearerOIDC) require(next http.Handler, challenge string) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		raw := token(r)
 		if raw == "" {
+			observe(errMissing)
 			unauthorized(w, challenge, "missing token")
 			return
 		}
 		sub, err := b.verify(r.Context(), raw)
+		observe(err)
 		if errors.Is(err, errIssuerUnavailable) {
 			w.Header().Set("Content-Type", "application/json")
 			w.WriteHeader(http.StatusServiceUnavailable)
@@ -155,10 +182,10 @@ func (b *BearerOIDC) verify(ctx context.Context, raw string) (string, error) {
 		return "", err
 	}
 	if len(b.audiences) > 0 && !slices.ContainsFunc(tok.Audience, func(a string) bool { return slices.Contains(b.audiences, a) }) {
-		return "", fmt.Errorf("audience %v not allowed", tok.Audience)
+		return "", fmt.Errorf("%w: %v", errAudience, tok.Audience)
 	}
 	if tok.Subject == "" {
-		return "", errors.New("token has no sub claim")
+		return "", errNoSub
 	}
 	return tok.Subject, nil
 }
@@ -225,7 +252,9 @@ func (b *BearerOIDC) registryToken(w http.ResponseWriter, r *http.Request) strin
 	if raw == "" {
 		return "anonymous"
 	}
-	if _, err := b.verify(r.Context(), raw); err != nil {
+	_, err := b.verify(r.Context(), raw)
+	observe(err)
+	if err != nil {
 		slog.Info("registry credential rejected, issuing anonymous token", "error", err)
 		return "anonymous"
 	}

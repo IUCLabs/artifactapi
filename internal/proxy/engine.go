@@ -20,6 +20,7 @@ import (
 
 	"github.com/IUCLabs/artifactapi/internal/cache"
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
 	"github.com/IUCLabs/artifactapi/internal/storage"
@@ -112,14 +113,134 @@ type FetchResult struct {
 	ContentType string
 	Size        int64
 	Source      string // "cache" or "remote"
+	Mutability  string // "mutable" or "immutable"
+	outcome     string
 }
 
 func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, prov provider.Provider, clientHeaders ...http.Header) (*FetchResult, error) {
-	classifier := NewClassifier(prov)
-	class := classifier.Classify(remote, path)
+	class := NewClassifier(prov).Classify(remote, path)
+	mutability := mutabilityOf(class, prov, path)
+	result, err := e.fetch(ctx, remote, path, prov, class, clientHeaders...)
+	outcome := ""
+	if err == nil {
+		result.Mutability = mutability
+		outcome = result.outcome
+	}
+	countCacheResult(ctx, remote, mutability, outcome, err)
+	return result, err
+}
 
+type uncountedKey struct{}
+
+// WithoutCacheMetrics marks ctx so Fetch and Head leave cache_results_total alone.
+func WithoutCacheMetrics(ctx context.Context) context.Context {
+	return context.WithValue(ctx, uncountedKey{}, true)
+}
+
+// countCacheResult records outcome, or the failure class of err when it is set.
+func countCacheResult(ctx context.Context, remote models.Remote, mutability, outcome string, err error) {
+	if ctx.Value(uncountedKey{}) != nil {
+		return
+	}
+	if err != nil {
+		outcome = failureOutcome(ctx, err)
+	}
+	metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), mutability, outcome).Inc()
+}
+
+// CountFailure counts a request for path that failed with err before reaching Fetch or Head.
+func CountFailure(ctx context.Context, remote models.Remote, prov provider.Provider, path string, err error) {
+	countCacheResult(ctx, remote, Mutability(remote, prov, path), "", err)
+}
+
+// CountPassthrough counts an uncached request answered with upstream status,
+// or failed with err.
+func CountPassthrough(ctx context.Context, remote models.Remote, mutability string, status int, err error) {
+	if err == nil && status >= http.StatusBadRequest {
+		err = &ProxyError{Status: status}
+	}
+	countCacheResult(ctx, remote, mutability, cacheMiss, err)
+}
+
+// failureOutcome maps a fetch error to its cache_results_total result label.
+func failureOutcome(ctx context.Context, err error) string {
+	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
+		return cacheCanceled
+	}
+	if errors.Is(err, provider.ErrUpstreamNotFound) {
+		return cacheNotFound
+	}
+	if errors.Is(err, provider.ErrUpstreamPending) {
+		return cachePending
+	}
+	if errors.Is(err, errDenied) || Quarantined(err) {
+		return cacheDenied
+	}
+	if errors.Is(err, errCircuitOpen) || errors.Is(err, errPassthroughCircuitOpen) {
+		return cacheCircuitOpen
+	}
+	var pe *ProxyError
+	if errors.As(err, &pe) {
+		switch {
+		case pe.Status == http.StatusNotFound || pe.Status == http.StatusGone:
+			return cacheNotFound
+		case pe.Status >= 400 && pe.Status < 500:
+			return cacheClientError
+		}
+	}
+	return cacheError
+}
+
+// Mutability labels path on remote as the cache classifies it.
+func Mutability(remote models.Remote, prov provider.Provider, path string) string {
+	return mutabilityOf(NewClassifier(prov).Classify(remote, path), prov, path)
+}
+
+// mutabilityOf labels a fetch; a denied path keeps its provider verdict.
+func mutabilityOf(class Classification, prov provider.Provider, path string) string {
 	if class == ClassDenied {
-		return nil, &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+		bare, _, _ := strings.Cut(path, "?")
+		return metrics.Mutability(prov.Classify(bare) == provider.Mutable)
+	}
+	return metrics.Mutability(class == ClassMutable)
+}
+
+const (
+	cacheHit         = "hit"
+	cacheCoalesced   = "coalesced"
+	cacheRevalidated = "revalidated"
+	cacheStale       = "stale"
+	cacheMiss        = "miss"
+	cacheDenied      = "denied"
+	cacheCanceled    = "canceled"
+	cacheNotFound    = "notfound"
+	cachePending     = "pending"
+	cacheClientError = "client_error"
+	cacheCircuitOpen = "circuit_open"
+	cacheError       = "error"
+)
+
+var (
+	errDenied      = &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+	errCircuitOpen = &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
+
+	errPassthroughCircuitOpen = &ProxyError{Status: http.StatusBadGateway, Message: "upstream circuit open"}
+)
+
+// served logs the access and records the cache outcome for Fetch to count.
+func (e *Engine) served(remote models.Remote, path string, result *FetchResult, outcome string, upstreamMS int) *FetchResult {
+	cached := outcome != cacheMiss
+	if cached {
+		result.Source = "cache"
+	}
+	e.logAccess(remote.Name, path, cached, result.Size, upstreamMS)
+	result.outcome = outcome
+	return result
+}
+
+func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, prov provider.Provider, class Classification, clientHeaders ...http.Header) (*FetchResult, error) {
+	if class == ClassDenied {
+		return nil, errDenied
 	}
 
 	ttl := e.ttlFor(remote, class)
@@ -135,9 +256,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	if fresh && up {
 		result, err := e.serveFromStore(ctx, remote, path)
 		if err == nil {
-			result.Source = "cache"
-			e.logAccess(remote.Name, path, true, result.Size, 0)
-			return result, nil
+			return e.served(remote, path, result, cacheHit, 0), nil
 		}
 		slog.Warn("cache hit but S3 miss, re-fetching", "remote", remote.Name, "path", path)
 	}
@@ -153,9 +272,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 		// populates it rather than immediately racing to fetch upstream too; a
 		// cold-cache stampede otherwise hits upstream once per waiter.
 		if result := e.waitForStore(ctx, remote, path); result != nil {
-			result.Source = "cache"
-			e.logAccess(remote.Name, path, true, result.Size, 0)
-			return result, nil
+			return e.served(remote, path, result, cacheCoalesced, 0), nil
 		}
 	}
 
@@ -172,9 +289,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 				_ = e.cache.SetETag(ctx, remote.Name, path, etag, etagTTL(ttl))
 				result, err := e.serveFromStore(ctx, remote, path)
 				if err == nil {
-					result.Source = "cache"
-					e.logAccess(remote.Name, path, true, result.Size, 0)
-					return result, nil
+					return e.served(remote, path, result, cacheRevalidated, 0), nil
 				}
 			}
 		}
@@ -190,15 +305,13 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	// hammering a known-bad upstream.
 	if e.circuit.IsOpen(ctx, remote.BreakerName()) {
 		if !up {
-			return nil, &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
+			return nil, errCircuitOpen
 		}
 		if stale, serr := e.serveFromStore(ctx, remote, path); serr == nil {
 			slog.Warn("circuit open, serving stale", "remote", remote.Name, "path", path)
-			stale.Source = "cache"
-			e.logAccess(remote.Name, path, true, stale.Size, 0)
-			return stale, nil
+			return e.served(remote, path, stale, cacheStale, 0), nil
 		}
-		return nil, &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
+		return nil, errCircuitOpen
 	}
 
 	start := time.Now()
@@ -218,8 +331,7 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	}
 
 	e.circuit.RecordSuccess(ctx, remote.BreakerName())
-	e.logAccess(remote.Name, path, false, result.Size, upstreamMS)
-	return result, nil
+	return e.served(remote, path, result, cacheMiss, upstreamMS), nil
 }
 
 // serveStale returns the stored copy of path after an upstream failure, or nil
@@ -233,9 +345,7 @@ func (e *Engine) serveStale(ctx context.Context, remote models.Remote, path stri
 		return nil
 	}
 	slog.Warn("serving stale on upstream error", "remote", remote.Name, "path", path, "error", cause)
-	stale.Source = "cache"
-	e.logAccess(remote.Name, path, true, stale.Size, 0)
-	return stale
+	return e.served(remote, path, stale, cacheStale, 0)
 }
 
 // staleTTL is the freshness re-armed after serving stale: the path's TTL, at
@@ -367,11 +477,22 @@ type HeadResult struct {
 
 // Head resolves artifact metadata without fetching or streaming the body.
 // Cached artifacts/indexes are answered from the store metadata; on a miss it
-// issues an upstream HEAD. It never downloads or caches the body.
+// issues an upstream HEAD. It never downloads or caches the body. The outcome
+// counts as a cache hit or miss.
 func (e *Engine) Head(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*HeadResult, error) {
 	class := NewClassifier(prov).Classify(remote, path)
+	result, err := e.head(ctx, remote, path, prov, class)
+	outcome := cacheMiss
+	if err == nil && result.Source == "cache" {
+		outcome = cacheHit
+	}
+	countCacheResult(ctx, remote, mutabilityOf(class, prov, path), outcome, err)
+	return result, err
+}
+
+func (e *Engine) head(ctx context.Context, remote models.Remote, path string, prov provider.Provider, class Classification) (*HeadResult, error) {
 	if class == ClassDenied {
-		return nil, &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
+		return nil, errDenied
 	}
 
 	if result, ok := e.headCached(ctx, remote.Name, path); ok {
@@ -387,12 +508,18 @@ func (e *Engine) Head(ctx context.Context, remote models.Remote, path string, pr
 }
 
 // HeadCached answers a HEAD for a cached path from its artifact row or index
-// object metadata, without reading the blob. ok is false on a miss.
+// object metadata, without reading the blob. ok is false on a miss, which is
+// left for the Head that follows to count.
 func (e *Engine) HeadCached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*HeadResult, bool) {
-	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+	class := NewClassifier(prov).Classify(remote, path)
+	if class == ClassDenied {
 		return nil, false
 	}
-	return e.headCached(ctx, remote.Name, path)
+	result, ok := e.headCached(ctx, remote.Name, path)
+	if ok {
+		countCacheResult(ctx, remote, mutabilityOf(class, prov, path), cacheHit, nil)
+	}
+	return result, ok
 }
 
 func (e *Engine) headCached(ctx context.Context, remoteName, path string) (*HeadResult, bool) {
@@ -682,8 +809,10 @@ func setUpstreamAccept(req *http.Request, prov provider.Provider, path string, c
 
 // Cached returns path from the store when it is cached and fresh, without
 // taking the fetch lock or touching upstream. ok is false on a miss.
+// A hit counts as a cache hit; a miss is left for the Fetch that follows.
 func (e *Engine) Cached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*FetchResult, bool) {
-	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+	class := NewClassifier(prov).Classify(remote, path)
+	if class == ClassDenied {
 		return nil, false
 	}
 	fresh, err := e.cache.CheckTTL(ctx, remote.Name, path)
@@ -694,8 +823,9 @@ func (e *Engine) Cached(ctx context.Context, remote models.Remote, path string, 
 	if err != nil {
 		return nil, false
 	}
-	result.Source = "cache"
-	e.logAccess(remote.Name, path, true, result.Size, 0)
+	result = e.served(remote, path, result, cacheHit, 0)
+	result.Mutability = mutabilityOf(class, prov, path)
+	countCacheResult(ctx, remote, result.Mutability, cacheHit, nil)
 	return result, true
 }
 

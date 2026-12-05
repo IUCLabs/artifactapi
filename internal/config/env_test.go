@@ -10,7 +10,7 @@ import (
 func TestLoadDefaults(t *testing.T) {
 	// Unset the vars Load reads so the fallback defaults are exercised.
 	for _, k := range []string{
-		"LISTEN_ADDR", "DBHOST", "DBPORT", "DBUSER", "DBPASS", "DBNAME", "DBSSL",
+		"LISTEN_ADDR", "METRICS_ADDR", "DBHOST", "DBPORT", "DBUSER", "DBPASS", "DBNAME", "DBSSL",
 		"REDIS_URL", "MINIO_ENDPOINT", "MINIO_ACCESS_KEY", "MINIO_SECRET_KEY",
 		"MINIO_BUCKET", "MINIO_SECURE", "MINIO_REGION",
 		"S3_HEALTH_UP_THRESHOLD", "S3_HEALTH_DOWN_THRESHOLD", "S3_HEALTH_INTERVAL", "S3_HEALTH_TIMEOUT",
@@ -27,7 +27,7 @@ func TestLoadDefaults(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.ListenAddr != ":8000" || cfg.DBPort != 5432 || cfg.DBUser != "artifacts" {
+	if cfg.ListenAddr != ":8000" || cfg.MetricsAddr != ":9090" || cfg.DBPort != 5432 || cfg.DBUser != "artifacts" {
 		t.Errorf("unexpected defaults: %+v", cfg)
 	}
 	if cfg.S3HealthUpThreshold != 3 || cfg.S3HealthDownThreshold != 3 || cfg.S3HealthInterval != 3*time.Second || cfg.S3HealthTimeout != 1500*time.Millisecond {
@@ -43,6 +43,7 @@ func TestLoadDefaults(t *testing.T) {
 
 func TestLoadOverrides(t *testing.T) {
 	t.Setenv("LISTEN_ADDR", ":9999")
+	t.Setenv("METRICS_ADDR", "")
 	t.Setenv("DBHOST", "db.example.com")
 	t.Setenv("DBPORT", "6000")
 	t.Setenv("DBUSER", "u")
@@ -60,7 +61,7 @@ func TestLoadOverrides(t *testing.T) {
 	if err != nil {
 		t.Fatalf("load: %v", err)
 	}
-	if cfg.ListenAddr != ":9999" || cfg.DBHost != "db.example.com" || cfg.DBPort != 6000 {
+	if cfg.ListenAddr != ":9999" || cfg.MetricsAddr != "" || cfg.DBHost != "db.example.com" || cfg.DBPort != 6000 {
 		t.Errorf("overrides not applied: %+v", cfg)
 	}
 	if cfg.S3HealthUpThreshold != 5 || cfg.S3HealthDownThreshold != 2 || cfg.S3HealthInterval != 500*time.Millisecond || cfg.S3HealthTimeout != 250*time.Millisecond {

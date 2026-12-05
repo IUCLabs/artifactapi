@@ -11,6 +11,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -38,6 +39,13 @@ func (t *Transit) Ping(ctx context.Context) error {
 // SysHealth calls the unauthenticated GET /v1/sys/health, which Vault does
 // not bill. Active, standby, DR secondary and performance standby are healthy.
 func (t *Transit) SysHealth(ctx context.Context) error {
+	start := time.Now()
+	err := t.sysHealth(ctx)
+	metrics.ObserveOp(metrics.VaultDuration, metrics.VaultErrors, "health", start, err)
+	return err
+}
+
+func (t *Transit) sysHealth(ctx context.Context) error {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, t.cfg.Addr+"/v1/sys/health", nil)
 	if err != nil {
 		return err

@@ -37,6 +37,10 @@ func (p *Provider) Classify(path string) provider.Mutability {
 	return provider.Immutable
 }
 
+func (p *Provider) IsArtifact(path string) bool {
+	return strings.HasSuffix(path, ".tgz")
+}
+
 func (p *Provider) ContentType(path string) string {
 	if strings.HasSuffix(path, ".tgz") || strings.HasSuffix(path, ".tar.gz") {
 		return "application/gzip"

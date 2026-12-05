@@ -295,6 +295,9 @@ func TestLocalFiles(t *testing.T) {
 	if err != nil || f == nil {
 		t.Fatalf("get local file: %v %v", f, err)
 	}
+	if f.Remote.Name != "r-local" || f.Remote.PackageType != models.PackageGeneric {
+		t.Errorf("local file remote = %q/%q, want r-local/generic", f.Remote.Name, f.Remote.PackageType)
+	}
 	if files, err := testDB.ListLocalFiles(ctx(), "r-local", 10, 0); err != nil || len(files) != 1 {
 		t.Fatalf("list: %v %v", len(files), err)
 	}
@@ -538,5 +541,48 @@ func TestRPMMetadataFingerprint(t *testing.T) {
 	afterDelete := fp()
 	if one[0] != 1 || two[0] != 2 || afterDelete[0] != 1 || afterDelete == one || afterDelete == two {
 		t.Fatalf("fingerprints did not track changes: %v %v %v", one, two, afterDelete)
+	}
+}
+
+func TestGetRemoteStorageIncludesEmptyRepos(t *testing.T) {
+	requireDB(t)
+	seedRemote(t, "r-stor-full")
+	seedRemote(t, "r-stor-empty")
+	if err := testDB.CreateRemote(ctx(), &models.Remote{
+		Name: "r-stor-local", PackageType: models.PackageGeneric, RepoType: models.RepoTypeLocal,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		for _, n := range []string{"r-stor-full", "r-stor-empty", "r-stor-local"} {
+			_ = testDB.DeleteRemote(ctx(), n)
+		}
+	}()
+	hash := seedBlob(t, "storhash")
+	if err := testDB.UpsertArtifact(ctx(), "r-stor-full", "a", hash, ""); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpsertArtifact(ctx(), "r-stor-full", "b", hash, ""); err != nil {
+		t.Fatal(err)
+	}
+
+	rows, err := testDB.GetRemoteStorage(ctx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := map[string]RemoteStorageRow{}
+	for _, r := range rows {
+		got[r.Name] = r
+	}
+	if r := got["r-stor-full"]; r.ObjectCount != 2 || r.TotalBytes != 10 {
+		t.Errorf("full repo = %+v, want 2 objects / 10 bytes", r)
+	}
+	for _, n := range []string{"r-stor-empty", "r-stor-local"} {
+		r, ok := got[n]
+		if !ok {
+			t.Errorf("empty repo %s has no row", n)
+		} else if r.ObjectCount != 0 || r.TotalBytes != 0 {
+			t.Errorf("empty repo %s = %+v, want zeros", n, r)
+		}
 	}
 }

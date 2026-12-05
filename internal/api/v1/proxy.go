@@ -19,6 +19,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/api/requrl"
 	v2 "github.com/IUCLabs/artifactapi/internal/api/v2"
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/ansible"
 	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
@@ -108,10 +109,19 @@ func (h *ProxyHandler) remoteFor(w http.ResponseWriter, r *http.Request) (*model
 }
 
 // serveRemote lets metadata-only remotes (e.g. github_rpm) synthesize their own
-// responses and redirect package downloads instead of proxying bytes.
+// responses and redirect package downloads instead of proxying bytes. A
+// synthesized body counts as served; a redirect's bytes count at its target.
 func (h *ProxyHandler) serveRemote(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string) bool {
 	rs, ok := prov.(provider.RemoteServer)
-	return ok && rs.ServeRemote(w, r, *remote, path, fmt.Sprintf("%s://%s", requrl.Scheme(r), r.Host), h.db)
+	if !ok {
+		return false
+	}
+	sw := &servedWriter{ResponseWriter: w}
+	if !rs.ServeRemote(sw, r, *remote, path, fmt.Sprintf("%s://%s", requrl.Scheme(r), r.Host), h.db) {
+		return false
+	}
+	sw.observe(r, remote.Name, remote.PackageType, metrics.Mutability(true), metrics.SourceSynthesized, false)
+	return true
 }
 
 // resolveUpstream binds a request a RemoteServer declined to the upstream its
@@ -141,6 +151,7 @@ func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, r
 	}
 	up, err := res.ResolveUpstream(r.Context(), *remote, cachePath, h.db)
 	if err != nil {
+		proxy.CountFailure(r.Context(), unpinned, prov, cachePath, err)
 		writeResolveError(w, remote.Name, path, err)
 		return nil, nil, "", false
 	}
@@ -215,7 +226,11 @@ func (h *ProxyHandler) writeFetchResult(w http.ResponseWriter, r *http.Request, 
 		w.Header().Set("X-Artifact-Size", fmt.Sprintf("%d", result.Size))
 	}
 	w.WriteHeader(http.StatusOK)
-	if _, err := io.Copy(w, body); err != nil {
+	n, err := io.Copy(w, body)
+	if r.Method == http.MethodGet {
+		metrics.ObserveServed(remote.Name, string(remote.PackageType), result.Mutability, result.Source, provider.IsArtifact(prov, path), n, err)
+	}
+	if err != nil {
 		slog.Debug("response copy aborted", "path", r.URL.Path, "error", err)
 	}
 }
@@ -340,7 +355,18 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("virtual %q not found", virtualName), http.StatusNotFound)
 		return
 	}
+	if virt.PackageType == models.PackageGoProxy && goproxy.ParseSumDB(path) != goproxy.SumDBNone {
+		// sumdb responses are counted once, under the member remote that served them.
+		h.serveVirtual(w, r, virt, path)
+		return
+	}
+	sw := &servedWriter{ResponseWriter: w}
+	h.serveVirtual(sw, r, virt, path)
+	// A 200 virtual body is merged from every member, so no member's patterns apply.
+	sw.observePath(r, models.Remote{Name: virt.Name, PackageType: virt.PackageType}, metrics.SourceVirtual, path)
+}
 
+func (h *ProxyHandler) serveVirtual(w http.ResponseWriter, r *http.Request, virt *models.Virtual, path string) {
 	proxyBaseURL, ok := requrl.BaseURL(w, r)
 	if !ok {
 		return
@@ -384,7 +410,7 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if err != nil {
-		slog.Error("virtual fetch failed", "virtual", virtualName, "path", path, "error", err)
+		slog.Error("virtual fetch failed", "virtual", virt.Name, "path", path, "error", err)
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
@@ -404,7 +430,13 @@ func (h *ProxyHandler) handleLocal(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, fmt.Sprintf("local %q not found", localName), http.StatusNotFound)
 		return
 	}
+	prov, _ := provider.Get(remote.PackageType)
+	sw := &servedWriter{ResponseWriter: w}
+	h.serveLocal(sw, r, remote, prov, path)
+	sw.observePath(r, *remote, metrics.SourceLocal, path)
+}
 
+func (h *ProxyHandler) serveLocal(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string) {
 	if remote.PackageType == models.PackageNPM {
 		if pkg := npmPackageName(path); pkg != "" {
 			h.serveNPMPackument(w, r, remote, pkg)
@@ -433,14 +465,13 @@ func (h *ProxyHandler) handleLocal(w http.ResponseWriter, r *http.Request) {
 		}
 	}
 
-	prov, _ := provider.Get(remote.PackageType)
 	if indexer, ok := prov.(provider.LocalIndexer); ok {
 		if indexer.ServeLocalIndex(w, r, h.db, remote.Name, path) {
 			return
 		}
 	}
 
-	h.serveLocalFile(w, r, localName, path)
+	h.serveLocalFile(w, r, remote.Name, path)
 }
 
 func (h *ProxyHandler) serveLocalFile(w http.ResponseWriter, r *http.Request, repoName, path string) {

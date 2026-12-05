@@ -17,6 +17,8 @@ import (
 	"strings"
 	"sync"
 	"time"
+
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 )
 
 const (
@@ -48,6 +50,8 @@ type appCredential struct {
 	key            *rsa.PrivateKey
 	apiBase        string
 	client         httpDoer
+	// name labels metrics: the API-managed app's name, or "" for the env app.
+	name string
 
 	mu     sync.Mutex
 	token  string
@@ -98,10 +102,19 @@ func (a *appCredential) Token(ctx context.Context) (string, error) {
 	if a.token != "" && time.Now().Before(a.expiry.Add(-refreshSkew)) {
 		return a.token, nil
 	}
-	if err := a.refreshLocked(ctx); err != nil {
+	err := a.refreshLocked(ctx)
+	metrics.GitHubTokenMints.WithLabelValues(a.label(), metrics.Result(err)).Inc()
+	if err != nil {
 		return "", err
 	}
 	return a.token, nil
+}
+
+func (a *appCredential) label() string {
+	if a.name == "" {
+		return "server"
+	}
+	return "app/" + a.name
 }
 
 func (a *appCredential) refreshLocked(ctx context.Context) error {

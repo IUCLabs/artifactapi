@@ -150,3 +150,48 @@ func (db *DB) GetTopFilesByBandwidth(ctx context.Context, limit int) ([]Bandwidt
 	}
 	return result, rows.Err()
 }
+
+type RemoteStorageRow struct {
+	Name        string
+	ObjectCount int64
+	TotalBytes  int64
+}
+
+// GetRemoteStorage returns a row for every configured repo with its stored
+// object count (cached artifacts of a remote, files of a local repo) and the
+// bytes of the distinct blobs they reference, zero when empty; a blob shared
+// across repos counts under each.
+func (db *DB) GetRemoteStorage(ctx context.Context) ([]RemoteStorageRow, error) {
+	rows, err := db.Pool.Query(ctx, `
+		SELECT r.name, COALESCE(s.cnt, 0), COALESCE(s.total_bytes, 0)
+		FROM remotes r
+		LEFT JOIN (
+			SELECT name, COUNT(*) AS cnt, SUM(size_bytes) FILTER (WHERE first) AS total_bytes
+			FROM (
+				SELECT o.name, b.size_bytes,
+					ROW_NUMBER() OVER (PARTITION BY o.name, o.content_hash) = 1 AS first
+				FROM (
+					SELECT remote_name AS name, content_hash FROM artifacts
+					UNION ALL
+					SELECT repo_name AS name, content_hash FROM local_files
+				) o JOIN blobs b ON o.content_hash = b.content_hash
+			) t
+			GROUP BY name
+		) s ON s.name = r.name
+		ORDER BY r.name
+	`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var result []RemoteStorageRow
+	for rows.Next() {
+		var r RemoteStorageRow
+		if err := rows.Scan(&r.Name, &r.ObjectCount, &r.TotalBytes); err != nil {
+			return nil, err
+		}
+		result = append(result, r)
+	}
+	return result, rows.Err()
+}

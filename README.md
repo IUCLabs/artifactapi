@@ -302,11 +302,64 @@ picks `0001_init.sql` up: the statements are `IF NOT EXISTS`-guarded, so the
 re-run is a no-op that only lands the tracking row. New migrations must stay
 additive and idempotent for the same reason; a test enforces it.
 
+## Metrics
+
+`/metrics` is served on its own listener (`METRICS_ADDR`, default `:9090`), not on the public router. It carries the Go runtime (`go_*`) and process (`process_*`) collectors plus the series below. Labels are bounded: `route` is the chi route pattern (unmatched requests share `unmatched`), never a raw path, file, image, user or token.
+
+| Metric | Type | Labels |
+|---|---|---|
+| `artifactapi_http_requests_total` | counter | `route`, `method`, `code_class` |
+| `artifactapi_http_request_duration_seconds` | histogram | `route`, `method` |
+| `artifactapi_http_response_bytes_total` | counter | `route` |
+| `artifactapi_http_requests_in_flight` | gauge | |
+| `artifactapi_cache_results_total` | counter | `remote`, `package_type`, `mutability` (`mutable`, `immutable`), `result` (`hit`, `coalesced`, `revalidated`, `stale`, `miss`, `denied`, `notfound`, `pending`, `client_error`, `circuit_open`, `canceled`, `error`) |
+| `artifactapi_served_bytes_total` | counter | `remote`, `package_type`, `mutability`, `source` (`cache`, `upstream`, `local`, `virtual`, `synthesized`) |
+| `artifactapi_artifact_size_bytes` | histogram | `package_type`, `mutability`, `source`; buckets 1KiB, 16KiB, 256KiB, 1MiB, 4MiB, 16MiB, 64MiB, 256MiB, 1GiB, 4GiB, 16GiB |
+| `artifactapi_upstream_requests_total` | counter | `remote`, `code` (`2xx`, `3xx`, `401`, `403`, `404`, `429`, `4xx`, `5xx`) |
+| `artifactapi_upstream_request_duration_seconds` | histogram | `remote` |
+| `artifactapi_upstream_errors_total` | counter | `remote`, `kind` (`timeout`, `dns`, `connection_refused`, `connection_reset`, `connection`, `tls`, `other`) |
+| `artifactapi_github_rate_limit_remaining` | gauge | `credential` (`app/<name>`, `server`, `anonymous`); remotes using their own username/password are not recorded |
+| `artifactapi_github_sync_scans_total` | counter | `syncer`, `remote`, `result` (`changed`, `unchanged`, `error`) |
+| `artifactapi_github_sync_scan_duration_seconds` | histogram | `syncer` |
+| `artifactapi_github_sync_last_success_timestamp_seconds` | gauge | `syncer`, `remote` |
+| `artifactapi_github_app_token_mints_total` | counter | `app` (`app/<name>`, `server`), `result` (`success`, `failure`) |
+| `artifactapi_s3_operation_duration_seconds` | histogram | `op` (`get`, `put`, `head`, `delete`) |
+| `artifactapi_s3_operation_errors_total` | counter | `op` |
+| `artifactapi_stored_objects` | gauge | `remote` |
+| `artifactapi_stored_bytes` | gauge | `remote` |
+| `artifactapi_db_pool_acquired_connections` | gauge | |
+| `artifactapi_db_pool_idle_connections` | gauge | |
+| `artifactapi_db_pool_constructing_connections` | gauge | |
+| `artifactapi_db_pool_total_connections` | gauge | |
+| `artifactapi_db_pool_max_connections` | gauge | |
+| `artifactapi_db_pool_acquires_total` | counter | |
+| `artifactapi_db_pool_acquire_duration_seconds_total` | counter | |
+| `artifactapi_db_pool_canceled_acquires_total` | counter | |
+| `artifactapi_db_pool_empty_acquires_total` | counter | |
+| `artifactapi_redis_errors_total` | counter | `command` |
+| `artifactapi_vault_operation_duration_seconds` | histogram | `op` (`encrypt`, `decrypt`, `login`, `health`) |
+| `artifactapi_vault_operation_errors_total` | counter | `op` |
+| `artifactapi_auth_tokens_accepted_total` | counter | |
+| `artifactapi_auth_tokens_rejected_total` | counter | `reason` (`missing`, `invalid`, `audience`, `no_sub`, `issuer_unavailable`) |
+| `artifactapi_docker_manifest_pushes_total` | counter | `remote` |
+| `artifactapi_docker_blob_uploads_total` | counter | `remote` |
+
+`package_type` is the repo's package type and `mutability` the path's cache classification (the one that picks its TTL). The `remote` label names the remote, local or virtual repo.
+
+- **Cache results** count every remote proxy `GET` and `HEAD` once, including member fetches a virtual makes on a client's behalf: a `HEAD` answered from stored metadata is a `hit`, one sent upstream a `miss`. `denied` is a path refused by an access rule or quarantine; `notfound` an upstream `404`/`410` (including virtual member probes for a path that member lacks); `pending` a resolver-backed download whose upstream is not known yet (served as `503`); `client_error` any other upstream `4xx`; `circuit_open` a fetch refused because the remote's breaker is open; `canceled` a fetch whose client went away; `error` an upstream `5xx`, transport failure or internal failure (lock, quarantine lookup). Go checksum database (`sumdb/`) requests count once under the goproxy remote that serves them, also through a virtual: uncached ones (`latest`, lookups, partial tiles) by their upstream status, `supported` (answered locally) as a `miss`, and an unknown sumdb path as `notfound`. Local, virtual and synthesized responses and admin probes are not cache lookups and are not counted.
+- **Served bytes and artifact size** count `200` `GET` response bodies as written to the client, after any serve-time rewrite; `HEAD`, redirects and errors are never counted. `source` is `cache` or `upstream` for remote proxy responses, `local` for local repos (files, docker blobs/manifests/tag lists, generated indexes), `virtual` for virtual responses, and `synthesized` for bodies a remote builds itself (`github_*` repodata/indexes, cargo `config.json`; always `mutable`). Redirected downloads (`github_*` packages, vcs branch archives, virtual members) count at the redirect target. Go checksum database (`sumdb/`) bodies count once under the goproxy remote that serves them, also when requested through a virtual: full tiles as `cache`/`upstream`, everything else (`latest`, lookups, partial tiles, `supported`) as `upstream` `mutable`. Artifact size observes once per completed response for an artifact file only: a path the provider classifies immutable (packages, archives, crates, charts), narrowed to blobs for docker, `.gem` files for gems, module zips for goproxy, `.nupkg`/`.snupkg` for nuget, `.whl`/`.tar.gz`/`.zip`/`.egg` for pypi, provider `.zip` files for terraform and `.tgz` charts for helm, and widened to every vcs archive. Index and metadata bodies (repodata, apt indexes, packuments, simple indexes, tag lists, manifests, virtual merges, synthesized bodies, checksum database tiles and records) count in served bytes only, as do aborted transfers. A virtual body is merged across members, so its `mutability` is the provider's verdict for the path; no member's patterns apply.
+- **Upstream** series count every upstream round trip, including GitHub syncer calls; a round trip canceled by its client is not counted. GitHub syncer scans count under `syncer` `github_rpm`, `github_deb` or `github_alpine`.
+- `get` S3 latency is the time to object metadata; not-found is a miss, not an error. Redis errors exclude nil replies. A call canceled by its client is not an S3 or Redis error.
+- `stored_*` gauges are refreshed from the database every 5 minutes, never per scrape. Every configured remote and local repo has a series, `0` when empty; they cover cached artifacts of remotes and files of local repos, each under the repo name; `stored_bytes` sums the distinct blobs a repo references, so a blob shared across repos counts under each.
+- `app/<name>` series are dropped when the GitHub App is deleted and on the next refresh, which catches a token mint or GitHub call still in flight at deletion.
+- Series labelled with a remote are dropped when it is deleted and on the next refresh; a request still in flight at deletion can recreate them until that refresh.
+
 ## Environment Variables
 
 | Variable | Default | Description |
 |---|---|---|
 | `LISTEN_ADDR` | `:8000` | Server listen address |
+| `METRICS_ADDR` | `:9090` | Separate listener serving Prometheus `/metrics`; empty disables it. See [Metrics](#metrics) |
 | `DBHOST` | `localhost` | PostgreSQL host |
 | `DBPORT` | `5432` | PostgreSQL port |
 | `DBUSER` | `artifacts` | PostgreSQL user |

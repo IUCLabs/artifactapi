@@ -9,8 +9,13 @@ import (
 	"testing"
 	"time"
 
+	"github.com/prometheus/client_golang/prometheus"
+	"github.com/prometheus/client_golang/prometheus/testutil"
+	dto "github.com/prometheus/client_model/go"
+
 	"github.com/IUCLabs/artifactapi/internal/keycrypt"
 	"github.com/IUCLabs/artifactapi/internal/keycrypt/keycrypttest"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -121,6 +126,42 @@ func TestHealthDefaultUsesSysHealth(t *testing.T) {
 	if _, n := v.Stats(); n != base {
 		t.Fatalf("transit calls = %d, want none without the transit probe", n-base)
 	}
+}
+
+func TestSysHealthMetered(t *testing.T) {
+	v := keycrypttest.NewVault(t)
+	h, clk := newHealthWith(t, v, keycrypt.HealthOptions{Interval: time.Minute})
+	ctx := context.Background()
+	errs := testutil.ToFloat64(metrics.VaultErrors.WithLabelValues("health"))
+	calls := healthSamples(t)
+
+	if err := h.Check(ctx); err != nil {
+		t.Fatalf("check: %v", err)
+	}
+	if got := testutil.ToFloat64(metrics.VaultErrors.WithLabelValues("health")); got != errs {
+		t.Fatalf("health errors = %v, want unchanged %v on a healthy vault", got, errs)
+	}
+	if got := healthSamples(t); got != calls+1 {
+		t.Fatalf("health duration samples = %d, want %d", got, calls+1)
+	}
+
+	v.Set(func(v *keycrypttest.Vault) { v.SysHealthCode = http.StatusServiceUnavailable })
+	clk.advance(time.Minute)
+	if err := h.Check(ctx); err == nil {
+		t.Fatal("sealed vault: want error")
+	}
+	if got := testutil.ToFloat64(metrics.VaultErrors.WithLabelValues("health")); got != errs+1 {
+		t.Fatalf("health errors = %v, want %v after a sealed check", got, errs+1)
+	}
+}
+
+func healthSamples(t *testing.T) uint64 {
+	t.Helper()
+	m := &dto.Metric{}
+	if err := metrics.VaultDuration.WithLabelValues("health").(prometheus.Metric).Write(m); err != nil {
+		t.Fatal(err)
+	}
+	return m.GetHistogram().GetSampleCount()
 }
 
 func TestHealthSysHealthUnreachable(t *testing.T) {

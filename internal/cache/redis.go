@@ -9,7 +9,38 @@ import (
 	"time"
 
 	"github.com/redis/go-redis/v9"
+
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 )
+
+// errorHook counts failed commands; a nil reply is a normal miss and a canceled caller is not a Redis fault.
+type errorHook struct{}
+
+func (errorHook) DialHook(next redis.DialHook) redis.DialHook { return next }
+
+func (errorHook) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		err := next(ctx, cmd)
+		countRedisError(cmd, err)
+		return err
+	}
+}
+
+func (errorHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return func(ctx context.Context, cmds []redis.Cmder) error {
+		err := next(ctx, cmds)
+		for _, cmd := range cmds {
+			countRedisError(cmd, cmd.Err())
+		}
+		return err
+	}
+}
+
+func countRedisError(cmd redis.Cmder, err error) {
+	if err != nil && !errors.Is(err, redis.Nil) && !errors.Is(err, context.Canceled) {
+		metrics.RedisErrors.WithLabelValues(cmd.Name()).Inc()
+	}
+}
 
 type Redis struct {
 	client *redis.Client
@@ -22,6 +53,7 @@ func NewRedis(url string) (*Redis, error) {
 	}
 
 	client := redis.NewClient(opts)
+	client.AddHook(errorHook{})
 
 	if err := client.Ping(context.Background()).Err(); err != nil {
 		return nil, fmt.Errorf("ping redis: %w", err)

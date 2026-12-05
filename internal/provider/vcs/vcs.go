@@ -19,6 +19,7 @@ import (
 
 	"golang.org/x/sync/singleflight"
 
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/generic"
 	"github.com/IUCLabs/artifactapi/internal/proxy"
@@ -92,6 +93,12 @@ func (p *Provider) Classify(path string) provider.Mutability {
 		return provider.Mutable
 	}
 	return provider.Immutable
+}
+
+// IsArtifact counts every servable vcs path, branch archives included.
+func (p *Provider) IsArtifact(path string) bool {
+	_, ok := parsePath(path)
+	return ok
 }
 
 // parsePath accepts only the archive and release-download shapes, rejecting
@@ -276,7 +283,9 @@ func (p *Provider) lookup(ctx context.Context, remote models.Remote, ref target)
 	if github {
 		req.Header.Set("Accept", "application/vnd.github+json")
 	}
+	start := time.Now()
 	resp, err := p.client.Do(req)
+	metrics.ObserveUpstream(remote.Name, start, resp, err)
 	if err != nil {
 		return "", err
 	}

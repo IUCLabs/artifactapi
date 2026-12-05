@@ -60,3 +60,5 @@ func (r resolvedProvider) UpstreamURL(models.Remote, string) string { return r.u
 func (r resolvedProvider) UpstreamAccept(string) string { return r.up.Accept }
 
 func (r resolvedProvider) UpstreamSize(string) int64 { return r.up.Size }
+
+func (r resolvedProvider) IsArtifact(path string) bool { return IsArtifact(r.Provider, path) }

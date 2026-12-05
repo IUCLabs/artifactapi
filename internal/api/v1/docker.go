@@ -18,6 +18,7 @@ import (
 	"github.com/google/uuid"
 
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/storage"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -239,16 +240,19 @@ func (h *ProxyHandler) dockerLocalGet(w http.ResponseWriter, r *http.Request, re
 		dockerError(w, http.StatusNotFound, "NAME_UNKNOWN", "unrecognised registry path")
 		return
 	}
+	sw := &servedWriter{ResponseWriter: w}
 	switch req.kind {
 	case "tags":
-		h.dockerTagsList(w, r, remote, req.image)
+		h.dockerTagsList(sw, r, remote, req.image)
 	case "manifest":
-		h.dockerServeRef(w, r, remote, req.image+"/manifests/"+req.ref, head, true)
+		h.dockerServeRef(sw, r, remote, req.image+"/manifests/"+req.ref, head, true)
 	case "blob":
-		h.dockerServeRef(w, r, remote, req.image+"/blobs/"+req.ref, head, false)
+		h.dockerServeRef(sw, r, remote, req.image+"/blobs/"+req.ref, head, false)
 	default:
 		dockerError(w, http.StatusNotFound, "NAME_UNKNOWN", "unrecognised registry path")
+		return
 	}
+	sw.observePath(r, *remote, metrics.SourceLocal, chi.URLParam(r, "*"))
 }
 
 // dockerServeRef streams the blob backing a local_files path. isManifest
@@ -441,6 +445,7 @@ func (h *ProxyHandler) dockerCommitBlob(w http.ResponseWriter, r *http.Request, 
 		dockerError(w, http.StatusInternalServerError, "UNKNOWN", err.Error())
 		return
 	}
+	metrics.DockerBlobUploads.WithLabelValues(remote.Name).Inc()
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/%s/blobs/%s", remote.Name, image, digest))
 	w.Header().Set("Docker-Content-Digest", digest)
 	w.Header().Set("Docker-Distribution-Api-Version", dockerAPIVersionHeader)
@@ -484,6 +489,7 @@ func (h *ProxyHandler) dockerPutManifest(w http.ResponseWriter, r *http.Request,
 		}
 	}
 
+	metrics.DockerManifestPushes.WithLabelValues(remote.Name).Inc()
 	slog.Info("local docker manifest pushed", "repo", remote.Name, "image", req.image, "ref", req.ref, "digest", digest)
 	w.Header().Set("Location", fmt.Sprintf("/v2/%s/%s/manifests/%s", remote.Name, req.image, req.ref))
 	w.Header().Set("Docker-Content-Digest", digest)

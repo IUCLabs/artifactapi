@@ -2,6 +2,10 @@ package server
 
 import (
 	"context"
+	"crypto/rand"
+	"crypto/rsa"
+	"crypto/x509"
+	"encoding/pem"
 	"io"
 	"net/http"
 	"testing"
@@ -129,4 +133,38 @@ func TestRemoteStorageIncludesLocalFiles(t *testing.T) {
 		}
 	}
 	t.Errorf("local repo %s missing from %+v", r.Name, rows)
+}
+
+func TestRefreshMetricsForgetsDeletedGitHubApps(t *testing.T) {
+	requireStack(t)
+	ctx := context.Background()
+	key, err := rsa.GenerateKey(rand.Reader, 2048)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keyPEM := string(pem.EncodeToMemory(&pem.Block{Type: "RSA PRIVATE KEY", Bytes: x509.MarshalPKCS1PrivateKey(key)}))
+	if err := testSrv.db.CreateGitHubApp(ctx, &models.GitHubApp{Name: "met-app-kept", AppID: 1, InstallationID: 1, PrivateKey: keyPEM}); err != nil {
+		t.Fatal(err)
+	}
+	metrics.GitHubRateLimitRemaining.WithLabelValues("app/met-app-kept").Set(10)
+	metrics.GitHubRateLimitRemaining.WithLabelValues("app/met-app-gone").Set(10)
+	metrics.GitHubTokenMints.WithLabelValues("app/met-app-gone", "success").Inc()
+	metrics.GitHubRateLimitRemaining.WithLabelValues("anonymous").Set(10)
+
+	if err := testSrv.refreshMetrics(ctx); err != nil {
+		t.Fatal(err)
+	}
+	known := map[string]bool{}
+	for _, name := range metrics.KnownGitHubApps() {
+		known[name] = true
+	}
+	if known["met-app-gone"] {
+		t.Error("series of a deleted app survived refresh")
+	}
+	if !known["met-app-kept"] {
+		t.Error("series of a stored app were dropped")
+	}
+	if testutil.CollectAndCount(metrics.GitHubRateLimitRemaining, "artifactapi_github_rate_limit_remaining") == 0 {
+		t.Error("non-app credential series were dropped")
+	}
 }

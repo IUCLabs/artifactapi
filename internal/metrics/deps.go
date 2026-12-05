@@ -3,6 +3,7 @@ package metrics
 import (
 	"context"
 	"log/slog"
+	"strings"
 	"sync"
 	"time"
 
@@ -117,6 +118,29 @@ func RunRefresh(ctx context.Context, interval time.Duration, refresh func(contex
 			run()
 		}
 	}
+}
+
+// KnownGitHubApps lists the API-managed app names that currently have series.
+func KnownGitHubApps() []string {
+	families, _ := Registry.Gather()
+	seen := map[string]bool{}
+	for _, f := range families {
+		for _, m := range f.GetMetric() {
+			for _, l := range m.GetLabel() {
+				if l.GetName() != "credential" && l.GetName() != "app" {
+					continue
+				}
+				if name, ok := strings.CutPrefix(l.GetValue(), "app/"); ok {
+					seen[name] = true
+				}
+			}
+		}
+	}
+	out := make([]string, 0, len(seen))
+	for name := range seen {
+		out = append(out, name)
+	}
+	return out
 }
 
 // ForgetGitHubApp drops the series labelled with the API-managed app name.

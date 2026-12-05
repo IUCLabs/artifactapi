@@ -392,9 +392,11 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 const metricsRefreshInterval = 5 * time.Minute
 
 // refreshMetrics reloads per-remote storage gauges and drops series and
-// upstream clients of remotes that are no longer configured.
+// upstream clients of remotes, and series of GitHub Apps, that are no longer
+// configured.
 func (s *Server) refreshMetrics(ctx context.Context) error {
 	known := metrics.KnownRemotes()
+	knownApps := metrics.KnownGitHubApps()
 	remotes, err := s.db.ListRemotes(ctx)
 	if err != nil {
 		return err
@@ -416,11 +418,31 @@ func (s *Server) refreshMetrics(ctx context.Context) error {
 			metrics.ForgetRemote(name)
 		}
 	}
+	if err := s.forgetDeletedApps(ctx, knownApps); err != nil {
+		return err
+	}
 	rows, err := s.remoteStorage(ctx)
 	if err != nil {
 		return err
 	}
 	metrics.SetStorage(rows)
+	return nil
+}
+
+func (s *Server) forgetDeletedApps(ctx context.Context, known []string) error {
+	apps, err := s.db.ListGitHubApps(ctx)
+	if err != nil {
+		return err
+	}
+	stored := make(map[string]bool, len(apps))
+	for _, a := range apps {
+		stored[a.Name] = true
+	}
+	for _, name := range known {
+		if !stored[name] {
+			metrics.ForgetGitHubApp(name)
+		}
+	}
 	return nil
 }
 

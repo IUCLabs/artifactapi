@@ -16,6 +16,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider/gems"
 	"github.com/IUCLabs/artifactapi/internal/virtual"
@@ -45,7 +46,13 @@ func gemsText(w http.ResponseWriter, status int, msg string) {
 }
 
 func (h *ProxyHandler) localGemsRemote(w http.ResponseWriter, r *http.Request) (*models.Remote, bool) {
-	remote, err := h.db.GetRemote(r.Context(), chi.URLParam(r, "localName"))
+	name := chi.URLParam(r, "localName")
+	remote, err := h.db.GetRemote(r.Context(), name)
+	if err != nil && !apierr.NotFound(err) {
+		apierr.Unavailable(w, "local", name, err)
+		gemsText(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		return nil, false
+	}
 	if err != nil || remote.RepoType != models.RepoTypeLocal || remote.PackageType != models.PackageGems {
 		gemsText(w, http.StatusMethodNotAllowed, "only supported on local gems repositories")
 		return nil, false

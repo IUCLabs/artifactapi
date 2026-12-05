@@ -21,6 +21,7 @@ import (
 
 	"github.com/go-chi/chi/v5"
 
+	"github.com/IUCLabs/artifactapi/internal/api/apierr"
 	"github.com/IUCLabs/artifactapi/internal/api/requrl"
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider/ansible"
@@ -55,7 +56,13 @@ func isAnsiblePublish(path string) bool {
 }
 
 func (h *ProxyHandler) handleAnsiblePublish(w http.ResponseWriter, r *http.Request) {
-	remote, err := h.db.GetRemote(r.Context(), chi.URLParam(r, "localName"))
+	name := chi.URLParam(r, "localName")
+	remote, err := h.db.GetRemote(r.Context(), name)
+	if err != nil && !apierr.NotFound(err) {
+		apierr.Unavailable(w, "local", name, err)
+		ansibleError(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		return
+	}
 	if err != nil || remote.RepoType != models.RepoTypeLocal || remote.PackageType != models.PackageAnsible {
 		ansibleError(w, http.StatusMethodNotAllowed, "publish is only supported on local ansible repositories")
 		return

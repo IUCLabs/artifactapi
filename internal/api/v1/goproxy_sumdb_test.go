@@ -192,8 +192,8 @@ func TestGoSumDBVirtualMemberLookupError(t *testing.T) {
 	if !h.serveVirtualGoSumDB(rec, req, virt, "sumdb/sum.golang.org/latest") {
 		t.Fatal("sumdb path not handled")
 	}
-	if rec.Code != http.StatusBadGateway {
-		t.Fatalf("member lookup error = %d, want 502", rec.Code)
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("member lookup error = %d, want 503", rec.Code)
 	}
 	if up.count("/latest") != 0 {
 		t.Error("upstream reached despite member lookup error")
@@ -287,8 +287,8 @@ func TestGoSumDBRemoteLookupError(t *testing.T) {
 		ctx                context.Context
 		want               int
 	}{
-		{"sumdb db error", remote, "sumdb/sum.golang.org/latest", cancelled, http.StatusBadGateway},
-		{"module db error", remote, "github.com/google/uuid/@v/list", cancelled, http.StatusNotFound},
+		{"sumdb db error", remote, "sumdb/sum.golang.org/latest", cancelled, http.StatusServiceUnavailable},
+		{"module db error", remote, "github.com/google/uuid/@v/list", cancelled, http.StatusServiceUnavailable},
 		{"sumdb unknown remote", "no-such-remote", "sumdb/sum.golang.org/latest", context.Background(), http.StatusNotFound},
 	}
 	for _, tc := range cases {
@@ -321,8 +321,8 @@ func TestGoSumDBVirtualLookupError(t *testing.T) {
 		ctx                 context.Context
 		want                int
 	}{
-		{"sumdb db error", "v", "sumdb/sum.golang.org/supported", cancelled, http.StatusBadGateway},
-		{"module db error", "v", "github.com/google/uuid/@v/list", cancelled, http.StatusNotFound},
+		{"sumdb db error", "v", "sumdb/sum.golang.org/supported", cancelled, http.StatusServiceUnavailable},
+		{"module db error", "v", "github.com/google/uuid/@v/list", cancelled, http.StatusServiceUnavailable},
 		{"sumdb unknown virtual", "no-such-virtual", "sumdb/sum.golang.org/supported", context.Background(), http.StatusNotFound},
 	}
 	for _, tc := range cases {

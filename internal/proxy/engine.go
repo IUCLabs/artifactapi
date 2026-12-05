@@ -176,7 +176,7 @@ func failureOutcome(ctx context.Context, err error) string {
 	if errors.Is(err, errDenied) || Quarantined(err) {
 		return cacheDenied
 	}
-	if errors.Is(err, errCircuitOpen) {
+	if errors.Is(err, errCircuitOpen) || errors.Is(err, errPassthroughCircuitOpen) {
 		return cacheCircuitOpen
 	}
 	var pe *ProxyError
@@ -223,6 +223,8 @@ const (
 var (
 	errDenied      = &ProxyError{Status: http.StatusForbidden, Message: "access denied"}
 	errCircuitOpen = &ProxyError{Status: http.StatusServiceUnavailable, Message: "upstream circuit open"}
+
+	errPassthroughCircuitOpen = &ProxyError{Status: http.StatusBadGateway, Message: "upstream circuit open"}
 )
 
 // served logs the access and records the cache outcome for Fetch to count.

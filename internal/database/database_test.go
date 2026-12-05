@@ -633,3 +633,24 @@ func TestGetRemoteStorageIncludesEmptyRepos(t *testing.T) {
 		}
 	}
 }
+
+func TestStorageLeaderIsExclusive(t *testing.T) {
+	requireDB(t)
+	a, b := testDB.NewStorageLeader(), testDB.NewStorageLeader()
+	defer a.Release(ctx())
+	defer b.Release(ctx())
+
+	if _, ok, err := a.RemoteStorage(ctx()); err != nil || !ok {
+		t.Fatalf("first leader: ok=%v err=%v, want lock", ok, err)
+	}
+	if rows, ok, err := b.RemoteStorage(ctx()); err != nil || ok || rows != nil {
+		t.Fatalf("second replica: rows=%v ok=%v err=%v, want skipped", rows, ok, err)
+	}
+	if _, ok, err := a.RemoteStorage(ctx()); err != nil || !ok {
+		t.Fatalf("leader lost lock between ticks: ok=%v err=%v", ok, err)
+	}
+	a.Release(ctx())
+	if _, ok, err := b.RemoteStorage(ctx()); err != nil || !ok {
+		t.Fatalf("after release: ok=%v err=%v, want lock", ok, err)
+	}
+}

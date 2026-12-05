@@ -52,6 +52,7 @@ type Server struct {
 	debSyncer    *deb.Syncer
 	alpineSyncer *alpine.Syncer
 	vaultHealth  *keycrypt.Health
+	storage      storageSource
 }
 
 func New(cfg *config.Config, version string) (*Server, error) {
@@ -160,6 +161,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		syncer:       syncer,
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
+		storage:      db.NewStorageLeader(),
 	}
 
 	if h := keycrypt.NewHealth(keys, vaultHealthOptions(cfg), keycrypt.DefaultHealthTimeout); h != nil {
@@ -386,7 +388,8 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		metrics.RunRefresh(ctx, metricsRefreshInterval, s.refreshMetrics)
+		metrics.RunRefresh(ctx, metricsRefreshInterval, metricsRefreshInterval/10, s.refreshMetrics)
+		s.storage.Release(ctx)
 	}()
 	go s.gc.Run(ctx)
 	go s.syncer.Run(ctx)
@@ -396,7 +399,7 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	return wg.Wait, nil
 }
 
-const metricsRefreshInterval = 5 * time.Minute
+const metricsRefreshInterval = 15 * time.Minute
 
 // refreshMetrics reloads per-remote storage gauges and drops series and
 // upstream clients of remotes, and series of GitHub Apps, that are no longer
@@ -428,11 +431,23 @@ func (s *Server) refreshMetrics(ctx context.Context) error {
 	if err := s.forgetDeletedApps(ctx, knownApps); err != nil {
 		return err
 	}
-	rows, err := s.remoteStorage(ctx)
-	if err != nil {
+	return s.refreshStorage(ctx)
+}
+
+type storageSource interface {
+	RemoteStorage(context.Context) ([]database.RemoteStorageRow, bool, error)
+	Release(context.Context)
+}
+
+// refreshStorage exports the storage gauges only on the replica holding the
+// storage lock; the others clear theirs so the series exist exactly once.
+func (s *Server) refreshStorage(ctx context.Context) error {
+	rows, leader, err := s.storage.RemoteStorage(ctx)
+	if err != nil || !leader {
+		metrics.SetStorage(nil)
 		return err
 	}
-	metrics.SetStorage(rows)
+	metrics.SetStorage(storageMetrics(rows))
 	return nil
 }
 
@@ -453,16 +468,12 @@ func (s *Server) forgetDeletedApps(ctx context.Context, known []string) error {
 	return nil
 }
 
-func (s *Server) remoteStorage(ctx context.Context) ([]metrics.RemoteStorage, error) {
-	rows, err := s.db.GetRemoteStorage(ctx)
-	if err != nil {
-		return nil, err
-	}
+func storageMetrics(rows []database.RemoteStorageRow) []metrics.RemoteStorage {
 	out := make([]metrics.RemoteStorage, len(rows))
 	for i, r := range rows {
 		out[i] = metrics.RemoteStorage{Remote: r.Name, Objects: r.ObjectCount, Bytes: r.TotalBytes}
 	}
-	return out, nil
+	return out
 }
 
 func vaultHealthOptions(cfg *config.Config) keycrypt.HealthOptions {

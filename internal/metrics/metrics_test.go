@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"net"
 	"net/http"
 	"net/http/httptest"
@@ -210,10 +211,10 @@ func TestSetStorageKeepsLiveSeriesDuringUpdate(t *testing.T) {
 	}
 }
 
-func TestRunRefreshRunsImmediately(t *testing.T) {
+func TestRunRefreshRunsImmediatelyWithoutJitter(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	ran := make(chan struct{}, 1)
-	go RunRefresh(ctx, time.Hour, func(context.Context) error {
+	go RunRefresh(ctx, time.Hour, 0, func(context.Context) error {
 		ran <- struct{}{}
 		return errors.New("ignored")
 	})
@@ -230,7 +231,7 @@ func TestRunRefreshTicksUntilCanceled(t *testing.T) {
 	ran := make(chan struct{}, 8)
 	done := make(chan struct{})
 	go func() {
-		RunRefresh(ctx, 10*time.Millisecond, func(context.Context) error {
+		RunRefresh(ctx, 10*time.Millisecond, 4*time.Millisecond, func(context.Context) error {
 			ran <- struct{}{}
 			return nil
 		})
@@ -255,7 +256,7 @@ func TestRunRefreshBoundsEachRun(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	deadline := make(chan bool, 1)
-	go RunRefresh(ctx, time.Hour, func(rctx context.Context) error {
+	go RunRefresh(ctx, time.Hour, 0, func(rctx context.Context) error {
 		_, ok := rctx.Deadline()
 		deadline <- ok
 		return nil
@@ -460,5 +461,36 @@ func TestPoolCollector(t *testing.T) {
 	want := "# HELP artifactapi_db_pool_max_connections Maximum pool size.\n# TYPE artifactapi_db_pool_max_connections gauge\nartifactapi_db_pool_max_connections 4\n"
 	if err := testutil.CollectAndCompare(c, strings.NewReader(want), "artifactapi_db_pool_max_connections"); err != nil {
 		t.Error(err)
+	}
+}
+
+func TestJitterDelayBounds(t *testing.T) {
+	lowest := func(int64) int64 { return 0 }
+	highest := func(n int64) int64 { return n - 1 }
+	cases := []struct {
+		name         string
+		base, jitter time.Duration
+		int64n       func(int64) int64
+		want         time.Duration
+	}{
+		{"no jitter", time.Minute, 0, highest, time.Minute},
+		{"lowest draw", time.Minute, time.Second, lowest, time.Minute},
+		{"highest draw", time.Minute, time.Second, highest, time.Minute + time.Second - 1},
+		{"negative base clamps", -time.Second, 0, lowest, 0},
+	}
+	for _, c := range cases {
+		if got := jitterDelay(c.base, c.jitter, c.int64n); got != c.want {
+			t.Errorf("%s: jitterDelay = %v, want %v", c.name, got, c.want)
+		}
+	}
+	interval, jitter := 15*time.Minute, 90*time.Second
+	for range 1000 {
+		d := jitterDelay(interval-jitter/2, jitter, rand.Int64N)
+		if d < interval-jitter/2 || d >= interval+jitter/2 {
+			t.Fatalf("tick delay %v outside [%v, %v)", d, interval-jitter/2, interval+jitter/2)
+		}
+		if f := jitterDelay(0, jitter, rand.Int64N); f < 0 || f >= jitter {
+			t.Fatalf("first delay %v outside [0, %v)", f, jitter)
+		}
 	}
 }

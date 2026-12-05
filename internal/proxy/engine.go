@@ -28,6 +28,9 @@ import (
 
 const fetchLockTTL = 30 * time.Second
 
+// staleRetryWindow caps how long a copy served stale stays fresh before upstream is retried.
+const staleRetryWindow = 60 * time.Second
+
 const (
 	accessLogBufferSize = 4096
 	accessLogBatchSize  = 128
@@ -205,13 +208,9 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 		if isNetworkError(err) {
 			e.circuit.RecordFailure(ctx, remote.BreakerName())
 		}
-		if up && remote.StaleOnError && isNetworkError(err) {
-			_ = e.cache.SetTTL(ctx, remote.Name, path, ttl)
-			stale, serr := e.serveFromStore(ctx, remote, path)
-			if serr == nil {
-				slog.Warn("serving stale on upstream error", "remote", remote.Name, "path", path, "error", err)
-				stale.Source = "cache"
-				e.logAccess(remote.Name, path, true, stale.Size, 0)
+		if (remote.StaleOnError && (isNetworkError(err) || upstreamStatus(err) >= 500)) || upstreamStatus(err) == http.StatusTooManyRequests {
+			if stale := e.serveStale(ctx, remote, path, up, err); stale != nil {
+				_ = e.cache.SetTTL(ctx, remote.Name, path, staleTTL(ttl))
 				return stale, nil
 			}
 		}
@@ -221,6 +220,40 @@ func (e *Engine) Fetch(ctx context.Context, remote models.Remote, path string, p
 	e.circuit.RecordSuccess(ctx, remote.BreakerName())
 	e.logAccess(remote.Name, path, false, result.Size, upstreamMS)
 	return result, nil
+}
+
+// serveStale returns the stored copy of path after an upstream failure, or nil
+// when the store is down or holds no copy.
+func (e *Engine) serveStale(ctx context.Context, remote models.Remote, path string, up bool, cause error) *FetchResult {
+	if !up {
+		return nil
+	}
+	stale, err := e.serveFromStore(ctx, remote, path)
+	if err != nil {
+		return nil
+	}
+	slog.Warn("serving stale on upstream error", "remote", remote.Name, "path", path, "error", cause)
+	stale.Source = "cache"
+	e.logAccess(remote.Name, path, true, stale.Size, 0)
+	return stale
+}
+
+// staleTTL is the freshness re-armed after serving stale: the path's TTL, at
+// most staleRetryWindow (a 0 TTL never expires, so it gets the window too).
+func staleTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 || ttl > staleRetryWindow {
+		return staleRetryWindow
+	}
+	return ttl
+}
+
+// upstreamStatus is the HTTP status of an upstream reply carried by err, or 0.
+func upstreamStatus(err error) int {
+	var pe *ProxyError
+	if errors.As(err, &pe) && pe.Upstream {
+		return pe.Status
+	}
+	return 0
 }
 
 // Evict drops path from every cache layer (artifact row, index object, Redis
@@ -433,19 +466,22 @@ func (e *Engine) headUpstreamOnce(ctx context.Context, remote models.Remote, pat
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
 		token, _, terr := fetchBearerToken(ctx, resp.Header.Get("Www-Authenticate"), remote)
+		if upstreamStatus(terr) != 0 || isNetworkError(terr) {
+			return nil, terr
+		}
 		if terr == nil && token != "" {
 			resp, err = doHead(http.Header{"Authorization": []string{"Bearer " + token}})
 			if err != nil {
 				return nil, &UpstreamError{Err: err}
 			}
 		} else {
-			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401"}
+			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401", Upstream: true}
 		}
 	}
 	_ = resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode)}
+		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode), Upstream: true}
 	}
 	if class == ClassImmutable {
 		if err := e.checkQuarantine(ctx, remote, path, resp.Header); err != nil {
@@ -513,6 +549,9 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
 		token, err := e.cachedBearerToken(ctx, resp.Header.Get("Www-Authenticate"), remote)
+		if upstreamStatus(err) != 0 || isNetworkError(err) {
+			return nil, err
+		}
 		if err == nil && token != "" {
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 			req2.Header.Set("Authorization", "Bearer "+token)
@@ -522,13 +561,13 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 				return nil, &UpstreamError{Err: err}
 			}
 		} else {
-			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401"}
+			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401", Upstream: true}
 		}
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode)}
+		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode), Upstream: true}
 	}
 
 	contentType := prov.ContentType(path)
@@ -937,10 +976,13 @@ func fetchBearerToken(ctx context.Context, wwwAuth string, remote models.Remote)
 
 	resp, err := clientForRemote(remote).Do(req)
 	if err != nil {
-		return "", 0, err
+		return "", 0, &UpstreamError{Err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return "", 0, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream token endpoint returned %d", resp.StatusCode), Upstream: true}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, fmt.Errorf("token endpoint returned %d", resp.StatusCode)
 	}
@@ -969,6 +1011,8 @@ type ProxyError struct {
 	Available time.Time
 	// RetryAfter, in seconds, is sent as Retry-After when set.
 	RetryAfter int
+	// Upstream marks a status relayed from an upstream reply.
+	Upstream bool
 }
 
 func (e *ProxyError) Error() string { return e.Message }

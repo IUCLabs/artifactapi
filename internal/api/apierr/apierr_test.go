@@ -24,6 +24,7 @@ func TestLookup(t *testing.T) {
 		{"closed pool", errors.New("closed pool"), http.StatusServiceUnavailable, RetryAfterSeconds},
 		{"pg error", &pgconn.PgError{Code: "57P01"}, http.StatusServiceUnavailable, RetryAfterSeconds},
 		{"deadline", context.DeadlineExceeded, http.StatusServiceUnavailable, RetryAfterSeconds},
+		{"canceled error live request", fmt.Errorf("query: %w", context.Canceled), http.StatusServiceUnavailable, RetryAfterSeconds},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -47,7 +48,6 @@ func TestUnavailableCanceled(t *testing.T) {
 		req  *http.Request
 		err  error
 	}{
-		{"canceled error", httptest.NewRequest(http.MethodGet, "/", nil), fmt.Errorf("query: %w", context.Canceled)},
 		{"canceled request", httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil), errors.New("conn closed")},
 	}
 	for _, tc := range cases {

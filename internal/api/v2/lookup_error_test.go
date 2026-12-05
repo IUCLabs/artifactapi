@@ -64,7 +64,7 @@ func TestProbeLookupStatus(t *testing.T) {
 	if code, resp := probe(lookupRouter(testDBOrSkip(t))); code != http.StatusOK || resp.Status != http.StatusNotFound {
 		t.Errorf("missing remote = %d/%d, want 200/404", code, resp.Status)
 	}
-	if code, resp := probe(lookupRouter(closedDB(t))); code != http.StatusServiceUnavailable || resp.Status != http.StatusServiceUnavailable {
-		t.Errorf("dead db = %d/%d, want 503/503", code, resp.Status)
+	if code, resp := probe(lookupRouter(closedDB(t))); code != http.StatusOK || resp.Status != http.StatusServiceUnavailable {
+		t.Errorf("dead db = %d/%d, want 200/503", code, resp.Status)
 	}
 }

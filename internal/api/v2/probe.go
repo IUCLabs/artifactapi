@@ -61,7 +61,7 @@ func (h *ProbeHandler) probe(w http.ResponseWriter, r *http.Request) {
 	remote, err := h.db.GetRemote(r.Context(), req.Remote)
 	if err != nil && !apierr.NotFound(err) {
 		if apierr.Unavailable(w, r, "remote", req.Remote, err) {
-			writeJSON(w, http.StatusServiceUnavailable, probeResponse{Status: http.StatusServiceUnavailable, Error: apierr.UnavailableMsg})
+			writeJSON(w, http.StatusOK, probeResponse{Status: http.StatusServiceUnavailable, Error: apierr.UnavailableMsg})
 		}
 		return
 	}

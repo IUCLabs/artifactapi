@@ -20,8 +20,8 @@ const (
 func NotFound(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 
 // Canceled reports whether the lookup failed because the client went away.
-func Canceled(r *http.Request, err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled)
+func Canceled(r *http.Request) bool {
+	return errors.Is(r.Context().Err(), context.Canceled)
 }
 
 // Unavailable handles a failed lookup. It returns false when the client
@@ -29,7 +29,7 @@ func Canceled(r *http.Request, err error) bool {
 // logs the outage and sets Retry-After; the caller writes the 503 body in its
 // own wire format.
 func Unavailable(w http.ResponseWriter, r *http.Request, kind, name string, err error) bool {
-	if Canceled(r, err) {
+	if Canceled(r) {
 		slog.Debug("repository lookup canceled", "kind", kind, "name", name, "error", err)
 		return false
 	}

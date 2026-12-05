@@ -13,7 +13,10 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/prometheus/client_golang/prometheus/testutil"
+
 	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -205,5 +208,28 @@ func TestGitHubAppsHideStoreErrors(t *testing.T) {
 		if code != 500 || strings.Contains(body, "secret detail") {
 			t.Errorf("%s %s = %d %q; want 500 without the store error", c.method, c.path, code, body)
 		}
+	}
+}
+
+type deletingAppStore struct{ GitHubAppStore }
+
+func (deletingAppStore) DeleteGitHubApp(context.Context, string) error { return nil }
+
+func TestGitHubAppDeleteDropsSeries(t *testing.T) {
+	metrics.GitHubRateLimitRemaining.WithLabelValues("app/del-me").Set(5)
+	metrics.GitHubTokenMints.WithLabelValues("app/del-me", "success").Inc()
+	metrics.GitHubRateLimitRemaining.WithLabelValues("app/keep-me").Set(6)
+
+	if code, body := call(t, NewGitHubAppsHandler(deletingAppStore{}, nil).Routes(), "DELETE", "/del-me", ""); code != http.StatusNoContent {
+		t.Fatalf("DELETE = %d %s", code, body)
+	}
+	if got := testutil.ToFloat64(metrics.GitHubTokenMints.WithLabelValues("app/del-me", "success")); got != 0 {
+		t.Errorf("mints after delete = %v, want series dropped", got)
+	}
+	if got := testutil.ToFloat64(metrics.GitHubRateLimitRemaining.WithLabelValues("app/del-me")); got != 0 {
+		t.Errorf("rate limit after delete = %v, want series dropped", got)
+	}
+	if got := testutil.ToFloat64(metrics.GitHubRateLimitRemaining.WithLabelValues("app/keep-me")); got != 6 {
+		t.Errorf("other app rate limit = %v, want 6", got)
 	}
 }

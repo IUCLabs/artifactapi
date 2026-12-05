@@ -109,7 +109,7 @@ func (a *Apps) refresh(ctx context.Context, name string) (Credential, error) {
 		updatedAt, err := a.store.GitHubAppUpdatedAt(ctx, name)
 		switch {
 		case errors.Is(err, models.ErrGitHubAppNotFound):
-			a.forget(name)
+			a.drop(name)
 			return nil, fmt.Errorf("github app %q: %w", name, err)
 		case err != nil:
 			return serveStale("revalidation", err), nil
@@ -120,7 +120,7 @@ func (a *Apps) refresh(ctx context.Context, name string) (Credential, error) {
 
 	app, err := a.store.GetGitHubApp(ctx, name)
 	if errors.Is(err, models.ErrGitHubAppNotFound) {
-		a.forget(name)
+		a.drop(name)
 		return nil, fmt.Errorf("github app %q: %w", name, err)
 	}
 	if err != nil {
@@ -196,6 +196,12 @@ func (a *Apps) forget(name string) {
 	a.mu.Unlock()
 }
 
+// drop forgets an app that no longer exists, along with its metric series.
+func (a *Apps) drop(name string) {
+	a.forget(name)
+	metrics.ForgetGitHubApp(name)
+}
+
 var (
 	appsMu sync.RWMutex
 	apps   *Apps
@@ -263,14 +269,15 @@ func RemoteToken(ctx context.Context, reg *Apps, remote models.Remote, server Cr
 	return "", nil
 }
 
-// Do sends a GitHub request for remote, recording the rate limit seen under
-// its credential label and the round trip as an upstream request.
+// Do sends a GitHub request for remote, recording the round trip as an upstream
+// request and the rate limit seen under its credential label. A remote's own
+// basic credential is not recorded: one series cannot tell those remotes apart.
 func Do(client httpDoer, req *http.Request, remote models.Remote, server Credential) (*http.Response, error) {
 	start := time.Now()
 	resp, err := client.Do(req)
 	metrics.ObserveUpstream(remote.Name, start, resp, err)
-	if err == nil {
-		metrics.ObserveGitHubRateLimit(CredentialLabel(remote, server), resp.Header)
+	if label := CredentialLabel(remote, server); err == nil && label != "basic" {
+		metrics.ObserveGitHubRateLimit(label, resp.Header)
 	}
 	return resp, err
 }

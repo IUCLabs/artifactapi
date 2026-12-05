@@ -118,3 +118,10 @@ func RunRefresh(ctx context.Context, interval time.Duration, refresh func(contex
 		}
 	}
 }
+
+// ForgetGitHubApp drops the series labelled with the API-managed app name.
+func ForgetGitHubApp(name string) {
+	label := "app/" + name
+	GitHubRateLimitRemaining.DeleteLabelValues(label)
+	GitHubTokenMints.DeletePartialMatch(prometheus.Labels{"app": label})
+}

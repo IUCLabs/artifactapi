@@ -318,7 +318,7 @@ additive and idempotent for the same reason; a test enforces it.
 | `artifactapi_upstream_requests_total` | counter | `remote`, `code` (`2xx`, `3xx`, `401`, `403`, `404`, `429`, `4xx`, `5xx`) |
 | `artifactapi_upstream_request_duration_seconds` | histogram | `remote` |
 | `artifactapi_upstream_errors_total` | counter | `remote`, `kind` (`timeout`, `dns`, `connection_refused`, `connection_reset`, `connection`, `tls`, `other`) |
-| `artifactapi_github_rate_limit_remaining` | gauge | `credential` (`app/<name>`, `basic`, `server`, `anonymous`) |
+| `artifactapi_github_rate_limit_remaining` | gauge | `credential` (`app/<name>`, `server`, `anonymous`); remotes using their own username/password are not recorded |
 | `artifactapi_github_sync_scans_total` | counter | `syncer`, `remote`, `result` (`changed`, `unchanged`, `error`) |
 | `artifactapi_github_sync_scan_duration_seconds` | histogram | `syncer` |
 | `artifactapi_github_sync_last_success_timestamp_seconds` | gauge | `syncer`, `remote` |
@@ -351,6 +351,7 @@ additive and idempotent for the same reason; a test enforces it.
 - **Upstream** series count every upstream round trip, including GitHub syncer calls; a round trip canceled by its client is not counted. GitHub syncer scans count under `syncer` `github_rpm`, `github_deb` or `github_alpine`.
 - `get` S3 latency is the time to object metadata; not-found is a miss, not an error. Redis errors exclude nil replies. A call canceled by its client is not an S3 or Redis error.
 - `stored_*` gauges are refreshed from the database every 5 minutes, never per scrape. Every configured remote and local repo has a series, `0` when empty; they cover cached artifacts of remotes and files of local repos, each under the repo name; `stored_bytes` sums the distinct blobs a repo references, so a blob shared across repos counts under each.
+- `app/<name>` series are dropped when the GitHub App is deleted.
 - Series labelled with a remote are dropped when it is deleted and on the next refresh; a request still in flight at deletion can recreate them until that refresh.
 
 ## Environment Variables

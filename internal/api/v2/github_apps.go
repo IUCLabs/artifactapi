@@ -13,6 +13,7 @@ import (
 
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/githubauth"
+	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -143,6 +144,7 @@ func (h *GitHubAppsHandler) del(w http.ResponseWriter, r *http.Request) {
 		slog.Error("delete github app", "name", name, "err", err)
 		http.Error(w, "failed to delete github app", http.StatusInternalServerError)
 	default:
+		metrics.ForgetGitHubApp(name)
 		w.WriteHeader(http.StatusNoContent)
 	}
 }

@@ -69,6 +69,29 @@ func (db *DB) GetLocalFile(ctx context.Context, repoName, filePath string) (*Loc
 	return &f, nil
 }
 
+// GetLocalFileWithRemote fetches a local file and its repo's settings in one
+// query; when the repo row is gone the remote carries only the repo name.
+func (db *DB) GetLocalFileWithRemote(ctx context.Context, repoName, filePath string) (*LocalFile, models.Remote, error) {
+	remote := models.Remote{Name: repoName}
+	row := db.Pool.QueryRow(ctx, `
+		SELECT f.id, f.repo_name, f.file_path, f.content_hash, f.created_at,
+			COALESCE(r.package_type, ''), r.patterns, r.blocklist, r.mutable_patterns, r.immutable_patterns
+		FROM local_files f
+		LEFT JOIN remotes r ON r.name = f.repo_name
+		WHERE f.repo_name = $1 AND f.file_path = $2
+	`, repoName, filePath)
+
+	var f LocalFile
+	if err := row.Scan(&f.ID, &f.RepoName, &f.FilePath, &f.ContentHash, &f.CreatedAt,
+		&remote.PackageType, &remote.Patterns, &remote.Blocklist, &remote.MutablePatterns, &remote.ImmutablePatterns); err != nil {
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil, remote, nil
+		}
+		return nil, remote, err
+	}
+	return &f, remote, nil
+}
+
 func (db *DB) ListLocalFiles(ctx context.Context, repoName string, limit, offset int) ([]LocalFile, error) {
 	rows, err := db.Pool.Query(ctx, `
 		SELECT id, repo_name, file_path, content_hash, created_at

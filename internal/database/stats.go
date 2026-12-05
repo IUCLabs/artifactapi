@@ -223,8 +223,10 @@ func remoteStorage(ctx context.Context, conn *pgxpool.Conn) ([]RemoteStorageRow,
 }
 
 // StorageLeader runs the storage query on at most one replica: it holds a
-// session advisory lock on a dedicated connection until a query fails or
-// Release is called, so a dead leader's lock frees with its session.
+// session advisory lock on a dedicated connection until a ping or query fails
+// or Release is called. A crashed leader's lock frees when postgres notices
+// its session is gone; behind a session-mode pooler a lost node can hold it
+// until TCP keepalive gives up.
 type StorageLeader struct {
 	db   *DB
 	mu   sync.Mutex
@@ -238,6 +240,11 @@ func (db *DB) NewStorageLeader() *StorageLeader { return &StorageLeader{db: db} 
 func (l *StorageLeader) RemoteStorage(ctx context.Context) ([]RemoteStorageRow, bool, error) {
 	l.mu.Lock()
 	defer l.mu.Unlock()
+	if l.conn != nil {
+		if err := l.conn.Ping(ctx); err != nil {
+			l.drop(ctx)
+		}
+	}
 	if l.conn == nil {
 		conn, err := l.db.Pool.Acquire(ctx)
 		if err != nil {
@@ -282,4 +289,13 @@ func (l *StorageLeader) release(ctx context.Context) {
 		return
 	}
 	conn.Release()
+}
+
+// drop closes the held connection without unlocking, ending its session.
+func (l *StorageLeader) drop(ctx context.Context) {
+	conn := l.conn
+	l.conn = nil
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), storageUnlockWait)
+	defer cancel()
+	_ = conn.Hijack().Close(ctx)
 }

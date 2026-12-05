@@ -654,3 +654,38 @@ func TestStorageLeaderIsExclusive(t *testing.T) {
 		t.Fatalf("after release: ok=%v err=%v, want lock", ok, err)
 	}
 }
+
+func TestStorageLeaderDropsLockOnError(t *testing.T) {
+	requireDB(t)
+	a, b := testDB.NewStorageLeader(), testDB.NewStorageLeader()
+	defer a.Release(ctx())
+	defer b.Release(ctx())
+
+	if _, ok, err := a.RemoteStorage(ctx()); err != nil || !ok {
+		t.Fatalf("first leader: ok=%v err=%v, want lock", ok, err)
+	}
+	cancelled, cancel := context.WithCancel(ctx())
+	cancel()
+	if _, ok, err := a.RemoteStorage(cancelled); err == nil || ok {
+		t.Fatalf("cancelled query: ok=%v err=%v, want error", ok, err)
+	}
+	if _, ok, err := b.RemoteStorage(ctx()); err != nil || !ok {
+		t.Fatalf("after leader error: ok=%v err=%v, want lock", ok, err)
+	}
+}
+
+func TestStorageLeaderReacquiresAfterDeadConn(t *testing.T) {
+	requireDB(t)
+	a := testDB.NewStorageLeader()
+	defer a.Release(ctx())
+
+	if _, ok, err := a.RemoteStorage(ctx()); err != nil || !ok {
+		t.Fatalf("first leader: ok=%v err=%v, want lock", ok, err)
+	}
+	if err := a.conn.Conn().Close(ctx()); err != nil {
+		t.Fatalf("close held conn: %v", err)
+	}
+	if _, ok, err := a.RemoteStorage(ctx()); err != nil || !ok {
+		t.Fatalf("after dead conn: ok=%v err=%v, want lock reacquired", ok, err)
+	}
+}

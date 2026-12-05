@@ -265,7 +265,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 		t.Fatalf("scan: %v", err)
 	}
 	path := g.DownloadPath(privateRPM)
-	flip := []string{remote.Name + "/*", "github/acme/tools/releases/download/*"}
+	flip := testsupport.FlipEvictions(remote.Name, "github", "acme/tools")
 	if got := ev.Paths(); !reflect.DeepEqual(got, flip) {
 		t.Fatalf("first private sync evicted %v, want %v", got, flip)
 	}
@@ -376,7 +376,7 @@ func TestGitHubPublicToPrivateFlipEvictsRemote(t *testing.T) {
 	if private, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); !private {
 		t.Fatal("flip not recorded")
 	}
-	flip := []string{remote.Name + "/*", "github/acme/tools/releases/download/*"}
+	flip := testsupport.FlipEvictions(remote.Name, "github", "acme/tools")
 	if got := ev.Paths(); !reflect.DeepEqual(got, flip) {
 		t.Fatalf("evicted %v, want %v", got, flip)
 	}

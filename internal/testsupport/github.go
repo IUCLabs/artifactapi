@@ -276,6 +276,7 @@ type RepoVisibility struct {
 	mu      sync.Mutex
 	private map[string]bool
 	etag    map[string]string
+	pending map[string]bool
 }
 
 func (v *RepoVisibility) GitHubRepoState(_ context.Context, _ models.PackageType, remoteName string) (bool, string, error) {
@@ -292,6 +293,30 @@ func (v *RepoVisibility) SetGitHubRepoState(_ context.Context, _ models.PackageT
 	}
 	v.private[remoteName], v.etag[remoteName] = private, etag
 	return nil
+}
+
+func (v *RepoVisibility) ReleasesEvictPending(_ context.Context, _ models.PackageType, remoteName string) (bool, error) {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	return v.pending[remoteName], nil
+}
+
+func (v *RepoVisibility) SetReleasesEvictPending(_ context.Context, _ models.PackageType, remoteName string, pending bool) error {
+	v.mu.Lock()
+	defer v.mu.Unlock()
+	if v.pending == nil {
+		v.pending = map[string]bool{}
+	}
+	v.pending[remoteName] = pending
+	return nil
+}
+
+// FlipEvictions is what a public→private flip evicts when nothing is listed:
+// the remote, then the repo's releases_remote prefixes before and after the
+// flag is recorded.
+func FlipEvictions(remoteName, releasesRemote, fullName string) []string {
+	shared := []string{releasesRemote + "/" + fullName + "/releases/download/*", releasesRemote + "//" + fullName + "/releases/download/*"}
+	return append(append([]string{remoteName + "/*"}, shared...), shared...)
 }
 
 // EvictRecorder is a provider.CacheEvictor that records the paths it evicts

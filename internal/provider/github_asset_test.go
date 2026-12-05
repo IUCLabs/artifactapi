@@ -94,8 +94,7 @@ func TestFetchGitHubRepoPrivateFlipEvictsReleasesRemotePrefix(t *testing.T) {
 	if err != nil || !private {
 		t.Fatalf("flip = %v, %v", private, err)
 	}
-	want := []string{"acme-rpm/*", "github/acme/tools/releases/download/*"}
-	if !reflect.DeepEqual(ev.paths, want) {
+	if want := testsupport.FlipEvictions("acme-rpm", "github", "acme/tools"); !reflect.DeepEqual(ev.paths, want) {
 		t.Fatalf("evicted %v, want %v", ev.paths, want)
 	}
 }
@@ -123,7 +122,8 @@ func TestFetchGitHubRepoPrivateReleasesRemoteEvictFailureKeepsFlag(t *testing.T)
 	if private, _, _ := store.GitHubRepoState(ctx, remote.PackageType, remote.Name); !private {
 		t.Fatal("retry did not record private")
 	}
-	if n := len(ev.paths); n == 0 || ev.paths[n-1] != "github/acme/tools/releases/download/*" {
+	want := testsupport.FlipEvictions("acme-rpm", "github", "acme/tools")
+	if n := len(ev.paths); n < len(want) || !reflect.DeepEqual(ev.paths[n-len(want):], want) {
 		t.Fatalf("retry evicted %v", ev.paths)
 	}
 }
@@ -201,7 +201,7 @@ func TestFetchGitHubRepoPrivateFlipUsesFullName(t *testing.T) {
 	if err := flip(t, remote, private, &flipStore{}, ev); err != nil {
 		t.Fatal(err)
 	}
-	if want := []string{"acme-rpm/*", "github/Acme/Tools/releases/download/*"}; !reflect.DeepEqual(ev.paths, want) {
+	if want := testsupport.FlipEvictions("acme-rpm", "github", "Acme/Tools"); !reflect.DeepEqual(ev.paths, want) {
 		t.Fatalf("evicted %v, want %v", ev.paths, want)
 	}
 }
@@ -271,8 +271,11 @@ func TestFetchGitHubRepoPrivateFlipEvictsListedVariants(t *testing.T) {
 	want := []string{
 		"acme-rpm/*",
 		"github/acme/tools/releases/download/*",
+		"github//acme/tools/releases/download/*",
 		"github/ACME/TOOLS/releases/download/v1/a.rpm",
 		"github/%61cme/tools/releases/download/v1/a.rpm",
+		"github/acme/tools/releases/download/*",
+		"github//acme/tools/releases/download/*",
 	}
 	if !reflect.DeepEqual(ev.paths, want) {
 		t.Fatalf("evicted %v, want %v", ev.paths, want)
@@ -290,7 +293,7 @@ func TestFetchGitHubRepoPrivateFlipBatchesListedVariants(t *testing.T) {
 	if err := flip(t, remote, private, store, ev); err != nil {
 		t.Fatal(err)
 	}
-	if store.calls != 2 || len(ev.paths) != 2+len(cached) {
+	if store.calls != 3 || len(ev.paths) != 5+len(cached) {
 		t.Fatalf("calls = %d, evicted %d", store.calls, len(ev.paths))
 	}
 
@@ -303,8 +306,8 @@ func TestFetchGitHubRepoPrivateFlipBatchesListedVariants(t *testing.T) {
 	if err := flip(t, remote, private, endless, &flipEvictor{}); err == nil {
 		t.Fatal("unbounded listing must fail the flip")
 	}
-	if endless.calls != releaseEvictMaxBatches {
-		t.Fatalf("calls = %d, want %d", endless.calls, releaseEvictMaxBatches)
+	if endless.calls != releaseEvictMaxBatches+1 {
+		t.Fatalf("calls = %d, want %d", endless.calls, releaseEvictMaxBatches+1)
 	}
 	if p, _, _ := endless.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); p {
 		t.Fatal("unfinished eviction recorded the flip")
@@ -320,5 +323,113 @@ func TestFetchGitHubRepoPrivateFlipListFailureKeepsFlag(t *testing.T) {
 	}
 	if p, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); p {
 		t.Fatal("failed listing recorded the flip")
+	}
+}
+
+func smallEvictBatches(t *testing.T, batch, maxBatches int) {
+	t.Helper()
+	b, m := releaseEvictBatch, releaseEvictMaxBatches
+	releaseEvictBatch, releaseEvictMaxBatches = batch, maxBatches
+	t.Cleanup(func() { releaseEvictBatch, releaseEvictMaxBatches = b, m })
+}
+
+func TestFetchGitHubRepoPrivateFlipEvictsExactlyTheCap(t *testing.T) {
+	smallEvictBatches(t, 2, 2)
+	for _, tc := range []struct {
+		cached int
+		ok     bool
+	}{{4, true}, {5, false}} {
+		srv, private := flipRepoServer(t, "acme/tools")
+		remote := models.Remote{Name: "acme-rpm", PackageType: models.PackageGitHubRPM, BaseURL: srv.URL, ReleasesRemote: "github", GitHubApp: "ci"}
+		store := &listingStore{}
+		for i := range tc.cached {
+			store.cached = append(store.cached, fmt.Sprintf("ACME/tools/releases/download/v1/%d", i))
+		}
+		err := flip(t, remote, private, store, &flipEvictor{})
+		if (err == nil) != tc.ok {
+			t.Fatalf("%d cached: err = %v, want ok %v", tc.cached, err, tc.ok)
+		}
+		if p, _, _ := store.GitHubRepoState(context.Background(), remote.PackageType, remote.Name); p != tc.ok {
+			t.Fatalf("%d cached: recorded private = %v", tc.cached, p)
+		}
+	}
+}
+
+type recacheStore struct {
+	listingStore
+	ev      *flipEvictor
+	recache string
+	failOn  string
+}
+
+func (s *recacheStore) SetGitHubRepoState(ctx context.Context, pt models.PackageType, remoteName string, private bool, etag string) error {
+	if private {
+		if s.recache != "" {
+			s.cached = append(s.cached, s.recache)
+		}
+		s.ev.failOn = s.failOn
+	}
+	return s.listingStore.SetGitHubRepoState(ctx, pt, remoteName, private, etag)
+}
+
+func TestFetchGitHubRepoPrivateFlipEvictsAgainAfterRecording(t *testing.T) {
+	srv, private := flipRepoServer(t, "acme/tools")
+	remote := models.Remote{Name: "acme-rpm", PackageType: models.PackageGitHubRPM, BaseURL: srv.URL, ReleasesRemote: "github", GitHubApp: "ci"}
+	ev := &flipEvictor{}
+	store := &recacheStore{ev: ev, recache: "acme/Tools/releases/download/v1/late.rpm"}
+	if err := flip(t, remote, private, store, ev); err != nil {
+		t.Fatal(err)
+	}
+	if n := len(ev.paths); n == 0 || ev.paths[n-1] != "github/acme/Tools/releases/download/v1/late.rpm" {
+		t.Fatalf("download cached before the flag was recorded not evicted: %v", ev.paths)
+	}
+	if p, _ := store.ReleasesEvictPending(context.Background(), remote.PackageType, remote.Name); p {
+		t.Fatal("successful second pass left the eviction pending")
+	}
+}
+
+func TestFetchGitHubRepoPrivateSecondPassFailureRetriesNextSync(t *testing.T) {
+	g, remote, hdr := flipFixture(t)
+	g.SetPublic()
+	ev := &flipEvictor{}
+	store := &recacheStore{ev: ev, failOn: "github"}
+	ctx := context.Background()
+	if _, err := FetchGitHubRepoPrivate(ctx, http.DefaultClient, remote, hdr, store, ev); err != nil {
+		t.Fatalf("public sync: %v", err)
+	}
+	g.SetPrivate()
+	if _, err := FetchGitHubRepoPrivate(ctx, http.DefaultClient, remote, hdr, store, ev); err == nil {
+		t.Fatal("failed second pass must fail the sync")
+	}
+	if p, _, _ := store.GitHubRepoState(ctx, remote.PackageType, remote.Name); !p {
+		t.Fatal("flag not recorded before the second pass")
+	}
+	if p, _ := store.ReleasesEvictPending(ctx, remote.PackageType, remote.Name); !p {
+		t.Fatal("failed second pass did not leave the eviction pending")
+	}
+
+	ev.failOn, store.failOn, ev.paths = "", "", nil
+	store.cached = []string{"ACME/tools/releases/download/v1/a.rpm"}
+	_, before := g.RepoHits()
+	if private, err := FetchGitHubRepoPrivate(ctx, http.DefaultClient, remote, hdr, store, ev); err != nil || !private {
+		t.Fatalf("retry = %v, %v", private, err)
+	}
+	if _, after := g.RepoHits(); after != before {
+		t.Fatal("pending retry was answered by a 304")
+	}
+	want := []string{"github/acme/tools/releases/download/*", "github//acme/tools/releases/download/*", "github/ACME/tools/releases/download/v1/a.rpm"}
+	if !reflect.DeepEqual(ev.paths, want) {
+		t.Fatalf("retry evicted %v, want %v", ev.paths, want)
+	}
+	if p, _ := store.ReleasesEvictPending(ctx, remote.PackageType, remote.Name); p {
+		t.Fatal("successful retry left the eviction pending")
+	}
+
+	ev.paths = nil
+	if _, err := FetchGitHubRepoPrivate(ctx, http.DefaultClient, remote, hdr, store, ev); err != nil {
+		t.Fatal(err)
+	}
+	if _, after := g.RepoHits(); after != before+1 || len(ev.paths) != 0 {
+		t.Fatalf("settled sync: 304s %d→%d, evicted %v", before, after, ev.paths)
 	}
 }

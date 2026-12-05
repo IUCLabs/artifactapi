@@ -66,6 +66,40 @@ func TestGitHubRepoPrivateAndAssetIDs(t *testing.T) {
 	}
 }
 
+func TestReleasesEvictPending(t *testing.T) {
+	requireDB(t)
+	r := models.Remote{Name: "pending-deb", PackageType: models.PackageGitHubDeb, RepoType: models.RepoTypeRemote, BaseURL: "https://api.github.com/repos/a/b"}
+	if err := testDB.CreateRemote(ctx(), &r); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = testDB.DeleteRemote(ctx(), r.Name) })
+
+	if p, err := testDB.ReleasesEvictPending(ctx(), r.PackageType, r.Name); err != nil || p {
+		t.Fatalf("unsynced pending = %v, %v", p, err)
+	}
+	if err := testDB.SetReleasesEvictPending(ctx(), r.PackageType, r.Name, true); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.SetGitHubRepoState(ctx(), r.PackageType, r.Name, true, `"e"`); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := testDB.ReleasesEvictPending(ctx(), r.PackageType, r.Name); err != nil || !p {
+		t.Fatalf("pending = %v, %v; want true", p, err)
+	}
+	if p, err := testDB.ReleasesEvictPending(ctx(), models.PackageGitHubRPM, r.Name); err != nil || p {
+		t.Fatalf("rpm state pending = %v, %v; want false", p, err)
+	}
+	if err := testDB.SetReleasesEvictPending(ctx(), r.PackageType, r.Name, false); err != nil {
+		t.Fatal(err)
+	}
+	if p, err := testDB.ReleasesEvictPending(ctx(), r.PackageType, r.Name); err != nil || p {
+		t.Fatalf("cleared pending = %v, %v", p, err)
+	}
+	if private, etag, err := testDB.GitHubRepoState(ctx(), r.PackageType, r.Name); err != nil || !private || etag != `"e"` {
+		t.Fatalf("state = %v, %q, %v", private, etag, err)
+	}
+}
+
 func TestUpdateRemoteClearsETagOnGitHubAppChange(t *testing.T) {
 	requireDB(t)
 	app := models.GitHubApp{Name: "etag-app", AppID: 1, InstallationID: 2, APIBaseURL: "https://api.github.com", PrivateKey: testAppKeyPEM(t)}
@@ -169,6 +203,9 @@ func TestReleaseDownloadPaths(t *testing.T) {
 	})
 	hash := seedBlob(t, "releasedownloadpaths")
 	match := []string{
+		"/acme/tools/releases/download/v1/a.rpm",
+		"//acme/tools/releases/download/v1/a.rpm",
+		"%2Facme/tools/releases/download/v1/a.rpm",
 		"%41cme/tools/releases/download/v1/a.rpm",
 		"%61cme/tools/releases/download/v1/a.rpm",
 		"ACME/TOOLS/releases/download/v1/a.rpm",
@@ -182,13 +219,14 @@ func TestReleaseDownloadPaths(t *testing.T) {
 		"other/tools/releases/download/v1/a.rpm",
 		"acme/tools/archive/v1.tar.gz",
 		"x/acme/tools/releases/download/v1/a.rpm",
+		"/x/acme/tools/releases/download/v1/a.rpm",
 	}
 	for _, p := range append(append([]string{}, match...), keep...) {
 		if err := testDB.UpsertArtifact(ctx(), "rel-gh", p, hash, ""); err != nil {
 			t.Fatal(err)
 		}
 	}
-	if err := testDB.UpsertArtifact(ctx(), "rel-other", match[4], hash, ""); err != nil {
+	if err := testDB.UpsertArtifact(ctx(), "rel-other", "acme/tools/releases/download/v1/a.rpm", hash, ""); err != nil {
 		t.Fatal(err)
 	}
 

@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"path"
 	"regexp"
@@ -59,18 +60,35 @@ func GitHubPrivateDownloads(remote models.Remote) bool {
 	return remote.GitHubApp != "" && remote.GitHubPrivate
 }
 
+// ReleasesEvictMarker records that a private remote's repo downloads may still
+// be cached in its releases_remote, so later syncs repeat that eviction.
+type ReleasesEvictMarker interface {
+	ReleasesEvictPending(ctx context.Context, pt models.PackageType, remoteName string) (bool, error)
+	SetReleasesEvictPending(ctx context.Context, pt models.PackageType, remoteName string, pending bool) error
+}
+
 // FetchGitHubRepoPrivate reads the repo's private flag from GET base_url and
 // records it on store. It sends the stored repo ETag, so an unchanged repo is
 // an uncounted 304 answered from the stored flag. A public→private flip first
 // evicts every download the remote cached, and the repo's downloads in its
-// releases_remote, and records nothing if that fails.
+// releases_remote, and records nothing if that fails. Once the flag is
+// recorded the releases_remote eviction runs again, since that remote served
+// the repo until then, and is retried by later syncs until it succeeds.
 func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote models.Remote, hdr http.Header, store any, ev CacheEvictor) (bool, error) {
 	s, hasStore := store.(GitHubAssetStore)
-	var stored bool
+	marker, hasMarker := store.(ReleasesEvictMarker)
+	hasMarker = hasMarker && hasStore
+	var stored, pending bool
 	var etag string
 	if hasStore {
 		var err error
 		if stored, etag, err = s.GitHubRepoState(ctx, remote.PackageType, remote.Name); err != nil {
+			return false, err
+		}
+	}
+	if hasMarker {
+		var err error
+		if pending, err = marker.ReleasesEvictPending(ctx, remote.PackageType, remote.Name); err != nil {
 			return false, err
 		}
 	}
@@ -84,7 +102,7 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 			req.Header.Add(k, v)
 		}
 	}
-	if etag != "" {
+	if etag != "" && !pending {
 		req.Header.Set("If-None-Match", etag)
 	}
 	resp, err := client.Do(req)
@@ -92,7 +110,7 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 		return false, err
 	}
 	defer func() { _ = resp.Body.Close() }()
-	if resp.StatusCode == http.StatusNotModified && etag != "" {
+	if resp.StatusCode == http.StatusNotModified && etag != "" && !pending {
 		return stored, nil
 	}
 	if resp.StatusCode != http.StatusOK {
@@ -108,10 +126,12 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 	if repo.Private == nil {
 		return false, errors.New("github repo API " + u + ": no private field")
 	}
-	if hasStore && !stored && *repo.Private && ev != nil {
-		if remote.ReleasesRemote != "" && !githubFullName.MatchString(repo.FullName) {
-			return false, fmt.Errorf("github repo API %s: bad full_name %q", u, repo.FullName)
-		}
+	flip := hasStore && !stored && *repo.Private && ev != nil
+	evictShared := (flip || pending && *repo.Private && ev != nil) && remote.ReleasesRemote != ""
+	if evictShared && !githubFullName.MatchString(repo.FullName) {
+		return false, fmt.Errorf("github repo API %s: bad full_name %q", u, repo.FullName)
+	}
+	if flip {
 		if err := ev.EvictRemote(ctx, remote.Name); err != nil {
 			return false, fmt.Errorf("evict %s on public→private flip: %w", remote.Name, err)
 		}
@@ -119,8 +139,24 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 			return false, err
 		}
 	}
+	if hasMarker && evictShared && !pending {
+		if err := marker.SetReleasesEvictPending(ctx, remote.PackageType, remote.Name, true); err != nil {
+			return false, err
+		}
+	}
 	if hasStore {
 		if err := s.SetGitHubRepoState(ctx, remote.PackageType, remote.Name, *repo.Private, resp.Header.Get("ETag")); err != nil {
+			return false, err
+		}
+	}
+	if evictShared {
+		if err := evictReleasesRemote(ctx, ev, store, remote, repo.FullName); err != nil {
+			slog.Error("releases_remote eviction after private flip failed; retrying next sync", "remote", remote.Name, "releases_remote", remote.ReleasesRemote, "error", err)
+			return false, err
+		}
+	}
+	if hasMarker && (evictShared || pending && (!*repo.Private || remote.ReleasesRemote == "")) {
+		if err := marker.SetReleasesEvictPending(ctx, remote.PackageType, remote.Name, false); err != nil {
 			return false, err
 		}
 	}
@@ -132,12 +168,13 @@ func FetchGitHubRepoPrivate(ctx context.Context, client *http.Client, remote mod
 var ErrRemoteNotFound = errors.New("remote not found")
 
 // ReleaseDownloadLister lists up to limit paths remoteName cached whose
-// percent-decoded, lowercased start is "<lowercased fullName>/releases/download/".
+// percent-decoded, lowercased start, after any leading slashes, is
+// "<lowercased fullName>/releases/download/".
 type ReleaseDownloadLister interface {
 	ReleaseDownloadPaths(ctx context.Context, remoteName, fullName string, limit int) ([]string, error)
 }
 
-const (
+var (
 	releaseEvictBatch      = 500
 	releaseEvictMaxBatches = 20
 )
@@ -151,11 +188,12 @@ func evictReleasesRemote(ctx context.Context, ev CacheEvictor, store any, remote
 	if remote.ReleasesRemote == "" {
 		return nil
 	}
-	prefix := fullName + "/releases/download/*"
-	if err := ev.Evict(ctx, remote.ReleasesRemote, prefix); errors.Is(err, ErrRemoteNotFound) {
-		return nil
-	} else if err != nil {
-		return fmt.Errorf("evict %s/%s on public→private flip: %w", remote.ReleasesRemote, prefix, err)
+	for _, prefix := range []string{fullName + "/releases/download/*", "/" + fullName + "/releases/download/*"} {
+		if err := ev.Evict(ctx, remote.ReleasesRemote, prefix); errors.Is(err, ErrRemoteNotFound) {
+			return nil
+		} else if err != nil {
+			return fmt.Errorf("evict %s/%s on public→private flip: %w", remote.ReleasesRemote, prefix, err)
+		}
 	}
 	l, ok := store.(ReleaseDownloadLister)
 	if !ok {
@@ -174,6 +212,13 @@ func evictReleasesRemote(ctx context.Context, ev CacheEvictor, store any, remote
 		if len(paths) < releaseEvictBatch {
 			return nil
 		}
+	}
+	left, err := l.ReleaseDownloadPaths(ctx, remote.ReleasesRemote, fullName, 1)
+	if err != nil {
+		return fmt.Errorf("list %s downloads of %s: %w", remote.ReleasesRemote, fullName, err)
+	}
+	if len(left) == 0 {
+		return nil
 	}
 	return fmt.Errorf("%s still caches downloads of %s after %d evictions", remote.ReleasesRemote, fullName, releaseEvictBatch*releaseEvictMaxBatches)
 }

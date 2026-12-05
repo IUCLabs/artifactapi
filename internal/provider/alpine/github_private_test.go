@@ -93,7 +93,7 @@ func TestGitHubPrivateRederiveEvictsCachedDownload(t *testing.T) {
 	if row := store.rows[g.DownloadPath(privateApk)]; row.Version != "1.2.4-r0" {
 		t.Fatalf("row not re-derived: %+v", row)
 	}
-	want := []string{remote.Name + "/*", "github/acme/tools/releases/download/*", remote.Name + "/x86_64/demo-1.2.3-r0.apk"}
+	want := append(testsupport.FlipEvictions(remote.Name, "github", "acme/tools"), remote.Name+"/x86_64/demo-1.2.3-r0.apk")
 	if got := ev.Paths(); !reflect.DeepEqual(got, want) {
 		t.Fatalf("evicted %v, want %v", got, want)
 	}

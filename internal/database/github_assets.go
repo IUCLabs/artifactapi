@@ -15,7 +15,8 @@ import (
 var _ provider.ReleaseDownloadLister = (*DB)(nil)
 
 // ReleaseDownloadPaths lists up to limit paths remoteName cached whose
-// percent-decoded, lowercased start is "<lowercased fullName>/releases/download/".
+// percent-decoded, lowercased start, after any leading slashes, is
+// "<lowercased fullName>/releases/download/".
 func (db *DB) ReleaseDownloadPaths(ctx context.Context, remoteName, fullName string, limit int) ([]string, error) {
 	rows, err := db.Pool.Query(ctx, `
 		SELECT path FROM artifacts WHERE remote_name = $1 AND path ~* $2 LIMIT $3
@@ -26,11 +27,11 @@ func (db *DB) ReleaseDownloadPaths(ctx context.Context, remoteName, fullName str
 	return pgx.CollectRows(rows, pgx.RowTo[string])
 }
 
-// releaseDownloadPattern is a case-insensitive regex anchored on
-// "<fullName>/releases/download/" where each byte may also be percent-encoded.
+// releaseDownloadPattern is a case-insensitive regex anchored on any leading
+// slashes then "<fullName>/releases/download/", each byte possibly percent-encoded.
 func releaseDownloadPattern(fullName string) string {
 	var b strings.Builder
-	b.WriteByte('^')
+	b.WriteString(`^(?:/|%2f)*`)
 	for _, c := range []byte(strings.ToLower(fullName) + "/releases/download/") {
 		lit := string(c)
 		if c < 'a' || c > 'z' {
@@ -84,6 +85,38 @@ func (db *DB) SetGitHubRepoState(ctx context.Context, pt models.PackageType, rem
 		SELECT name, $2, $3 FROM remotes WHERE name = $1
 		ON CONFLICT (remote_name) DO UPDATE SET private = EXCLUDED.private, repo_etag = EXCLUDED.repo_etag
 	`, remoteName, private, etag)
+	return err
+}
+
+var _ provider.ReleasesEvictMarker = (*DB)(nil)
+
+// ReleasesEvictPending reports whether a github_* remote's releases_remote
+// eviction is still owed, false before its first sync.
+func (db *DB) ReleasesEvictPending(ctx context.Context, pt models.PackageType, remoteName string) (bool, error) {
+	table, _, err := githubTables(pt)
+	if err != nil {
+		return false, err
+	}
+	var pending bool
+	err = db.Pool.QueryRow(ctx, `SELECT releases_evict_pending FROM `+table+` WHERE remote_name = $1`, remoteName).Scan(&pending)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return false, nil
+	}
+	return pending, err
+}
+
+// SetReleasesEvictPending records whether a github_* remote's releases_remote
+// eviction is still owed.
+func (db *DB) SetReleasesEvictPending(ctx context.Context, pt models.PackageType, remoteName string, pending bool) error {
+	table, _, err := githubTables(pt)
+	if err != nil {
+		return err
+	}
+	_, err = db.Pool.Exec(ctx, `
+		INSERT INTO `+table+` (remote_name, releases_evict_pending)
+		SELECT name, $2 FROM remotes WHERE name = $1
+		ON CONFLICT (remote_name) DO UPDATE SET releases_evict_pending = EXCLUDED.releases_evict_pending
+	`, remoteName, pending)
 	return err
 }
 

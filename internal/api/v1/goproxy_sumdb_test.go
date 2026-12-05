@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/go-chi/chi/v5"
+	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/IUCLabs/artifactapi/internal/cache"
 	"github.com/IUCLabs/artifactapi/internal/metrics"
@@ -460,5 +461,56 @@ func TestGoSumDBPassthroughMetrics(t *testing.T) {
 	h.handleProxy(missing, remoteRequest(context.Background(), http.MethodGet, remote, "sumdb/sum.golang.org/lookup/example.com/missing@v1.0.0"))
 	if missing.Code != http.StatusNotFound || served() != before {
 		t.Errorf("upstream 404 = %d counted %v bytes", missing.Code, served()-before)
+	}
+}
+
+func sumdbResult(remote, outcome string) float64 {
+	return testutil.ToFloat64(metrics.CacheResults.WithLabelValues(remote, string(models.PackageGoProxy), "mutable", outcome))
+}
+
+func TestGoSumDBPassthroughCacheResults(t *testing.T) {
+	h, _, remote, _ := sumdbTestServer(t)
+	virt := sumdbVirtual(t, h, remote)
+	cases := []struct{ path, want string }{
+		{"supported", "miss"},
+		{"latest", "miss"},
+		{"lookup/github.com/google/uuid@v1.6.0", "miss"},
+		{"tile/8/0/x003/004.p/5", "miss"},
+		{"lookup/example.com/missing@v1.0.0", "notfound"},
+		{"lookup/example.com/gone@v1.0.0", "notfound"},
+		{"lookup/example.com/broken@v1.0.0", "error"},
+		{"other", "notfound"},
+	}
+	for _, tc := range cases {
+		path := "sumdb/sum.golang.org/" + tc.path
+		for _, via := range []string{"remote", "virtual"} {
+			t.Run(via+" "+tc.path, func(t *testing.T) {
+				before, total := sumdbResult(remote, tc.want), cacheResults(remote, models.PackageGoProxy)
+				if via == "remote" {
+					h.handleProxy(httptest.NewRecorder(), remoteRequest(context.Background(), http.MethodGet, remote, path))
+				} else {
+					h.handleVirtual(httptest.NewRecorder(), virtualRequest(http.MethodGet, virt, path))
+				}
+				if got := sumdbResult(remote, tc.want) - before; got != 1 {
+					t.Errorf("%s delta = %v, want 1", tc.want, got)
+				}
+				if got := cacheResults(remote, models.PackageGoProxy) - total; got != 1 {
+					t.Errorf("cache_results delta = %v, want 1", got)
+				}
+			})
+		}
+	}
+	if got := cacheResults(virt, models.PackageGoProxy); got != 0 {
+		t.Errorf("virtual cache_results = %v, want 0 (counted under the member)", got)
+	}
+}
+
+func TestGoSumDBPassthroughUnreachableCounted(t *testing.T) {
+	h, _, remote, _ := sumdbTestServer(t)
+	goproxy.SumDBUpstream = "http://127.0.0.1:1"
+	before := sumdbResult(remote, "error")
+	h.handleProxy(httptest.NewRecorder(), remoteRequest(context.Background(), http.MethodGet, remote, "sumdb/sum.golang.org/latest"))
+	if got := sumdbResult(remote, "error") - before; got != 1 {
+		t.Errorf("unreachable error delta = %v, want 1", got)
 	}
 }

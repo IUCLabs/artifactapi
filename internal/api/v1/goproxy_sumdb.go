@@ -10,6 +10,7 @@ import (
 
 	"github.com/IUCLabs/artifactapi/internal/metrics"
 	"github.com/IUCLabs/artifactapi/internal/provider/goproxy"
+	"github.com/IUCLabs/artifactapi/internal/proxy"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -17,15 +18,17 @@ import (
 // remote, reporting false when path is not a sumdb request.
 func (h *ProxyHandler) serveGoSumDB(w http.ResponseWriter, r *http.Request, remote models.Remote, path string) bool {
 	kind := goproxy.ParseSumDB(path)
-	switch kind {
-	case goproxy.SumDBNone:
+	if kind == goproxy.SumDBNone {
 		return false
-	case goproxy.SumDBNotFound:
+	}
+	sumRemote := goproxy.SumDBRemote(remote)
+	mutable := metrics.Mutability(true)
+	if kind == goproxy.SumDBNotFound {
+		proxy.CountPassthrough(r.Context(), sumRemote, mutable, http.StatusNotFound, nil)
 		http.Error(w, "not found", http.StatusNotFound)
 		return true
 	}
 
-	sumRemote := goproxy.SumDBRemote(remote)
 	prov := goproxy.SumDBProvider{}
 	if kind == goproxy.SumDBCacheable {
 		h.serveFetch(w, r, &sumRemote, prov, path)
@@ -33,14 +36,20 @@ func (h *ProxyHandler) serveGoSumDB(w http.ResponseWriter, r *http.Request, remo
 	}
 
 	sw := &servedWriter{ResponseWriter: w}
-	defer sw.observe(r, remote.Name, remote.PackageType, metrics.Mutability(true), metrics.SourceUpstream, false)
+	defer sw.observe(r, remote.Name, remote.PackageType, mutable, metrics.SourceUpstream, false)
 	w = sw
 	if kind == goproxy.SumDBSupported {
+		proxy.CountPassthrough(r.Context(), sumRemote, mutable, http.StatusOK, nil)
 		w.WriteHeader(http.StatusOK)
 		return true
 	}
 
 	res, err := h.engine.Passthrough(r.Context(), sumRemote, path, prov)
+	status := 0
+	if res != nil {
+		status = res.Status
+	}
+	proxy.CountPassthrough(r.Context(), sumRemote, mutable, status, err)
 	if err != nil {
 		slog.Error("sumdb fetch failed", "remote", remote.Name, "path", path, "error", err)
 		http.Error(w, "bad gateway", http.StatusBadGateway)

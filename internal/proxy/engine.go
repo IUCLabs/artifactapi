@@ -153,6 +153,15 @@ func CountFailure(ctx context.Context, remote models.Remote, prov provider.Provi
 	countCacheResult(ctx, remote, Mutability(remote, prov, path), "", err)
 }
 
+// CountPassthrough counts an uncached request answered with upstream status,
+// or failed with err.
+func CountPassthrough(ctx context.Context, remote models.Remote, mutability string, status int, err error) {
+	if err == nil && status >= http.StatusBadRequest {
+		err = &ProxyError{Status: status}
+	}
+	countCacheResult(ctx, remote, mutability, cacheMiss, err)
+}
+
 // failureOutcome maps a fetch error to its cache_results_total result label.
 func failureOutcome(ctx context.Context, err error) string {
 	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {

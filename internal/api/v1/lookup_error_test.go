@@ -1,7 +1,6 @@
 package v1
 
 import (
-	"context"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -10,16 +9,37 @@ import (
 	"github.com/go-chi/chi/v5"
 
 	"github.com/IUCLabs/artifactapi/internal/api/apierr"
+	"github.com/IUCLabs/artifactapi/internal/database"
+	"github.com/IUCLabs/artifactapi/internal/proxy"
+	"github.com/IUCLabs/artifactapi/internal/storage"
 )
 
-func TestRepoLookupDBErrorIsNotNotFound(t *testing.T) {
-	h, _ := npmTestServer(t)
+func lookupRouter(h *ProxyHandler) chi.Router {
 	r := chi.NewRouter()
 	r.Mount("/api/v1", h.Routes())
 	r.Mount("/v2", h.DockerV2Routes())
+	return r
+}
 
-	dead, cancel := context.WithCancel(context.Background())
-	cancel()
+// closedDB returns a DB whose pool has been closed, so every query fails.
+func closedDB(t *testing.T) *database.DB {
+	t.Helper()
+	if testDSN == "" {
+		t.Skip("Docker unavailable")
+	}
+	db, err := database.New(testDSN)
+	if err != nil {
+		t.Fatalf("new db: %v", err)
+	}
+	db.Close()
+	return db
+}
+
+func TestRepoLookupDBErrorIsNotNotFound(t *testing.T) {
+	live, _ := npmTestServer(t)
+	db := closedDB(t)
+	r := lookupRouter(live)
+	dead := lookupRouter(NewProxyHandler(proxy.NewEngine(db, nil, &storage.S3{}), nil, db, &storage.S3{}, nil))
 
 	cases := []struct {
 		name, method, path string
@@ -52,7 +72,7 @@ func TestRepoLookupDBErrorIsNotNotFound(t *testing.T) {
 		})
 		t.Run(tc.name+" db error", func(t *testing.T) {
 			rec := httptest.NewRecorder()
-			r.ServeHTTP(rec, httptest.NewRequestWithContext(dead, tc.method, tc.path, strings.NewReader("{}")))
+			dead.ServeHTTP(rec, httptest.NewRequest(tc.method, tc.path, strings.NewReader("{}")))
 			if rec.Code != http.StatusServiceUnavailable {
 				t.Errorf("%s %s = %d, want 503", tc.method, tc.path, rec.Code)
 			}

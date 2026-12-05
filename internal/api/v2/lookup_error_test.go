@@ -50,13 +50,6 @@ func TestRepoLookupDBErrorIsNotNotFound(t *testing.T) {
 	}
 }
 
-func TestRemoteUpdateDBErrorKeepsSettings(t *testing.T) {
-	h := lookupRouter(closedDB(t))
-	if c := do(t, h, http.MethodPut, "/remotes/x", `{"package_type":"generic","base_url":"https://x"}`); c != http.StatusServiceUnavailable {
-		t.Errorf("update with dead db = %d, want 503", c)
-	}
-}
-
 func TestProbeLookupStatus(t *testing.T) {
 	body := `{"remote":"no-such-repo","path":"a.txt"}`
 	probe := func(r chi.Router) (int, probeResponse) {

@@ -184,12 +184,12 @@ func TestGoSumDBVirtual(t *testing.T) {
 
 func TestGoSumDBVirtualMemberLookupError(t *testing.T) {
 	h, _, remote, up := sumdbTestServer(t)
-	ctx, cancel := context.WithCancel(context.Background())
-	cancel()
-	req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/sumdb/sum.golang.org/latest", nil)
+	dead := *h
+	dead.db = closedDB(t)
+	req := httptest.NewRequest(http.MethodGet, "/sumdb/sum.golang.org/latest", nil)
 	rec := httptest.NewRecorder()
 	virt := models.Virtual{Name: "v", PackageType: models.PackageGoProxy, Members: []string{remote}}
-	if !h.serveVirtualGoSumDB(rec, req, virt, "sumdb/sum.golang.org/latest") {
+	if !dead.serveVirtualGoSumDB(rec, req, virt, "sumdb/sum.golang.org/latest") {
 		t.Fatal("sumdb path not handled")
 	}
 	if rec.Code != http.StatusServiceUnavailable {
@@ -279,27 +279,27 @@ func remoteRequest(ctx context.Context, method, remote, path string) *http.Reque
 }
 
 func TestGoSumDBRemoteLookupError(t *testing.T) {
-	h, _, remote, up := sumdbTestServer(t)
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
+	live, _, remote, up := sumdbTestServer(t)
+	dead := *live
+	dead.db = closedDB(t)
 	cases := []struct {
 		name, remote, path string
-		ctx                context.Context
+		h                  *ProxyHandler
 		want               int
 	}{
-		{"sumdb db error", remote, "sumdb/sum.golang.org/latest", cancelled, http.StatusServiceUnavailable},
-		{"module db error", remote, "github.com/google/uuid/@v/list", cancelled, http.StatusServiceUnavailable},
-		{"sumdb unknown remote", "no-such-remote", "sumdb/sum.golang.org/latest", context.Background(), http.StatusNotFound},
+		{"sumdb db error", remote, "sumdb/sum.golang.org/latest", &dead, http.StatusServiceUnavailable},
+		{"module db error", remote, "github.com/google/uuid/@v/list", &dead, http.StatusServiceUnavailable},
+		{"sumdb unknown remote", "no-such-remote", "sumdb/sum.golang.org/latest", live, http.StatusNotFound},
 	}
 	for _, tc := range cases {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
 			t.Run(tc.name+" "+method, func(t *testing.T) {
 				rec := httptest.NewRecorder()
-				req := remoteRequest(tc.ctx, method, tc.remote, tc.path)
+				req := remoteRequest(context.Background(), method, tc.remote, tc.path)
 				if method == http.MethodHead {
-					h.handleProxyHead(rec, req)
+					tc.h.handleProxyHead(rec, req)
 				} else {
-					h.handleProxy(rec, req)
+					tc.h.handleProxy(rec, req)
 				}
 				if rec.Code != tc.want {
 					t.Errorf("%s %s = %d, want %d", method, tc.path, rec.Code, tc.want)
@@ -313,17 +313,17 @@ func TestGoSumDBRemoteLookupError(t *testing.T) {
 }
 
 func TestGoSumDBVirtualLookupError(t *testing.T) {
-	h, _, _, _ := sumdbTestServer(t)
-	cancelled, cancel := context.WithCancel(context.Background())
-	cancel()
+	live, _, _, _ := sumdbTestServer(t)
+	dead := *live
+	dead.db = closedDB(t)
 	cases := []struct {
 		name, virtual, path string
-		ctx                 context.Context
+		h                   *ProxyHandler
 		want                int
 	}{
-		{"sumdb db error", "v", "sumdb/sum.golang.org/supported", cancelled, http.StatusServiceUnavailable},
-		{"module db error", "v", "github.com/google/uuid/@v/list", cancelled, http.StatusServiceUnavailable},
-		{"sumdb unknown virtual", "no-such-virtual", "sumdb/sum.golang.org/supported", context.Background(), http.StatusNotFound},
+		{"sumdb db error", "v", "sumdb/sum.golang.org/supported", &dead, http.StatusServiceUnavailable},
+		{"module db error", "v", "github.com/google/uuid/@v/list", &dead, http.StatusServiceUnavailable},
+		{"sumdb unknown virtual", "no-such-virtual", "sumdb/sum.golang.org/supported", live, http.StatusNotFound},
 	}
 	for _, tc := range cases {
 		for _, method := range []string{http.MethodGet, http.MethodHead} {
@@ -331,9 +331,9 @@ func TestGoSumDBVirtualLookupError(t *testing.T) {
 				rctx := chi.NewRouteContext()
 				rctx.URLParams.Add("virtualName", tc.virtual)
 				rctx.URLParams.Add("*", tc.path)
-				req := httptest.NewRequestWithContext(context.WithValue(tc.ctx, chi.RouteCtxKey, rctx), method, "/"+tc.path, nil)
+				req := httptest.NewRequestWithContext(context.WithValue(context.Background(), chi.RouteCtxKey, rctx), method, "/"+tc.path, nil)
 				rec := httptest.NewRecorder()
-				h.handleVirtual(rec, req)
+				tc.h.handleVirtual(rec, req)
 				if rec.Code != tc.want {
 					t.Errorf("%s %s = %d, want %d", method, tc.path, rec.Code, tc.want)
 				}

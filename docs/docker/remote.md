@@ -6,6 +6,8 @@ Shared classification, TTL and eviction rules: [caching](../common/caching.md).
 |---|---|---|
 | `docker` | tag manifests, `/tags/list` | blobs, digest manifests |
 
+A `429` from the registry or its token endpoint serves the cached copy; with `stale_on_error`, so do network errors and `5xx`. See `stale_on_error` in [caching](../common/caching.md).
+
 ## Terraform
 
 ```hcl

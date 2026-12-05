@@ -4,7 +4,9 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
+	"runtime/debug"
 	"strconv"
 	"strings"
 	"time"
@@ -48,6 +50,18 @@ func NewUpstreamStatusError(url string, resp *http.Response) *UpstreamStatusErro
 // ErrInvalidPackage marks an asset whose bytes are not a valid package. It is
 // permanent, so a scan skips the asset instead of failing and retrying.
 var ErrInvalidPackage = errors.New("invalid package")
+
+// Recover runs fn and turns a panic into an ErrInvalidPackage error, so one
+// malformed asset or remote is skipped instead of killing the process.
+func Recover(fn func() error) (err error) {
+	defer func() {
+		if r := recover(); r != nil {
+			slog.Error("recovered panic", "panic", r, "stack", string(debug.Stack()))
+			err = fmt.Errorf("%w: panic: %v", ErrInvalidPackage, r)
+		}
+	}()
+	return fn()
+}
 
 // AssetStatusError classifies a non-success asset download. A missing or
 // unsatisfiable asset is permanent; anything else (403/429 rate limits, 5xx) is

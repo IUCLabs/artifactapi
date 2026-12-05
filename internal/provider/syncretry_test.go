@@ -136,3 +136,17 @@ func TestReadPrefix(t *testing.T) {
 		})
 	}
 }
+
+func TestRecover(t *testing.T) {
+	err := Recover(func() error { panic("boom") })
+	if err == nil || !errors.Is(err, ErrInvalidPackage) {
+		t.Fatalf("panic: got %v, want ErrInvalidPackage", err)
+	}
+	sentinel := errors.New("plain")
+	if got := Recover(func() error { return sentinel }); got != sentinel {
+		t.Fatalf("error passthrough: got %v", got)
+	}
+	if got := Recover(func() error { return nil }); got != nil {
+		t.Fatalf("nil passthrough: got %v", got)
+	}
+}

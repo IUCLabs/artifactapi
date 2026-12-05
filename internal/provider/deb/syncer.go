@@ -38,6 +38,7 @@ type SyncConfig struct {
 	Burst        int
 	Workers      int
 	PollInterval time.Duration
+	Evictor      provider.CacheEvictor
 }
 
 type syncJob struct {
@@ -94,6 +95,7 @@ func newSyncer(store SyncStore, prov *GitHubProvider, cfg SyncConfig) *Syncer {
 	}
 	prov.limiter = lim
 	prov.syncer = s
+	prov.evictor = cfg.Evictor
 	return s
 }
 
@@ -215,7 +217,12 @@ func (s *Syncer) process(ctx context.Context, job syncJob) {
 	defer cancel()
 
 	scanStart := time.Now()
-	newEtag, changed, scanErr := s.prov.scanWithState(scanCtx, job.remote, s.store, etag)
+	var newEtag string
+	var changed bool
+	scanErr := provider.Recover(func() (err error) {
+		newEtag, changed, err = s.prov.scanWithState(scanCtx, job.remote, s.store, etag)
+		return err
+	})
 	metrics.ObserveSync("github_deb", job.remote.Name, scanStart, changed, scanErr)
 	if scanErr != nil {
 		slog.Error("github_deb syncer: scan failed", "remote", job.remote.Name, "error", scanErr)

@@ -35,6 +35,8 @@ type RPMMetadata struct {
 	Obsoletes     []RPMDep
 	Files         []RPMFile
 	Changelogs    []RPMChangelog
+	// AssetID is the GitHub release asset a github_rpm row was derived from.
+	AssetID int64
 	// CreatedAt is the persisted upload timestamp; used as a stable, replica-independent
 	// value for the repodata <time>/<revision> fields so generated indexes are deterministic.
 	CreatedAt time.Time

@@ -2,6 +2,7 @@ package provider
 
 import (
 	"context"
+	"strings"
 )
 
 // AlpineMetadataStore / AlpineMetadataDeleter / AlpineMetadataReader are the
@@ -20,6 +21,29 @@ type AlpineMetadataDeleter interface {
 
 type AlpineMetadataReader interface {
 	ListAlpineMetadataEntries(ctx context.Context, repoName string) ([]AlpineMetadata, error)
+}
+
+// AlpineApkFinder loads the one row apk requests as <arch>/<name>-<version>.apk,
+// ErrUpstreamNotFound when there is none.
+type AlpineApkFinder interface {
+	FindAlpineApk(ctx context.Context, repoName, arch, basename string) (AlpineMetadata, error)
+}
+
+// ApkNameVersions splits an apk download basename at each hyphen into the
+// candidate (name, version) pairs it could have been built from, since both
+// halves may contain hyphens.
+func ApkNameVersions(basename string) (names, versions []string) {
+	stem, ok := strings.CutSuffix(basename, ".apk")
+	if !ok {
+		return nil, nil
+	}
+	for i := 0; i < len(stem); i++ {
+		if stem[i] == '-' && i > 0 && i < len(stem)-1 {
+			names = append(names, stem[:i])
+			versions = append(versions, stem[i+1:])
+		}
+	}
+	return names, versions
 }
 
 // AlpineMetadata is the derived per-package metadata for an Alpine .apk, holding
@@ -46,4 +70,5 @@ type AlpineMetadata struct {
 	Depends          []string // D:
 	Provides         []string // p:
 	InstallIf        []string // i:
+	AssetID          int64    // GitHub release asset a github_alpine row was derived from
 }

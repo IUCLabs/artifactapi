@@ -56,6 +56,9 @@ type Remote struct {
 	// remote's GitHub requests, overriding username/password and the server
 	// credential.
 	GitHubApp string `json:"github_app,omitempty"`
+	// GitHubPrivate is the repo visibility the last sync of a github_* remote
+	// recorded.
+	GitHubPrivate bool `json:"-"`
 
 	ImmutableTTL int  `json:"immutable_ttl"`
 	MutableTTL   int  `json:"mutable_ttl"`

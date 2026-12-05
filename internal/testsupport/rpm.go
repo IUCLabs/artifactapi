@@ -5,34 +5,44 @@ import (
 	"encoding/binary"
 )
 
+// RPMTag is a raw header entry: tag id, rpm type, value count and encoded bytes.
+type RPMTag struct {
+	ID, Type, Count uint32
+	Data            []byte
+}
+
 // MinimalRPM builds a valid-enough RPM package in pure Go (no committed binary
 // fixture, no external rpmbuild). It carries just the header tags the provider
 // reads: name/version/release/arch plus a single self Provides entry, which is
 // enough for cavaliergopher/rpm to parse and for repodata generation.
 func MinimalRPM(name, version, release, arch string) []byte {
-	type tag struct {
-		id, typ, count uint32
-		data           []byte
-	}
-	cstr := func(s string) []byte { return append([]byte(s), 0) }
-	tags := []tag{
-		{1000, 6, 1, cstr(name)},         // RPMTAG_NAME (STRING)
-		{1001, 6, 1, cstr(version)},      // RPMTAG_VERSION
-		{1002, 6, 1, cstr(release)},      // RPMTAG_RELEASE
-		{1022, 6, 1, cstr(arch)},         // RPMTAG_ARCH
-		{1047, 8, 1, cstr(name)},         // RPMTAG_PROVIDENAME (STRING_ARRAY)
-		{1112, 4, 1, []byte{0, 0, 0, 0}}, // RPMTAG_PROVIDEFLAGS (INT32)
-		{1113, 8, 1, cstr(version)},      // RPMTAG_PROVIDEVERSION (STRING_ARRAY)
-	}
+	return BuildRPM(name, append(NEVRATags(name, version, release, arch),
+		RPMTag{1047, 8, 1, cstr(name)},         // RPMTAG_PROVIDENAME (STRING_ARRAY)
+		RPMTag{1112, 4, 1, []byte{0, 0, 0, 0}}, // RPMTAG_PROVIDEFLAGS (INT32)
+		RPMTag{1113, 8, 1, cstr(version)},      // RPMTAG_PROVIDEVERSION (STRING_ARRAY)
+	))
+}
 
-	buildHeader := func(entries []tag) []byte {
+// NEVRATags returns the name/version/release/arch header entries.
+func NEVRATags(name, version, release, arch string) []RPMTag {
+	return []RPMTag{
+		{1000, 6, 1, cstr(name)},    // RPMTAG_NAME (STRING)
+		{1001, 6, 1, cstr(version)}, // RPMTAG_VERSION
+		{1002, 6, 1, cstr(release)}, // RPMTAG_RELEASE
+		{1022, 6, 1, cstr(arch)},    // RPMTAG_ARCH
+	}
+}
+
+// BuildRPM assembles a lead, an empty signature header and a header holding tags.
+func BuildRPM(name string, tags []RPMTag) []byte {
+	buildHeader := func(entries []RPMTag) []byte {
 		var index, store bytes.Buffer
 		for _, e := range entries {
 			off := uint32(store.Len())
-			for _, v := range []uint32{e.id, e.typ, off, e.count} {
+			for _, v := range []uint32{e.ID, e.Type, off, e.Count} {
 				_ = binary.Write(&index, binary.BigEndian, v)
 			}
-			store.Write(e.data)
+			store.Write(e.Data)
 		}
 		var b bytes.Buffer
 		b.Write([]byte{0x8e, 0xad, 0xe8, 0x01, 0, 0, 0, 0}) // header magic + reserved
@@ -57,3 +67,31 @@ func MinimalRPM(name, version, release, arch string) []byte {
 	out.Write(buildHeader(tags))
 	return out.Bytes()
 }
+
+// StringArrayTag encodes a STRING_ARRAY entry.
+func StringArrayTag(id uint32, vals ...string) RPMTag {
+	var b []byte
+	for _, v := range vals {
+		b = append(b, cstr(v)...)
+	}
+	return RPMTag{id, 8, uint32(len(vals)), b}
+}
+
+// IntTag encodes an INT16 (size 2), INT32 (4) or INT64 (8) array entry.
+func IntTag(id uint32, size int, vals ...int64) RPMTag {
+	typ := map[int]uint32{2: 3, 4: 4, 8: 5}[size]
+	b := make([]byte, size*len(vals))
+	for i, v := range vals {
+		switch size {
+		case 2:
+			binary.BigEndian.PutUint16(b[i*2:], uint16(v))
+		case 4:
+			binary.BigEndian.PutUint32(b[i*4:], uint32(v))
+		case 8:
+			binary.BigEndian.PutUint64(b[i*8:], uint64(v))
+		}
+	}
+	return RPMTag{id, typ, uint32(len(vals)), b}
+}
+
+func cstr(s string) []byte { return append([]byte(s), 0) }

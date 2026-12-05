@@ -124,6 +124,52 @@ func (h *ProxyHandler) serveRemote(w http.ResponseWriter, r *http.Request, remot
 	return true
 }
 
+// resolveUpstream binds a request a RemoteServer declined to the upstream its
+// provider resolves from stored metadata, for paths the provider owns. A cached
+// copy is served without resolving. Remote patterns already chose which assets
+// were synced, so they are not re-applied to an owned path. It returns the path
+// the request is cached under; ok is false once it has answered.
+func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string) (_ *models.Remote, _ provider.Provider, _ string, ok bool) {
+	res, isResolver := prov.(provider.UpstreamResolver)
+	if !isResolver {
+		return remote, prov, path, true
+	}
+	cachePath, owned := res.UpstreamPath(*remote, path)
+	if !owned {
+		return remote, prov, path, true
+	}
+	unpinned := *remote
+	unpinned.Patterns = nil
+	if r.Method == http.MethodHead {
+		if result, hit := h.engine.HeadCached(r.Context(), unpinned, cachePath, prov); hit {
+			writeHeadResult(w, result)
+			return nil, nil, "", false
+		}
+	} else if result, hit := h.engine.Cached(r.Context(), unpinned, forwardQuery(prov, cachePath, r.URL.Query()), prov); hit {
+		h.writeFetchResult(w, r, &unpinned, prov, cachePath, result)
+		return nil, nil, "", false
+	}
+	up, err := res.ResolveUpstream(r.Context(), *remote, cachePath, h.db)
+	if err != nil {
+		writeResolveError(w, remote.Name, path, err)
+		return nil, nil, "", false
+	}
+	return &unpinned, provider.WithUpstream(prov, up), cachePath, true
+}
+
+func writeResolveError(w http.ResponseWriter, remoteName, path string, err error) {
+	switch {
+	case errors.Is(err, provider.ErrUpstreamNotFound):
+		http.Error(w, "not found", http.StatusNotFound)
+	case errors.Is(err, provider.ErrUpstreamPending):
+		w.Header().Set("Retry-After", "60")
+		http.Error(w, "download is being prepared, retry shortly", http.StatusServiceUnavailable)
+	default:
+		slog.Error("upstream resolve failed", "remote", remoteName, "path", path, "error", err)
+		http.Error(w, "internal error", http.StatusInternalServerError)
+	}
+}
+
 func (h *ProxyHandler) handleProxy(w http.ResponseWriter, r *http.Request) {
 	remote, prov, ok := h.remoteFor(w, r)
 	if !ok {
@@ -134,6 +180,10 @@ func (h *ProxyHandler) handleProxy(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	if h.serveRemote(w, r, remote, prov, path) {
+		return
+	}
+	remote, prov, path, ok = h.resolveUpstream(w, r, remote, prov, path)
+	if !ok {
 		return
 	}
 	h.serveFetch(w, r, remote, prov, path)
@@ -151,6 +201,10 @@ func (h *ProxyHandler) serveFetch(w http.ResponseWriter, r *http.Request, remote
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
+	h.writeFetchResult(w, r, remote, prov, path, result)
+}
+
+func (h *ProxyHandler) writeFetchResult(w http.ResponseWriter, r *http.Request, remote *models.Remote, prov provider.Provider, path string, result *proxy.FetchResult) {
 	defer func() { _ = result.Reader.Close() }()
 
 	var body io.Reader = result.Reader
@@ -253,6 +307,10 @@ func (h *ProxyHandler) handleProxyHead(w http.ResponseWriter, r *http.Request) {
 	if h.serveRemote(w, r, remote, prov, path) {
 		return
 	}
+	remote, prov, path, ok = h.resolveUpstream(w, r, remote, prov, path)
+	if !ok {
+		return
+	}
 	if rewritesMutable(prov, path) {
 		h.serveFetch(w, r, remote, prov, path)
 		return
@@ -269,7 +327,10 @@ func (h *ProxyHandler) handleProxyHead(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, "bad gateway", http.StatusBadGateway)
 		return
 	}
+	writeHeadResult(w, result)
+}
 
+func writeHeadResult(w http.ResponseWriter, result *proxy.HeadResult) {
 	w.Header().Set("Content-Type", result.ContentType)
 	w.Header().Set("X-Artifact-Source", result.Source)
 	if result.Size > 0 {

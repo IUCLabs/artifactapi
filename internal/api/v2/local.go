@@ -123,7 +123,7 @@ func (h *LocalHandler) uploadValidated(w http.ResponseWriter, r *http.Request, r
 	}
 
 	if hook, ok := prov.(provider.PostUploadHook); ok {
-		go hook.AfterUpload(context.Background(), remote.Name, storagePath, result.ContentHash, h, h.db)
+		go runUploadHook(hook, remote.Name, storagePath, result.ContentHash, h, h.db)
 	}
 
 	writeJSON(w, http.StatusCreated, uploader.UploadResponse(storagePath, result.ContentHash, result.SizeBytes))
@@ -143,6 +143,18 @@ func spoolBody(r io.Reader) (*os.File, error) {
 		return nil, err
 	}
 	return f, nil
+}
+
+// runUploadHook runs on a detached goroutine, which net/http does not recover,
+// so a panic on a malformed upload is logged instead of killing the process.
+func runUploadHook(hook provider.PostUploadHook, repoName, storagePath, contentHash string, blobs provider.BlobReader, db provider.MetadataStore) {
+	err := provider.Recover(func() error {
+		hook.AfterUpload(context.Background(), repoName, storagePath, contentHash, blobs, db)
+		return nil
+	})
+	if err != nil {
+		slog.Error("post-upload hook failed", "repo", repoName, "path", storagePath, "error", err)
+	}
 }
 
 func discard(f *os.File) {

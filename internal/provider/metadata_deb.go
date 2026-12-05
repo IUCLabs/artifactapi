@@ -27,6 +27,8 @@ type DebMetadata struct {
 	Size         int64
 	MD5          string
 	SHA256       string
+	// AssetID is the GitHub release asset a github_deb row was derived from.
+	AssetID int64
 	// CreatedAt is the persisted insert time; the Release Date: is derived from
 	// the newest value so the index is byte-identical across replicas and
 	// regenerations (issue #117) rather than stamped from wall clock.

@@ -45,6 +45,7 @@ type SyncConfig struct {
 	Burst        int           // token-bucket burst
 	Workers      int           // concurrent scan workers
 	PollInterval time.Duration // base scheduler tick; per-remote cadence is sync_interval or mutable_ttl
+	Evictor      provider.CacheEvictor
 }
 
 type syncJob struct {
@@ -104,6 +105,7 @@ func newSyncer(store SyncStore, prov *GitHubProvider, cfg SyncConfig) *Syncer {
 	// through this syncer and every derive HTTP call is rate limited.
 	prov.limiter = lim
 	prov.syncer = s
+	prov.evictor = cfg.Evictor
 	return s
 }
 
@@ -230,7 +232,12 @@ func (s *Syncer) process(ctx context.Context, job syncJob) {
 	defer cancel()
 
 	scanStart := time.Now()
-	newEtag, changed, scanErr := s.prov.scanWithState(scanCtx, job.remote, s.store, etag)
+	var newEtag string
+	var changed bool
+	scanErr := provider.Recover(func() (err error) {
+		newEtag, changed, err = s.prov.scanWithState(scanCtx, job.remote, s.store, etag)
+		return err
+	})
 	metrics.ObserveSync("github_rpm", job.remote.Name, scanStart, changed, scanErr)
 	if scanErr != nil {
 		slog.Error("github_rpm syncer: scan failed", "remote", job.remote.Name, "error", scanErr)

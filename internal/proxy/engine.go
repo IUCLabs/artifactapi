@@ -29,6 +29,9 @@ import (
 
 const fetchLockTTL = 30 * time.Second
 
+// staleRetryWindow caps how long a copy served stale stays fresh before upstream is retried.
+const staleRetryWindow = 60 * time.Second
+
 const (
 	accessLogBufferSize = 4096
 	accessLogBatchSize  = 128
@@ -295,12 +298,10 @@ func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, p
 		if isNetworkError(err) {
 			e.circuit.RecordFailure(ctx, remote.BreakerName())
 		}
-		if up && remote.StaleOnError && isNetworkError(err) {
-			_ = e.cache.SetTTL(ctx, remote.Name, path, ttl)
-			stale, serr := e.serveFromStore(ctx, remote, path)
-			if serr == nil {
-				slog.Warn("serving stale on upstream error", "remote", remote.Name, "path", path, "error", err)
-				return e.served(remote, path, stale, cacheStale, 0), nil
+		if (remote.StaleOnError && (isNetworkError(err) || upstreamStatus(err) >= 500)) || upstreamStatus(err) == http.StatusTooManyRequests {
+			if stale := e.serveStale(ctx, remote, path, up, err); stale != nil {
+				_ = e.cache.SetTTL(ctx, remote.Name, path, staleTTL(ttl))
+				return stale, nil
 			}
 		}
 		return nil, err
@@ -308,6 +309,38 @@ func (e *Engine) fetch(ctx context.Context, remote models.Remote, path string, p
 
 	e.circuit.RecordSuccess(ctx, remote.BreakerName())
 	return e.served(remote, path, result, cacheMiss, upstreamMS), nil
+}
+
+// serveStale returns the stored copy of path after an upstream failure, or nil
+// when the store is down or holds no copy.
+func (e *Engine) serveStale(ctx context.Context, remote models.Remote, path string, up bool, cause error) *FetchResult {
+	if !up {
+		return nil
+	}
+	stale, err := e.serveFromStore(ctx, remote, path)
+	if err != nil {
+		return nil
+	}
+	slog.Warn("serving stale on upstream error", "remote", remote.Name, "path", path, "error", cause)
+	return e.served(remote, path, stale, cacheStale, 0)
+}
+
+// staleTTL is the freshness re-armed after serving stale: the path's TTL, at
+// most staleRetryWindow (a 0 TTL never expires, so it gets the window too).
+func staleTTL(ttl time.Duration) time.Duration {
+	if ttl <= 0 || ttl > staleRetryWindow {
+		return staleRetryWindow
+	}
+	return ttl
+}
+
+// upstreamStatus is the HTTP status of an upstream reply carried by err, or 0.
+func upstreamStatus(err error) int {
+	var pe *ProxyError
+	if errors.As(err, &pe) && pe.Upstream {
+		return pe.Status
+	}
+	return 0
 }
 
 // Evict drops path from every cache layer (artifact row, index object, Redis
@@ -349,6 +382,11 @@ func (e *Engine) Evict(ctx context.Context, remoteName, path string) error {
 	// prefix can re-cache its path after the evict. Per-path locks over a
 	// directory would close it if that ever matters.
 	return e.evictPrefix(ctx, remoteName, prefix)
+}
+
+// EvictRemote drops every path remoteName has cached from every cache layer.
+func (e *Engine) EvictRemote(ctx context.Context, remoteName string) error {
+	return e.evictPrefix(ctx, remoteName, "")
 }
 
 // fetchLockName is the lock identity Fetch holds for path: sumdb paths of a
@@ -434,16 +472,37 @@ func (e *Engine) head(ctx context.Context, remote models.Remote, path string, pr
 		return nil, errDenied
 	}
 
-	if artifact, err := e.db.GetArtifact(ctx, remote.Name, path); err == nil && artifact != nil {
-		return &HeadResult{ContentType: artifact.ContentType, Size: artifact.SizeBytes, Source: "cache"}, nil
+	if result, ok := e.headCached(ctx, remote.Name, path); ok {
+		return result, nil
 	}
-	if e.cache.StoreUp(ctx) {
-		if info, err := e.store.Stat(ctx, storage.IndexKey(remote.Name, path)); err == nil {
-			return &HeadResult{ContentType: info.ContentType, Size: info.Size, Source: "cache"}, nil
+	if s, ok := prov.(provider.UpstreamSizer); ok {
+		if size := s.UpstreamSize(path); size > 0 {
+			return &HeadResult{ContentType: prov.ContentType(path), Size: size, Source: "remote"}, nil
 		}
 	}
 
 	return e.headUpstream(ctx, remote, path, prov, class)
+}
+
+// HeadCached answers a HEAD for a cached path from its artifact row or index
+// object metadata, without reading the blob. ok is false on a miss.
+func (e *Engine) HeadCached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*HeadResult, bool) {
+	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+		return nil, false
+	}
+	return e.headCached(ctx, remote.Name, path)
+}
+
+func (e *Engine) headCached(ctx context.Context, remoteName, path string) (*HeadResult, bool) {
+	if artifact, err := e.db.GetArtifact(ctx, remoteName, path); err == nil && artifact != nil {
+		return &HeadResult{ContentType: artifact.ContentType, Size: artifact.SizeBytes, Source: "cache"}, true
+	}
+	if e.cache.StoreUp(ctx) {
+		if info, err := e.store.Stat(ctx, storage.IndexKey(remoteName, path)); err == nil {
+			return &HeadResult{ContentType: info.ContentType, Size: info.Size, Source: "cache"}, true
+		}
+	}
+	return nil, false
 }
 
 // headUpstream issues an upstream HEAD, load-balancing across the remote's base
@@ -494,6 +553,7 @@ func (e *Engine) headUpstreamOnce(ctx context.Context, remote models.Remote, pat
 				req.Header.Set(k, v)
 			}
 		}
+		setUpstreamAccept(req, prov, path, nil)
 		return clientForRemote(remote).Do(req)
 	}
 
@@ -504,19 +564,22 @@ func (e *Engine) headUpstreamOnce(ctx context.Context, remote models.Remote, pat
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
 		token, _, terr := fetchBearerToken(ctx, resp.Header.Get("Www-Authenticate"), remote)
+		if upstreamStatus(terr) != 0 || isNetworkError(terr) {
+			return nil, terr
+		}
 		if terr == nil && token != "" {
 			resp, err = doHead(http.Header{"Authorization": []string{"Bearer " + token}})
 			if err != nil {
 				return nil, &UpstreamError{Err: err}
 			}
 		} else {
-			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401"}
+			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401", Upstream: true}
 		}
 	}
 	_ = resp.Body.Close()
 
 	if resp.StatusCode != http.StatusOK {
-		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode)}
+		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode), Upstream: true}
 	}
 	if class == ClassImmutable {
 		if err := e.checkQuarantine(ctx, remote, path, resp.Header); err != nil {
@@ -574,11 +637,7 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 			req.Header.Add(k, v)
 		}
 	}
-	if clientHeaders != nil {
-		if accept := clientHeaders.Get("Accept"); accept != "" {
-			req.Header.Set("Accept", accept)
-		}
-	}
+	setUpstreamAccept(req, prov, path, clientHeaders)
 
 	resp, err := clientForRemote(remote).Do(req)
 	if err != nil {
@@ -588,26 +647,25 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 	if resp.StatusCode == http.StatusUnauthorized {
 		_ = resp.Body.Close()
 		token, err := e.cachedBearerToken(ctx, resp.Header.Get("Www-Authenticate"), remote)
+		if upstreamStatus(err) != 0 || isNetworkError(err) {
+			return nil, err
+		}
 		if err == nil && token != "" {
 			req2, _ := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 			req2.Header.Set("Authorization", "Bearer "+token)
-			if clientHeaders != nil {
-				if accept := clientHeaders.Get("Accept"); accept != "" {
-					req2.Header.Set("Accept", accept)
-				}
-			}
+			setUpstreamAccept(req2, prov, path, clientHeaders)
 			resp, err = clientForRemote(remote).Do(req2)
 			if err != nil {
 				return nil, &UpstreamError{Err: err}
 			}
 		} else {
-			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401"}
+			return nil, &ProxyError{Status: http.StatusUnauthorized, Message: "upstream returned 401", Upstream: true}
 		}
 	}
 
 	if resp.StatusCode != http.StatusOK {
 		_ = resp.Body.Close()
-		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode)}
+		return nil, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream returned %d", resp.StatusCode), Upstream: true}
 	}
 
 	contentType := prov.ContentType(path)
@@ -703,6 +761,40 @@ func (e *Engine) fetchFromUpstreamOnce(ctx context.Context, remote models.Remote
 		Size:        casResult.SizeBytes,
 		Source:      "remote",
 	}, nil
+}
+
+// setUpstreamAccept forwards the client's Accept unless the provider pins one.
+func setUpstreamAccept(req *http.Request, prov provider.Provider, path string, clientHeaders http.Header) {
+	if a, ok := prov.(provider.UpstreamAccepter); ok {
+		if accept := a.UpstreamAccept(path); accept != "" {
+			req.Header.Set("Accept", accept)
+			return
+		}
+	}
+	if clientHeaders != nil {
+		if accept := clientHeaders.Get("Accept"); accept != "" {
+			req.Header.Set("Accept", accept)
+		}
+	}
+}
+
+// Cached returns path from the store when it is cached and fresh, without
+// taking the fetch lock or touching upstream. ok is false on a miss.
+func (e *Engine) Cached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*FetchResult, bool) {
+	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+		return nil, false
+	}
+	fresh, err := e.cache.CheckTTL(ctx, remote.Name, path)
+	if err != nil || !fresh || !e.cache.StoreUp(ctx) {
+		return nil, false
+	}
+	result, err := e.serveFromStore(ctx, remote, path)
+	if err != nil {
+		return nil, false
+	}
+	result.Source = "cache"
+	e.logAccess(remote.Name, path, true, result.Size, 0)
+	return result, true
 }
 
 // waitForStore polls the store for an artifact populated by the request that
@@ -982,10 +1074,13 @@ func fetchBearerToken(ctx context.Context, wwwAuth string, remote models.Remote)
 
 	resp, err := clientForRemote(remote).Do(req)
 	if err != nil {
-		return "", 0, err
+		return "", 0, &UpstreamError{Err: err}
 	}
 	defer func() { _ = resp.Body.Close() }()
 
+	if resp.StatusCode == http.StatusTooManyRequests || resp.StatusCode >= 500 {
+		return "", 0, &ProxyError{Status: resp.StatusCode, Message: fmt.Sprintf("upstream token endpoint returned %d", resp.StatusCode), Upstream: true}
+	}
 	if resp.StatusCode != http.StatusOK {
 		return "", 0, fmt.Errorf("token endpoint returned %d", resp.StatusCode)
 	}
@@ -1014,6 +1109,8 @@ type ProxyError struct {
 	Available time.Time
 	// RetryAfter, in seconds, is sent as Retry-After when set.
 	RetryAfter int
+	// Upstream marks a status relayed from an upstream reply.
+	Upstream bool
 }
 
 func (e *ProxyError) Error() string { return e.Message }

@@ -37,6 +37,7 @@ type SyncConfig struct {
 	Burst        int
 	Workers      int
 	PollInterval time.Duration
+	Evictor      provider.CacheEvictor
 }
 
 type syncJob struct {
@@ -93,6 +94,7 @@ func newSyncer(store SyncStore, prov *GitHubProvider, cfg SyncConfig) *Syncer {
 	}
 	prov.limiter = lim
 	prov.syncer = s
+	prov.evictor = cfg.Evictor
 	return s
 }
 

@@ -62,6 +62,9 @@ type Remote struct {
 	// VaultCredentialsPath is the Vault logical path (after /v1/) of a secret
 	// whose username and password fields authenticate upstream requests.
 	VaultCredentialsPath string `json:"vault_credentials_path,omitempty"`
+	// GitHubPrivate is the repo visibility the last sync of a github_* remote
+	// recorded.
+	GitHubPrivate bool `json:"-"`
 
 	ImmutableTTL int  `json:"immutable_ttl"`
 	MutableTTL   int  `json:"mutable_ttl"`

@@ -161,6 +161,9 @@ func failureOutcome(ctx context.Context, err error) string {
 	if errors.Is(err, provider.ErrUpstreamNotFound) {
 		return cacheNotFound
 	}
+	if errors.Is(err, provider.ErrUpstreamPending) {
+		return cachePending
+	}
 	if errors.Is(err, errDenied) || Quarantined(err) {
 		return cacheDenied
 	}
@@ -202,6 +205,7 @@ const (
 	cacheDenied      = "denied"
 	cacheCanceled    = "canceled"
 	cacheNotFound    = "notfound"
+	cachePending     = "pending"
 	cacheClientError = "client_error"
 	cacheCircuitOpen = "circuit_open"
 	cacheError       = "error"

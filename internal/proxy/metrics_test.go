@@ -232,6 +232,7 @@ func TestFailureOutcome(t *testing.T) {
 		{"upstream 429", bg, &ProxyError{Status: http.StatusTooManyRequests}, cacheClientError},
 		{"upstream 502", bg, &ProxyError{Status: http.StatusBadGateway}, cacheError},
 		{"transport", bg, &UpstreamError{Err: errors.New("connection refused")}, cacheError},
+		{"pending", bg, fmt.Errorf("resolve: %w", provider.ErrUpstreamPending), cachePending},
 		{"canceled err", bg, fmt.Errorf("get: %w", context.Canceled), cacheCanceled},
 		{"canceled ctx", canceled, &ProxyError{Status: http.StatusNotFound}, cacheCanceled},
 	} {
@@ -258,8 +259,11 @@ func TestCountFailureResolveErrors(t *testing.T) {
 	if got := cacheCount(r.Name, cacheNotFound); got != 1 {
 		t.Errorf("notfound = %v, want 1", got)
 	}
-	if got := cacheCount(r.Name, cacheError); got != 1 {
-		t.Errorf("error = %v, want 1", got)
+	if got := cacheCount(r.Name, cachePending); got != 1 {
+		t.Errorf("pending = %v, want 1", got)
+	}
+	if got := cacheCount(r.Name, cacheError); got != 0 {
+		t.Errorf("error = %v, want 0", got)
 	}
 	CountFailure(WithoutCacheMetrics(context.Background()), r, p, "blob.bin", provider.ErrUpstreamNotFound)
 	if got := cacheCount(r.Name, cacheNotFound); got != 1 {

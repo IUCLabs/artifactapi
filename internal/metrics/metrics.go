@@ -44,7 +44,7 @@ var (
 
 	CacheResults = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "cache_results_total",
-		Help: "Proxy fetch outcomes by remote, package type and mutability: hit, coalesced, revalidated, stale, miss, denied (access rule or quarantine), notfound (upstream 404/410), client_error (other upstream 4xx), circuit_open, canceled, error (5xx and transport failures).",
+		Help: "Proxy fetch outcomes by remote, package type and mutability: hit, coalesced, revalidated, stale, miss, denied (access rule or quarantine), notfound (upstream 404/410), pending (resolver download not ready yet), client_error (other upstream 4xx), circuit_open, canceled, error (5xx and transport failures).",
 	}, []string{"remote", "package_type", "mutability", "result"})
 	ServedBytes = prometheus.NewCounterVec(prometheus.CounterOpts{
 		Namespace: ns, Name: "served_bytes_total",

@@ -151,6 +151,7 @@ func (h *ProxyHandler) resolveUpstream(w http.ResponseWriter, r *http.Request, r
 	}
 	up, err := res.ResolveUpstream(r.Context(), *remote, cachePath, h.db)
 	if err != nil {
+		proxy.CountFailure(r.Context(), unpinned, prov, cachePath, err)
 		writeResolveError(w, remote.Name, path, err)
 		return nil, nil, "", false
 	}

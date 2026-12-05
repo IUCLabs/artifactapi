@@ -12,6 +12,7 @@ import (
 	"github.com/prometheus/client_golang/prometheus/testutil"
 
 	"github.com/IUCLabs/artifactapi/internal/metrics"
+	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -246,5 +247,22 @@ func TestMutabilityOfDeniedPathKeepsProviderVerdict(t *testing.T) {
 	}
 	if got := mutabilityOf(ClassDenied, prov(t, models.PackageNPM), "left-pad/-/left-pad-1.0.0.tgz"); got != "immutable" {
 		t.Errorf("denied npm tarball = %q, want immutable", got)
+	}
+}
+
+func TestCountFailureResolveErrors(t *testing.T) {
+	r := genericRemote("met-resolve")
+	p := prov(t, models.PackageGeneric)
+	CountFailure(context.Background(), r, p, "blob.bin", fmt.Errorf("lookup: %w", provider.ErrUpstreamNotFound))
+	CountFailure(context.Background(), r, p, "blob.bin", provider.ErrUpstreamPending)
+	if got := cacheCount(r.Name, cacheNotFound); got != 1 {
+		t.Errorf("notfound = %v, want 1", got)
+	}
+	if got := cacheCount(r.Name, cacheError); got != 1 {
+		t.Errorf("error = %v, want 1", got)
+	}
+	CountFailure(WithoutCacheMetrics(context.Background()), r, p, "blob.bin", provider.ErrUpstreamNotFound)
+	if got := cacheCount(r.Name, cacheNotFound); got != 1 {
+		t.Errorf("uncounted ctx notfound = %v, want 1", got)
 	}
 }

@@ -148,10 +148,18 @@ func countCacheResult(ctx context.Context, remote models.Remote, mutability, out
 	metrics.CacheResults.WithLabelValues(remote.Name, string(remote.PackageType), mutability, outcome).Inc()
 }
 
+// CountFailure counts a request for path that failed with err before reaching Fetch or Head.
+func CountFailure(ctx context.Context, remote models.Remote, prov provider.Provider, path string, err error) {
+	countCacheResult(ctx, remote, Mutability(remote, prov, path), "", err)
+}
+
 // failureOutcome maps a fetch error to its cache_results_total result label.
 func failureOutcome(ctx context.Context, err error) string {
 	if errors.Is(err, context.Canceled) || errors.Is(ctx.Err(), context.Canceled) {
 		return cacheCanceled
+	}
+	if errors.Is(err, provider.ErrUpstreamNotFound) {
+		return cacheNotFound
 	}
 	if errors.Is(err, errDenied) || Quarantined(err) {
 		return cacheDenied
@@ -485,12 +493,18 @@ func (e *Engine) head(ctx context.Context, remote models.Remote, path string, pr
 }
 
 // HeadCached answers a HEAD for a cached path from its artifact row or index
-// object metadata, without reading the blob. ok is false on a miss.
+// object metadata, without reading the blob. ok is false on a miss, which is
+// left for the Head that follows to count.
 func (e *Engine) HeadCached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*HeadResult, bool) {
-	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+	class := NewClassifier(prov).Classify(remote, path)
+	if class == ClassDenied {
 		return nil, false
 	}
-	return e.headCached(ctx, remote.Name, path)
+	result, ok := e.headCached(ctx, remote.Name, path)
+	if ok {
+		countCacheResult(ctx, remote, mutabilityOf(class, prov, path), cacheHit, nil)
+	}
+	return result, ok
 }
 
 func (e *Engine) headCached(ctx context.Context, remoteName, path string) (*HeadResult, bool) {
@@ -780,8 +794,10 @@ func setUpstreamAccept(req *http.Request, prov provider.Provider, path string, c
 
 // Cached returns path from the store when it is cached and fresh, without
 // taking the fetch lock or touching upstream. ok is false on a miss.
+// A hit counts as a cache hit; a miss is left for the Fetch that follows.
 func (e *Engine) Cached(ctx context.Context, remote models.Remote, path string, prov provider.Provider) (*FetchResult, bool) {
-	if NewClassifier(prov).Classify(remote, path) == ClassDenied {
+	class := NewClassifier(prov).Classify(remote, path)
+	if class == ClassDenied {
 		return nil, false
 	}
 	fresh, err := e.cache.CheckTTL(ctx, remote.Name, path)
@@ -792,8 +808,9 @@ func (e *Engine) Cached(ctx context.Context, remote models.Remote, path string, 
 	if err != nil {
 		return nil, false
 	}
-	result.Source = "cache"
-	e.logAccess(remote.Name, path, true, result.Size, 0)
+	result = e.served(remote, path, result, cacheHit, 0)
+	result.Mutability = mutabilityOf(class, prov, path)
+	countCacheResult(ctx, remote, result.Mutability, cacheHit, nil)
 	return result, true
 }
 

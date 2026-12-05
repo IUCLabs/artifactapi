@@ -2,6 +2,7 @@ package storage
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"log/slog"
@@ -75,10 +76,11 @@ func (s *S3) Upload(ctx context.Context, key string, reader io.Reader, size int6
 	return err
 }
 
-// observe records an object store call; a missing key is a normal miss, not an error.
+// observe records an object store call; a missing key is a normal miss and a
+// canceled caller is not a store fault.
 func observe(op string, start time.Time, err *error) {
 	e := *err
-	if e != nil && IsNoSuchKey(e) {
+	if e != nil && (IsNoSuchKey(e) || errors.Is(e, context.Canceled)) {
 		e = nil
 	}
 	metrics.ObserveOp(metrics.S3Duration, metrics.S3Errors, op, start, e)

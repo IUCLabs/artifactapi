@@ -13,7 +13,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/metrics"
 )
 
-// errorHook counts failed commands; a nil reply is a normal miss.
+// errorHook counts failed commands; a nil reply is a normal miss and a canceled caller is not a Redis fault.
 type errorHook struct{}
 
 func (errorHook) DialHook(next redis.DialHook) redis.DialHook { return next }
@@ -37,7 +37,7 @@ func (errorHook) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.Proce
 }
 
 func countRedisError(cmd redis.Cmder, err error) {
-	if err != nil && !errors.Is(err, redis.Nil) {
+	if err != nil && !errors.Is(err, redis.Nil) && !errors.Is(err, context.Canceled) {
 		metrics.RedisErrors.WithLabelValues(cmd.Name()).Inc()
 	}
 }

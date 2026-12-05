@@ -43,7 +43,7 @@ func (h *VirtualsHandler) get(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	virt, err := h.db.GetVirtual(r.Context(), name)
 	if err != nil {
-		apierr.Lookup(w, "virtual", name, err)
+		apierr.Lookup(w, r, "virtual", name, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, virt)

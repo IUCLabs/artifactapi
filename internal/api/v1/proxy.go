@@ -91,7 +91,7 @@ func (h *ProxyHandler) remoteFor(w http.ResponseWriter, r *http.Request) (*model
 	remoteName := chi.URLParam(r, "remoteName")
 	remote, err := h.db.GetRemote(r.Context(), remoteName)
 	if err != nil {
-		apierr.Lookup(w, "remote", remoteName, err)
+		apierr.Lookup(w, r, "remote", remoteName, err)
 		return nil, nil, false
 	}
 	prov, err := provider.Get(remote.PackageType)
@@ -340,7 +340,7 @@ func (h *ProxyHandler) handleVirtual(w http.ResponseWriter, r *http.Request) {
 
 	virt, err := h.db.GetVirtual(r.Context(), virtualName)
 	if err != nil {
-		apierr.Lookup(w, "virtual", virtualName, err)
+		apierr.Lookup(w, r, "virtual", virtualName, err)
 		return
 	}
 	if virt.PackageType == models.PackageGoProxy && goproxy.ParseSumDB(path) != goproxy.SumDBNone {
@@ -415,7 +415,7 @@ func (h *ProxyHandler) handleLocal(w http.ResponseWriter, r *http.Request) {
 
 	remote, err := h.db.GetRemote(r.Context(), localName)
 	if err != nil {
-		apierr.Lookup(w, "local", localName, err)
+		apierr.Lookup(w, r, "local", localName, err)
 		return
 	}
 	prov, _ := provider.Get(remote.PackageType)

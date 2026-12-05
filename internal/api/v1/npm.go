@@ -43,8 +43,9 @@ func (h *ProxyHandler) localNPMRemote(w http.ResponseWriter, r *http.Request, na
 	remote, err := h.db.GetRemote(r.Context(), name)
 	switch {
 	case err != nil && !apierr.NotFound(err):
-		apierr.Unavailable(w, "local", name, err)
-		npmError(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		if apierr.Unavailable(w, r, "local", name, err) {
+			npmError(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		}
 		return nil, false
 	case err != nil || remote.RepoType != models.RepoTypeLocal || remote.PackageType != models.PackageNPM:
 		npmError(w, http.StatusMethodNotAllowed, "publish is only supported on local npm repositories")

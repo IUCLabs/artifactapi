@@ -53,7 +53,7 @@ func (h *LocalHandler) upload(w http.ResponseWriter, r *http.Request) {
 
 	remote, err := h.db.GetRemote(r.Context(), repoName)
 	if err != nil {
-		apierr.Lookup(w, "remote", repoName, err)
+		apierr.Lookup(w, r, "remote", repoName, err)
 		return
 	}
 	if remote.RepoType != models.RepoTypeLocal {

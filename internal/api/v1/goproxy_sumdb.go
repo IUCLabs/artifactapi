@@ -73,8 +73,9 @@ func (h *ProxyHandler) serveVirtualGoSumDB(w http.ResponseWriter, r *http.Reques
 	for _, name := range virt.Members {
 		m, err := h.db.GetRemote(r.Context(), name)
 		if err != nil && !apierr.NotFound(err) {
-			apierr.Unavailable(w, "remote", name, err)
-			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+			if apierr.Unavailable(w, r, "remote", name, err) {
+				http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+			}
 			return true
 		}
 		if err == nil && m.RepoType == models.RepoTypeRemote && m.PackageType == models.PackageGoProxy {

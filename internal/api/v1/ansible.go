@@ -59,8 +59,9 @@ func (h *ProxyHandler) handleAnsiblePublish(w http.ResponseWriter, r *http.Reque
 	name := chi.URLParam(r, "localName")
 	remote, err := h.db.GetRemote(r.Context(), name)
 	if err != nil && !apierr.NotFound(err) {
-		apierr.Unavailable(w, "local", name, err)
-		ansibleError(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		if apierr.Unavailable(w, r, "local", name, err) {
+			ansibleError(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		}
 		return
 	}
 	if err != nil || remote.RepoType != models.RepoTypeLocal || remote.PackageType != models.PackageAnsible {

@@ -132,8 +132,9 @@ func (h *ProxyHandler) localDockerRemote(w http.ResponseWriter, r *http.Request,
 		return nil, false, true
 	}
 	if err != nil {
-		apierr.Unavailable(w, "remote", name, err)
-		dockerError(w, http.StatusServiceUnavailable, "UNAVAILABLE", apierr.UnavailableMsg)
+		if apierr.Unavailable(w, r, "remote", name, err) {
+			dockerError(w, http.StatusServiceUnavailable, "UNAVAILABLE", apierr.UnavailableMsg)
+		}
 		return nil, false, false
 	}
 	return remote, remote.RepoType == models.RepoTypeLocal && remote.PackageType == models.PackageDocker, true

@@ -65,7 +65,7 @@ func (h *RemotesHandler) get(w http.ResponseWriter, r *http.Request) {
 	name := chi.URLParam(r, "name")
 	remote, err := h.db.GetRemote(r.Context(), name)
 	if err != nil {
-		apierr.Lookup(w, "remote", name, err)
+		apierr.Lookup(w, r, "remote", name, err)
 		return
 	}
 	writeJSON(w, http.StatusOK, remote)
@@ -141,7 +141,9 @@ func (h *RemotesHandler) update(w http.ResponseWriter, r *http.Request) {
 	// remote's base_url (its upstream) changed.
 	existing, err := h.db.GetRemote(r.Context(), name)
 	if err != nil && !apierr.NotFound(err) {
-		apierr.Lookup(w, "remote", name, err)
+		if apierr.Unavailable(w, r, "remote", name, err) {
+			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		}
 		return
 	}
 	oldKnown := err == nil

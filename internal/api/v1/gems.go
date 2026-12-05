@@ -49,8 +49,9 @@ func (h *ProxyHandler) localGemsRemote(w http.ResponseWriter, r *http.Request) (
 	name := chi.URLParam(r, "localName")
 	remote, err := h.db.GetRemote(r.Context(), name)
 	if err != nil && !apierr.NotFound(err) {
-		apierr.Unavailable(w, "local", name, err)
-		gemsText(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		if apierr.Unavailable(w, r, "local", name, err) {
+			gemsText(w, http.StatusServiceUnavailable, apierr.UnavailableMsg)
+		}
 		return nil, false
 	}
 	if err != nil || remote.RepoType != models.RepoTypeLocal || remote.PackageType != models.PackageGems {

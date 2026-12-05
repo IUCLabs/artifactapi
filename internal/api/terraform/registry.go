@@ -124,8 +124,9 @@ func (h *Handler) versions(w http.ResponseWriter, r *http.Request) {
 
 	files, err := h.resolve(r, namespace, typeName)
 	if err != nil {
-		apierr.Unavailable(w, "terraform", namespace, err)
-		http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		if apierr.Unavailable(w, r, "terraform", namespace, err) {
+			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		}
 		return
 	}
 	if len(files) == 0 {
@@ -182,8 +183,9 @@ func (h *Handler) download(w http.ResponseWriter, r *http.Request) {
 
 	files, err := h.resolve(r, namespace, typeName)
 	if err != nil {
-		apierr.Unavailable(w, "terraform", namespace, err)
-		http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		if apierr.Unavailable(w, r, "terraform", namespace, err) {
+			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		}
 		return
 	}
 
@@ -272,8 +274,9 @@ func (h *Handler) buildSums(w http.ResponseWriter, r *http.Request) ([]byte, boo
 
 	files, err := h.resolve(r, namespace, typeName)
 	if err != nil {
-		apierr.Unavailable(w, "terraform", namespace, err)
-		http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		if apierr.Unavailable(w, r, "terraform", namespace, err) {
+			http.Error(w, apierr.UnavailableMsg, http.StatusServiceUnavailable)
+		}
 		return nil, false
 	}
 

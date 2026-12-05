@@ -3,6 +3,7 @@
 package apierr
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -18,19 +19,32 @@ const (
 
 func NotFound(err error) bool { return errors.Is(err, pgx.ErrNoRows) }
 
-// Unavailable logs a failed lookup and sets Retry-After; the caller writes the
-// 503 body in its own wire format.
-func Unavailable(w http.ResponseWriter, kind, name string, err error) {
+// Canceled reports whether the lookup failed because the client went away.
+func Canceled(r *http.Request, err error) bool {
+	return errors.Is(err, context.Canceled) || errors.Is(r.Context().Err(), context.Canceled)
+}
+
+// Unavailable handles a failed lookup. It returns false when the client
+// canceled the request, in which case nothing should be written. Otherwise it
+// logs the outage and sets Retry-After; the caller writes the 503 body in its
+// own wire format.
+func Unavailable(w http.ResponseWriter, r *http.Request, kind, name string, err error) bool {
+	if Canceled(r, err) {
+		slog.Debug("repository lookup canceled", "kind", kind, "name", name, "error", err)
+		return false
+	}
 	slog.Error("repository lookup failed", "kind", kind, "name", name, "error", err)
 	w.Header().Set("Retry-After", RetryAfterSeconds)
+	return true
 }
 
 // Lookup writes 404 when the repository does not exist and 503 otherwise.
-func Lookup(w http.ResponseWriter, kind, name string, err error) {
+func Lookup(w http.ResponseWriter, r *http.Request, kind, name string, err error) {
 	if NotFound(err) {
 		http.Error(w, fmt.Sprintf("%s %q not found", kind, name), http.StatusNotFound)
 		return
 	}
-	Unavailable(w, kind, name, err)
-	http.Error(w, UnavailableMsg, http.StatusServiceUnavailable)
+	if Unavailable(w, r, kind, name, err) {
+		http.Error(w, UnavailableMsg, http.StatusServiceUnavailable)
+	}
 }

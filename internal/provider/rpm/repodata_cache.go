@@ -3,6 +3,8 @@ package rpm
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"io"
@@ -23,8 +25,8 @@ const (
 	repodataBuildLease   = 5 * time.Minute
 	repodataBuildTimeout = 4 * time.Minute
 	repodataPollEvery    = 400 * time.Millisecond
-	// repodataCopyTimeout bounds streaming one file to a slow client.
-	repodataCopyTimeout = 10 * time.Minute
+	// repodataCopyTimeout bounds streaming one file to a slow client, within the server's 300s WriteTimeout.
+	repodataCopyTimeout = 290 * time.Second
 	repodataRetryBase   = 30 * time.Second
 	repodataRetryMax    = 10 * time.Minute
 )
@@ -37,6 +39,7 @@ type RepodataIndex interface {
 	ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner string, lease time.Duration) (bool, error)
 	PublishRPMRepodata(ctx context.Context, remoteName, owner string, idx provider.RPMRepodataIndex) (bool, error)
 	ReleaseRPMRepodataBuild(ctx context.Context, remoteName, owner string, backoff, maxBackoff time.Duration) error
+	AbandonRPMRepodataBuild(ctx context.Context, remoteName, owner string) error
 	InvalidateRPMRepodata(ctx context.Context, remoteName, hash string) (bool, error)
 }
 
@@ -65,15 +68,18 @@ func NewS3RepodataBlobs(s3 *storage.S3, db blobRecorder) RepodataBlobs {
 	return &s3RepodataBlobs{s3: s3, cas: storage.NewCAS(s3), db: db}
 }
 
+// Put restarts the row's gc grace before CAS can skip uploading an existing object a sweep is about to reap.
 func (b *s3RepodataBlobs) Put(ctx context.Context, data []byte, contentType string) (string, error) {
-	res, err := b.cas.Store(ctx, bytes.NewReader(data), contentType)
-	if err != nil {
+	sum := sha256.Sum256(data)
+	digest := hex.EncodeToString(sum[:])
+	hash := "sha256:" + digest
+	if err := b.db.UpsertRecentBlob(ctx, hash, storage.BlobKey(digest), int64(len(data)), contentType); err != nil {
 		return "", err
 	}
-	if err := b.db.UpsertRecentBlob(ctx, res.ContentHash, res.S3Key, res.SizeBytes, contentType); err != nil {
+	if _, err := b.cas.Store(ctx, bytes.NewReader(data), contentType); err != nil {
 		return "", err
 	}
-	return res.ContentHash, nil
+	return hash, nil
 }
 
 func (b *s3RepodataBlobs) Open(ctx context.Context, hash string) (io.ReadCloser, int64, error) {
@@ -163,6 +169,10 @@ func (p *GitHubProvider) serveSharedRepodata(w http.ResponseWriter, r *http.Requ
 	if err != nil {
 		slog.Warn("github_rpm: open shared repodata", "remote", remote.Name, "error", err)
 		if errors.Is(err, errRepodataBlobMissing) {
+			if current, _ := file.pick(cur); hash != current {
+				http.Error(w, "not found", http.StatusNotFound)
+				return
+			}
 			invalidated, ierr := idx.InvalidateRPMRepodata(r.Context(), remote.Name, hash)
 			if ierr != nil {
 				slog.Warn("github_rpm: invalidate shared repodata", "remote", remote.Name, "error", ierr)
@@ -183,11 +193,18 @@ func (p *GitHubProvider) serveSharedRepodata(w http.ResponseWriter, r *http.Requ
 
 // awaitRepodata returns the published repodata, waiting up to coldWait for a
 // first build. It returns nil with no error if none lands in time. It queues a
-// refresh, and a prime while nothing is published, so a sync_interval remote
-// created inside its current slot still scans now instead of in its next slot.
+// refresh, and a prime while nothing is published and no rows are stored yet,
+// so a sync_interval remote created inside its current slot still scans now
+// instead of in its next slot. A remote with rows whose build is failing gets a
+// plain refresh, which builds it without forcing a GitHub scan.
 func (p *GitHubProvider) awaitRepodata(ctx context.Context, remote models.Remote, idx RepodataIndex) (*provider.RPMRepodataIndex, error) {
 	cur, err := idx.RPMRepodata(ctx, remote.Name)
-	p.syncer.enqueue(remote, err == nil && cur == nil)
+	prime := false
+	if err == nil && cur == nil {
+		count, _, ferr := idx.RPMMetadataFingerprint(ctx, remote.Name)
+		prime = ferr == nil && count == 0
+	}
+	p.syncer.enqueue(remote, prime)
 	deadline := time.Now().Add(p.coldWait)
 	for err == nil && cur == nil && time.Now().Before(deadline) {
 		select {
@@ -243,9 +260,16 @@ func (s *Syncer) refreshRepodata(ctx context.Context, remote models.Remote) {
 		return err
 	})
 	if err != nil {
-		slog.Error("github_rpm syncer: build repodata", "remote", remote.Name, "error", err)
 		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer relCancel()
+		if ctx.Err() != nil {
+			slog.Info("github_rpm syncer: repodata build cancelled", "remote", remote.Name, "error", err)
+			if err := idx.AbandonRPMRepodataBuild(relCtx, remote.Name, s.owner); err != nil {
+				slog.Warn("github_rpm syncer: free repodata lease", "remote", remote.Name, "error", err)
+			}
+			return
+		}
+		slog.Error("github_rpm syncer: build repodata", "remote", remote.Name, "error", err)
 		if err := idx.ReleaseRPMRepodataBuild(relCtx, remote.Name, s.owner, repodataRetryBase, repodataRetryMax); err != nil {
 			slog.Warn("github_rpm syncer: release repodata lease", "remote", remote.Name, "error", err)
 		}

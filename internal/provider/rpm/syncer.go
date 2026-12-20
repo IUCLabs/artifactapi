@@ -70,6 +70,7 @@ type Syncer struct {
 	jobs   chan syncJob
 	mu     sync.Mutex
 	active map[string]bool // remotes queued or in-flight, for dedup/coalescing
+	primes map[string]bool // primes coalesced into a remote's queued or in-flight job
 }
 
 // NewSyncer builds the syncer bound to the process-wide github provider
@@ -101,6 +102,7 @@ func newSyncer(store SyncStore, prov *GitHubProvider, cfg SyncConfig) *Syncer {
 		owner:   leaseOwner(),
 		jobs:    make(chan syncJob, jobQueueDepth),
 		active:  map[string]bool{},
+		primes:  map[string]bool{},
 	}
 	// Bind the shared limiter and back-reference so the request path routes
 	// through this syncer and every derive HTTP call is rate limited.
@@ -170,11 +172,16 @@ func (s *Syncer) EnqueuePrime(remote models.Remote) {
 }
 
 // enqueue adds a job unless the remote is already queued or in-flight, coalescing
-// duplicate requests down to one scan. It never blocks: a full queue drops the
-// job (a later poll re-enqueues it) after clearing the dedup slot.
+// duplicate requests down to one scan. A prime coalesced into a queued job makes
+// it a prime; one coalesced into an in-flight job queues a prime after it. It
+// never blocks: a full queue drops the job (a later poll re-enqueues it) after
+// clearing the dedup slot.
 func (s *Syncer) enqueue(remote models.Remote, prime bool) {
 	s.mu.Lock()
 	if s.active[remote.Name] {
+		if prime {
+			s.primes[remote.Name] = true
+		}
 		s.mu.Unlock()
 		return
 	}
@@ -206,10 +213,19 @@ func (s *Syncer) worker(ctx context.Context) {
 // build. A cache_repodata remote with stored rows but nothing published builds
 // first, so waiting clients are not held behind a scan.
 func (s *Syncer) process(ctx context.Context, job syncJob) {
+	s.mu.Lock()
+	job.prime = job.prime || s.primes[job.remote.Name]
+	delete(s.primes, job.remote.Name)
+	s.mu.Unlock()
 	defer func() {
 		s.mu.Lock()
 		delete(s.active, job.remote.Name)
+		prime := s.primes[job.remote.Name]
+		delete(s.primes, job.remote.Name)
 		s.mu.Unlock()
+		if prime {
+			s.enqueue(job.remote, true)
+		}
 	}()
 
 	if job.remote.CacheRepodata && s.repodataUnpublished(ctx, job.remote) {

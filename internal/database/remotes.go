@@ -101,13 +101,15 @@ func (db *DB) CreateRemote(ctx context.Context, r *models.Remote) error {
 }
 
 // UpdateRemote saves r. A changed github_app clears the remote's releases
-// ETags so its next sync re-reads the listing under the new credential, and
-// turning cache_repodata off drops the shared repodata row, whose blobs gc then
-// reaps, so turning it back on builds afresh instead of naming reaped blobs.
+// ETags so its next sync re-reads the listing under the new credential. Turning
+// cache_repodata off drops the shared repodata row, whose blobs gc then reaps,
+// and turning it on drops any row left from before, so the remote builds afresh
+// instead of naming reaped blobs.
 func (db *DB) UpdateRemote(ctx context.Context, r *models.Remote) error {
 	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
 		var oldApp string
-		err := tx.QueryRow(ctx, `SELECT COALESCE(github_app, '') FROM remotes WHERE name = $1 FOR UPDATE`, r.Name).Scan(&oldApp)
+		var oldCache bool
+		err := tx.QueryRow(ctx, `SELECT COALESCE(github_app, ''), cache_repodata FROM remotes WHERE name = $1 FOR UPDATE`, r.Name).Scan(&oldApp, &oldCache)
 		if errors.Is(err, pgx.ErrNoRows) {
 			return nil
 		}
@@ -117,7 +119,7 @@ func (db *DB) UpdateRemote(ctx context.Context, r *models.Remote) error {
 		if err := updateRemote(ctx, tx, r); err != nil {
 			return err
 		}
-		if !r.CacheRepodata {
+		if !r.CacheRepodata || !oldCache {
 			if _, err := tx.Exec(ctx, `DELETE FROM github_rpm_repodata WHERE remote_name = $1`, r.Name); err != nil {
 				return err
 			}

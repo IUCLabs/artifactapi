@@ -46,6 +46,7 @@ type SyncConfig struct {
 	Workers      int           // concurrent scan workers
 	PollInterval time.Duration // base scheduler tick; per-remote cadence is sync_interval or mutable_ttl
 	Evictor      provider.CacheEvictor
+	Repodata     RepodataBlobs // shared repodata store for cache_repodata remotes; nil builds per request
 }
 
 type syncJob struct {
@@ -106,6 +107,7 @@ func newSyncer(store SyncStore, prov *GitHubProvider, cfg SyncConfig) *Syncer {
 	prov.limiter = lim
 	prov.syncer = s
 	prov.evictor = cfg.Evictor
+	prov.blobs = cfg.Repodata
 	return s
 }
 
@@ -199,10 +201,9 @@ func (s *Syncer) worker(ctx context.Context) {
 	}
 }
 
-// process claims the shared lease and, if won, runs an incremental scan. The
-// lease bounds total GitHub load to one scan per freshness window across all
-// replicas; losing the claim (another replica scanning, or not yet due) is a
-// no-op.
+// process scans the remote and then, for a cache_repodata remote, rebuilds its
+// shared repodata if any replica's scan has changed the rows since the last
+// build.
 func (s *Syncer) process(ctx context.Context, job syncJob) {
 	defer func() {
 		s.mu.Lock()
@@ -210,6 +211,17 @@ func (s *Syncer) process(ctx context.Context, job syncJob) {
 		s.mu.Unlock()
 	}()
 
+	s.scan(ctx, job)
+	if job.remote.CacheRepodata {
+		s.refreshRepodata(ctx, job.remote)
+	}
+}
+
+// scan claims the shared lease and, if won, runs an incremental scan. The
+// lease bounds total GitHub load to one scan per freshness window across all
+// replicas; losing the claim (another replica scanning, or not yet due) is a
+// no-op.
+func (s *Syncer) scan(ctx context.Context, job syncJob) {
 	ttl := job.remote.SyncPeriod(defaultSyncFreshness)
 	freshness := ttl
 	var interval, phase time.Duration

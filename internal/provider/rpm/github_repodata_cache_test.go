@@ -1,11 +1,15 @@
 package rpm
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/hex"
 	"errors"
+	"io"
+	"maps"
 	"net/http"
 	"net/http/httptest"
-	"runtime"
 	"strings"
 	"sync"
 	"testing"
@@ -15,75 +19,203 @@ import (
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
-// fpStore adds a fingerprint and a full-read counter to fakeStore.
-type fpStore struct {
-	*fakeStore
-	lists, fps     int
-	seq            int64
-	fpErr, listErr error
-	gate           chan struct{} // when set, full reads block until it is closed
+// sharedStore is an in-memory SyncStore plus RepodataIndex whose claim mirrors
+// the SQL: due when the stored fingerprint differs from rpm_metadata's and no
+// live lease is held.
+type sharedStore struct {
+	*fakeSyncStore
+
+	imu        sync.Mutex
+	seq        int64
+	lists      int
+	fps        int
+	published  *provider.RPMRepodataIndex
+	leaseOwner string
+	leaseExp   time.Time
+	builds     int
+	readErr    error
+	listGate   chan struct{}
 }
 
-func (s *fpStore) ListRPMMetadataEntries(ctx context.Context, name string) ([]provider.RPMMetadata, error) {
-	s.mu.Lock()
+func newSharedStore() *sharedStore {
+	return &sharedStore{fakeSyncStore: newFakeSyncStore()}
+}
+
+func (s *sharedStore) InsertRPMMetadata(ctx context.Context, m *provider.RPMMetadata) error {
+	s.fakeStore.mu.Lock()
+	_, exists := s.rows[m.FilePath]
+	s.fakeStore.mu.Unlock()
+	if err := s.fakeStore.InsertRPMMetadata(ctx, m); err != nil || exists {
+		return err
+	}
+	s.imu.Lock()
+	s.seq++
+	s.imu.Unlock()
+	return nil
+}
+
+func (s *sharedStore) ListRPMMetadataEntries(ctx context.Context, name string) ([]provider.RPMMetadata, error) {
+	s.imu.Lock()
 	s.lists++
-	gate, err := s.gate, s.listErr
-	s.mu.Unlock()
+	gate := s.listGate
+	s.imu.Unlock()
 	if gate != nil {
 		<-gate
-	}
-	if err != nil {
-		return nil, err
 	}
 	return s.fakeStore.ListRPMMetadataEntries(ctx, name)
 }
 
-func (s *fpStore) InsertRPMMetadata(ctx context.Context, m *provider.RPMMetadata) error {
-	s.mu.Lock()
-	_, exists := s.rows[m.FilePath]
-	s.mu.Unlock()
-	if err := s.fakeStore.InsertRPMMetadata(ctx, m); err != nil || exists {
-		return err // ON CONFLICT DO NOTHING leaves max(id) unchanged
+func (s *sharedStore) fingerprintLocked() (int64, int64) {
+	s.fakeStore.mu.Lock()
+	n := int64(len(s.rows))
+	s.fakeStore.mu.Unlock()
+	return n, s.seq
+}
+
+func (s *sharedStore) RPMMetadataFingerprint(_ context.Context, _ string) (int64, int64, error) {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	s.fps++
+	c, m := s.fingerprintLocked()
+	return c, m, nil
+}
+
+func (s *sharedStore) RPMRepodata(_ context.Context, _ string) (*provider.RPMRepodataIndex, error) {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	if s.readErr != nil {
+		return nil, s.readErr
 	}
-	s.mu.Lock()
-	s.seq++
-	s.mu.Unlock()
+	if s.published == nil {
+		return nil, nil
+	}
+	cp := *s.published
+	return &cp, nil
+}
+
+func (s *sharedStore) ClaimRPMRepodataBuild(_ context.Context, _, owner string, lease time.Duration) (bool, error) {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	if s.leaseOwner != "" && time.Now().Before(s.leaseExp) {
+		return false, nil
+	}
+	c, m := s.fingerprintLocked()
+	if s.published == nil && c == 0 {
+		return false, nil
+	}
+	if s.published != nil && s.published.Count == c && s.published.MaxID == m {
+		return false, nil
+	}
+	s.leaseOwner, s.leaseExp = owner, time.Now().Add(lease)
+	return true, nil
+}
+
+func (s *sharedStore) PublishRPMRepodata(_ context.Context, _, owner string, idx provider.RPMRepodataIndex) (bool, error) {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	if s.leaseOwner != owner {
+		return false, nil
+	}
+	s.published = &idx
+	s.leaseOwner = ""
+	s.builds++
+	return true, nil
+}
+
+func (s *sharedStore) ReleaseRPMRepodataBuild(_ context.Context, _, owner string) error {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	if s.leaseOwner == owner {
+		s.leaseOwner = ""
+	}
 	return nil
 }
 
-func (s *fpStore) RPMMetadataFingerprint(_ context.Context, _ string) (int64, int64, error) {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	s.fps++
-	return int64(len(s.rows)), s.seq, s.fpErr
+func (s *sharedStore) InvalidateRPMRepodata(_ context.Context, _ string) error {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	if s.published != nil {
+		s.published.Count, s.published.MaxID = -1, -1
+	}
+	return nil
 }
 
-func (s *fpStore) fpCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.fps
+func (s *sharedStore) counts() (lists, fps, builds int) {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	return s.lists, s.fps, s.builds
 }
 
-func (s *fpStore) listCount() int {
-	s.mu.Lock()
-	defer s.mu.Unlock()
-	return s.lists
+// memBlobs is a content-addressed RepodataBlobs shared by every replica in a test.
+type memBlobs struct {
+	mu     sync.Mutex
+	data   map[string][]byte
+	putErr error
 }
 
-func newCacheFixture(t *testing.T, cache bool) (*GitHubProvider, *fpStore, models.Remote) {
-	t.Helper()
-	remote := models.Remote{Name: "cached-rpm", PackageType: models.PackageGitHubRPM, MutableTTL: 3600, CacheRepodata: cache}
+func newMemBlobs() *memBlobs { return &memBlobs{data: map[string][]byte{}} }
+
+func (b *memBlobs) Put(_ context.Context, data []byte, _ string) (string, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if b.putErr != nil {
+		return "", b.putErr
+	}
+	sum := sha256.Sum256(data)
+	h := "sha256:" + hex.EncodeToString(sum[:])
+	b.data[h] = append([]byte(nil), data...)
+	return h, nil
+}
+
+func (b *memBlobs) Open(_ context.Context, hash string) (io.ReadCloser, int64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	d, ok := b.data[hash]
+	if !ok {
+		return nil, 0, errRepodataBlobMissing
+	}
+	return io.NopCloser(bytes.NewReader(d)), int64(len(d)), nil
+}
+
+func (b *memBlobs) drop() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.data = map[string][]byte{}
+}
+
+const sharedRemote = "cached-rpm"
+
+// replica is one pod: its own provider and syncer over the shared store and blobs.
+type replica struct {
+	p *GitHubProvider
+	s *Syncer
+}
+
+func newReplica(store *sharedStore, blobs RepodataBlobs) replica {
 	p := newGitHubProvider()
-	p.lastScan[remote.Name] = time.Now()
-	store := &fpStore{fakeStore: newFakeStore()}
-	addPkg(t, store, "alpha")
-	return p, store, remote
+	p.coldWait = 0
+	s := newSyncer(store, p, SyncConfig{RatePerSec: 1000, Burst: 100, Workers: 1, PollInterval: time.Hour, Repodata: blobs})
+	return replica{p: p, s: s}
 }
 
-func addPkg(t *testing.T, store *fpStore, name string) {
+func newSharedFixture(t *testing.T) (*sharedStore, *memBlobs, models.Remote) {
+	t.Helper()
+	remote := models.Remote{Name: sharedRemote, PackageType: models.PackageGitHubRPM, MutableTTL: 3600, CacheRepodata: true}
+	store := newSharedStore()
+	// A fresh last sync keeps the scan lease unclaimable; these tests drive rows directly.
+	store.lastSynced[remote.Name] = time.Now()
+	addPkg(t, store, "alpha")
+	return store, newMemBlobs(), remote
+}
+
+type rpmInserter interface {
+	InsertRPMMetadata(ctx context.Context, m *provider.RPMMetadata) error
+}
+
+func addPkg(t *testing.T, store rpmInserter, name string) {
 	t.Helper()
 	if err := store.InsertRPMMetadata(context.Background(), &provider.RPMMetadata{
-		RepoName: "cached-rpm", FilePath: name + "-1-1.noarch.rpm", ContentHash: "sha256:" + name,
+		RepoName: sharedRemote, FilePath: name + "-1-1.noarch.rpm", ContentHash: "sha256:" + name,
 		Name: name, Version: "1", Release: "1", Arch: "noarch", Group: "Unspecified",
 		Files: []provider.RPMFile{{Path: "/usr/bin/" + name}},
 	}); err != nil {
@@ -91,18 +223,18 @@ func addPkg(t *testing.T, store *fpStore, name string) {
 	}
 }
 
-func serveReq(t *testing.T, p *GitHubProvider, remote models.Remote, store *fpStore, req *http.Request, path string) *httptest.ResponseRecorder {
+func serveReq(t *testing.T, p *GitHubProvider, remote models.Remote, store provider.RemoteMetadataStore, path string) *httptest.ResponseRecorder {
 	t.Helper()
 	rec := httptest.NewRecorder()
-	if !p.ServeRemote(rec, req, remote, path, "https://proxy.example", store) {
+	if !p.ServeRemote(rec, httptest.NewRequest(http.MethodGet, "/x", nil), remote, path, "https://proxy.example", store) {
 		t.Errorf("%s not handled", path)
 	}
 	return rec
 }
 
-func serve(t *testing.T, p *GitHubProvider, remote models.Remote, store *fpStore, path string) []byte {
+func serve(t *testing.T, p *GitHubProvider, remote models.Remote, store provider.RemoteMetadataStore, path string) []byte {
 	t.Helper()
-	rec := serveReq(t, p, remote, store, httptest.NewRequest(http.MethodGet, "/x", nil), path)
+	rec := serveReq(t, p, remote, store, path)
 	if rec.Code != http.StatusOK {
 		t.Fatalf("%s: code %d: %s", path, rec.Code, rec.Body.String())
 	}
@@ -116,94 +248,251 @@ var repodataPaths = []string{
 	"repodata/x-other.xml.gz",
 }
 
-func TestCachedRepodataHitSkipsRegeneration(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-
-	repomd := serve(t, p, remote, store, "repodata/repomd.xml")
-	primary := serve(t, p, remote, store, "repodata/x-primary.xml.gz")
-	if n := store.listCount(); n != 1 {
-		t.Fatalf("full metadata reads = %d, want 1", n)
+func serveAll(t *testing.T, p *GitHubProvider, remote models.Remote, store provider.RemoteMetadataStore) map[string]string {
+	t.Helper()
+	out := map[string]string{}
+	for _, path := range repodataPaths {
+		out[path] = string(serve(t, p, remote, store, path))
 	}
-	if !strings.Contains(string(repomd), sha256Hex(primary)+"-primary.xml.gz") {
-		t.Fatalf("cached repomd does not reference cached primary:\n%s", repomd)
-	}
+	return out
 }
 
-func TestCachedRepodataRebuildsOnDataChange(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-	before := serve(t, p, remote, store, "repodata/repomd.xml")
+func TestSharedRepodataNewReplicaServesWithoutBuilding(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	newReplica(store, blobs).s.refreshRepodata(context.Background(), remote)
+	lists, fps, _ := store.counts()
 
-	addPkg(t, store, "beta")
-	after := serve(t, p, remote, store, "repodata/repomd.xml")
-	primary := serve(t, p, remote, store, "repodata/x-primary.xml.gz")
+	fresh := newReplica(store, blobs)
+	got := serveAll(t, fresh.p, remote, store)
 
-	if string(before) == string(after) {
-		t.Fatal("repomd unchanged after metadata change")
+	if l, f, _ := store.counts(); l != lists || f != fps {
+		t.Fatalf("serving read rpm_metadata: lists %d->%d fingerprints %d->%d", lists, l, fps, f)
 	}
-	if !strings.Contains(string(after), sha256Hex(primary)+"-primary.xml.gz") {
-		t.Fatal("rebuilt repomd does not reference rebuilt primary")
-	}
-	if !strings.Contains(gunzip(t, primary), "<name>beta</name>") {
-		t.Fatal("rebuilt primary missing new package")
-	}
-	if n := store.listCount(); n != 2 {
-		t.Fatalf("full metadata reads = %d, want 2", n)
-	}
-}
-
-func TestUncachedRepodataMatchesCachedAndReadsEveryTime(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-	cached := map[string]string{}
-	for _, path := range repodataPaths {
-		cached[path] = string(serve(t, p, remote, store, path))
-	}
-
-	remote.CacheRepodata = false
-	reads := store.listCount()
-	for _, path := range repodataPaths {
-		if got := string(serve(t, p, remote, store, path)); got != cached[path] {
-			t.Fatalf("%s differs between cached and uncached", path)
+	metas, _ := store.fakeStore.ListRPMMetadataEntries(context.Background(), remote.Name)
+	want := buildRepodata(metas)
+	for path, body := range map[string][]byte{
+		repodataPaths[0]: want.repomd, repodataPaths[1]: want.primary,
+		repodataPaths[2]: want.filelists, repodataPaths[3]: want.other,
+	} {
+		if got[path] != string(body) {
+			t.Errorf("%s differs from a direct build", path)
 		}
 	}
-	if n := store.listCount() - reads; n != len(repodataPaths) {
-		t.Fatalf("uncached full reads = %d, want %d", n, len(repodataPaths))
-	}
-	if _, ok := p.repodataCache[remote.Name]; ok {
-		t.Fatal("disabling cache_repodata should drop the cached index")
+	if !strings.Contains(got[repodataPaths[0]], sha256Hex([]byte(got[repodataPaths[1]]))+"-primary.xml.gz") {
+		t.Fatal("served repomd does not reference served primary")
 	}
 }
 
-func TestCachedRepodataRebuildsOnSameCountReinsert(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-	addPkg(t, store, "alpha") // conflicting insert: fingerprint must not move
-	serve(t, p, remote, store, "repodata/repomd.xml")
-	serve(t, p, remote, store, "repodata/repomd.xml")
-	if n := store.listCount(); n != 1 {
-		t.Fatalf("full reads after conflicting insert = %d, want 1", n)
+func TestSharedRepodataRebuildsOnlyWhenFingerprintMoves(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	ctx := context.Background()
+
+	r.s.refreshRepodata(ctx, remote)
+	r.s.refreshRepodata(ctx, remote)
+	if _, _, b := store.counts(); b != 1 {
+		t.Fatalf("builds with unchanged rows = %d, want 1", b)
 	}
 
-	if err := store.DeleteRPMMetadata(context.Background(), remote.Name, "alpha-1-1.noarch.rpm"); err != nil {
+	addPkg(t, store, "alpha") // conflicting insert leaves the fingerprint alone
+	r.s.refreshRepodata(ctx, remote)
+	if _, _, b := store.counts(); b != 1 {
+		t.Fatalf("builds after conflicting insert = %d, want 1", b)
+	}
+
+	if err := store.DeleteRPMMetadata(ctx, remote.Name, "alpha-1-1.noarch.rpm"); err != nil {
 		t.Fatal(err)
 	}
 	addPkg(t, store, "alpha")
-	serve(t, p, remote, store, "repodata/repomd.xml")
-	if n := store.listCount(); n != 2 {
-		t.Fatalf("full reads after same-count reinsert = %d, want 2", n)
+	r.s.refreshRepodata(ctx, remote)
+	if _, _, b := store.counts(); b != 2 {
+		t.Fatalf("builds after same-count reinsert = %d, want 2", b)
+	}
+
+	addPkg(t, store, "beta")
+	r.s.refreshRepodata(ctx, remote)
+	if !strings.Contains(gunzip(t, serve(t, r.p, remote, store, "repodata/x-primary.xml.gz")), "<name>beta</name>") {
+		t.Fatal("rebuilt primary missing new package")
 	}
 }
 
-func TestCachedRepodataEvictsIdleRemotes(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-	serve(t, p, remote, store, "repodata/repomd.xml")
-	p.repodataCache["gone"] = cachedRepodata{used: time.Now().Add(-2 * repodataIdleTTL), repodata: &repodata{}}
-	p.repodataSwept = time.Time{}
+func TestSharedRepodataServesStaleUntilBackgroundRebuild(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.s.refreshRepodata(context.Background(), remote)
+	before := serve(t, r.p, remote, store, "repodata/repomd.xml")
+	<-r.s.jobs
+	r.s.mu.Lock()
+	delete(r.s.active, remote.Name)
+	r.s.mu.Unlock()
+	lists, _, _ := store.counts()
 
-	serve(t, p, remote, store, "repodata/repomd.xml")
-	if _, ok := p.repodataCache["gone"]; ok {
-		t.Fatal("idle remote's index not evicted")
+	addPkg(t, store, "beta")
+	if after := serve(t, r.p, remote, store, "repodata/repomd.xml"); !bytes.Equal(before, after) {
+		t.Fatal("request path rebuilt repodata")
 	}
-	if _, ok := p.repodataCache[remote.Name]; !ok {
-		t.Fatal("active remote's index evicted")
+	if l, _, _ := store.counts(); l != lists {
+		t.Fatalf("request path read rpm_metadata %d times", l-lists)
+	}
+
+	r.s.process(context.Background(), <-r.s.jobs)
+	if after := serve(t, r.p, remote, store, "repodata/repomd.xml"); bytes.Equal(before, after) {
+		t.Fatal("queued job did not rebuild changed repodata")
+	}
+}
+
+func TestSharedRepodataColdStartReturns503AndQueuesBuild(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+
+	rec := serveReq(t, r.p, remote, store, "repodata/repomd.xml")
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("cold code %d Retry-After %q, want 503 with Retry-After", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if l, _, _ := store.counts(); l != 0 {
+		t.Fatalf("cold request read rpm_metadata %d times", l)
+	}
+
+	r.s.process(context.Background(), <-r.s.jobs)
+	serve(t, r.p, remote, store, "repodata/repomd.xml")
+}
+
+func TestSharedRepodataNotBuiltBeforeFirstScan(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	if err := store.DeleteRPMMetadata(context.Background(), remote.Name, "alpha-1-1.noarch.rpm"); err != nil {
+		t.Fatal(err)
+	}
+	r := newReplica(store, blobs)
+	r.s.refreshRepodata(context.Background(), remote)
+	if rec := serveReq(t, r.p, remote, store, "repodata/repomd.xml"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("remote with no rows served %d, want 503 rather than an empty index", rec.Code)
+	}
+}
+
+func TestSharedRepodataColdWaitPicksUpBuild(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.p.coldWait = 10 * time.Second
+	go func() { r.s.process(context.Background(), <-r.s.jobs) }()
+	serve(t, r.p, remote, store, "repodata/x-other.xml.gz")
+}
+
+func TestSharedRepodataLeaseHeldElsewhereSkipsBuild(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	a, b := newReplica(store, blobs), newReplica(store, blobs)
+	gate := make(chan struct{})
+	store.listGate = gate
+	done := make(chan struct{})
+	go func() {
+		a.s.refreshRepodata(context.Background(), remote)
+		close(done)
+	}()
+	waitFor(t, func() bool { l, _, _ := store.counts(); return l == 1 })
+
+	b.s.refreshRepodata(context.Background(), remote)
+	if l, _, _ := store.counts(); l != 1 {
+		t.Fatalf("second replica built while the lease was held: lists=%d", l)
+	}
+	close(gate)
+	<-done
+	if _, _, n := store.counts(); n != 1 {
+		t.Fatalf("builds = %d, want 1", n)
+	}
+}
+
+func TestSharedRepodataFailedBuildKeepsPreviousAndFreesLease(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.s.refreshRepodata(context.Background(), remote)
+	before := serve(t, r.p, remote, store, "repodata/repomd.xml")
+
+	addPkg(t, store, "beta")
+	blobs.putErr = errors.New("s3 down")
+	r.s.refreshRepodata(context.Background(), remote)
+	if after := serve(t, r.p, remote, store, "repodata/repomd.xml"); !bytes.Equal(before, after) {
+		t.Fatal("failed build replaced the published repodata")
+	}
+
+	blobs.putErr = nil
+	newReplica(store, blobs).s.refreshRepodata(context.Background(), remote)
+	if after := serve(t, r.p, remote, store, "repodata/repomd.xml"); bytes.Equal(before, after) {
+		t.Fatal("failed build kept its lease: another replica could not rebuild")
+	}
+}
+
+func TestSharedRepodataMissingBlobInvalidatesAndRebuilds(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.s.refreshRepodata(context.Background(), remote)
+	blobs.drop()
+
+	rec := serveReq(t, r.p, remote, store, "repodata/repomd.xml")
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing blob code %d, want 503", rec.Code)
+	}
+	if cur, _ := store.RPMRepodata(context.Background(), remote.Name); cur.Count != -1 {
+		t.Fatal("missing blob did not invalidate the published fingerprint")
+	}
+
+	r.s.process(context.Background(), <-r.s.jobs)
+	serveAll(t, r.p, remote, store)
+}
+
+func TestSharedRepodataErrors(t *testing.T) {
+	secret := errors.New("pq: password authentication failed for user secret")
+	for _, tc := range []struct {
+		name string
+		err  error
+		code int
+	}{
+		{"read", secret, http.StatusInternalServerError},
+		{"read deadline", context.DeadlineExceeded, http.StatusServiceUnavailable},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			store, blobs, remote := newSharedFixture(t)
+			r := newReplica(store, blobs)
+			store.readErr = tc.err
+			rec := serveReq(t, r.p, remote, store, "repodata/repomd.xml")
+			if rec.Code != tc.code {
+				t.Fatalf("code %d, want %d", rec.Code, tc.code)
+			}
+			if strings.Contains(rec.Body.String(), "secret") {
+				t.Fatalf("DB error leaked: %q", rec.Body.String())
+			}
+		})
+	}
+}
+
+func TestSharedRepodataUnknownTail404sWithoutDB(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	store.readErr = errors.New("must not be read")
+	if rec := serveReq(t, r.p, remote, store, "repodata/bogus.txt"); rec.Code != http.StatusNotFound {
+		t.Fatalf("code %d, want 404", rec.Code)
+	}
+}
+
+func TestRepodataWithoutSharedCacheMatchesAndReadsEveryTime(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	newReplica(store, blobs).s.refreshRepodata(context.Background(), remote)
+	cached := serveAll(t, newReplica(store, blobs).p, remote, store)
+
+	for name, setup := range map[string]func(*replica, *models.Remote){
+		"cache_repodata off": func(_ *replica, rm *models.Remote) { rm.CacheRepodata = false },
+		"no blob store":      func(rp *replica, _ *models.Remote) { rp.p.blobs = nil },
+	} {
+		t.Run(name, func(t *testing.T) {
+			rp := newReplica(store, blobs)
+			rm := remote
+			setup(&rp, &rm)
+			lists, _, _ := store.counts()
+			if got := serveAll(t, rp.p, rm, store); !maps.Equal(got, cached) {
+				t.Fatal("per-request repodata differs from the shared build")
+			}
+			if l, _, _ := store.counts(); l-lists != len(repodataPaths) {
+				t.Fatalf("per-request reads = %d, want %d", l-lists, len(repodataPaths))
+			}
+		})
 	}
 }
 
@@ -218,148 +507,41 @@ func waitFor(t *testing.T, cond func() bool) {
 	}
 }
 
-// sfWaiters counts goroutines parked on an in-flight singleflight call.
-func sfWaiters() int {
-	buf := make([]byte, 1<<20)
-	for {
-		n := runtime.Stack(buf, true)
-		if n < len(buf) {
-			buf = buf[:n]
-			break
-		}
-		buf = make([]byte, 2*len(buf))
-	}
-	waiters := 0
-	for _, g := range strings.Split(string(buf), "\n\n") {
-		if strings.Contains(g, "sync.(*WaitGroup).Wait") && strings.Contains(g, "singleflight.(*Group).Do(") {
-			waiters++
-		}
-	}
-	return waiters
+// fpStore adds a fingerprint and a full-read counter to fakeStore.
+type fpStore struct {
+	*fakeStore
+	lists int
+	fpErr error
 }
 
-func TestCachedRepodataCoalescesConcurrentBuilds(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-	gate := make(chan struct{})
-	store.gate = gate
-	const n = 8
-	var wg sync.WaitGroup
-	codes := make([]int, n)
-	for i := range n {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			codes[i] = serveReq(t, p, remote, store, httptest.NewRequest(http.MethodGet, "/x", nil), repodataPaths[i%len(repodataPaths)]).Code
-		}()
-	}
-	waitFor(t, func() bool { return store.listCount() == 1 && sfWaiters() == n-1 })
-	close(gate)
-	wg.Wait()
-	for i, c := range codes {
-		if c != http.StatusOK {
-			t.Errorf("request %d: code %d", i, c)
-		}
-	}
-	if got := store.listCount(); got != 1 {
-		t.Fatalf("full metadata reads = %d, want 1", got)
-	}
+func (s *fpStore) ListRPMMetadataEntries(ctx context.Context, name string) ([]provider.RPMMetadata, error) {
+	s.mu.Lock()
+	s.lists++
+	s.mu.Unlock()
+	return s.fakeStore.ListRPMMetadataEntries(ctx, name)
 }
 
-func TestCachedRepodataLeaderCancelDoesNotFailWaiters(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-	gate := make(chan struct{})
-	store.gate = gate
-	leaderCtx, cancelLeader := context.WithCancel(context.Background())
-	results := make(chan int, 2)
-	go func() {
-		req := httptest.NewRequest(http.MethodGet, "/x", nil).WithContext(leaderCtx)
-		results <- serveReq(t, p, remote, store, req, "repodata/repomd.xml").Code
-	}()
-	waitFor(t, func() bool { return store.listCount() == 1 })
-	go func() {
-		results <- serveReq(t, p, remote, store, httptest.NewRequest(http.MethodGet, "/x", nil), "repodata/repomd.xml").Code
-	}()
-	waitFor(t, func() bool { return sfWaiters() == 1 })
-	cancelLeader()
-	close(gate)
-	for range 2 {
-		if c := <-results; c != http.StatusOK {
-			t.Fatalf("code %d after leader cancel, want 200", c)
-		}
-	}
-	if got := store.listCount(); got != 1 {
-		t.Fatalf("full metadata reads = %d, want 1", got)
-	}
-}
-
-func TestCachedRepodataOlderBuildDoesNotOverwriteNewer(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-	newer := &repodata{}
-	p.repodataCache[remote.Name] = cachedRepodata{count: 99, maxID: 99, seq: 1 << 40, used: time.Now(), repodata: newer}
-	serve(t, p, remote, store, "repodata/repomd.xml")
-	if p.repodataCache[remote.Name].repodata != newer {
-		t.Fatal("older build replaced a newer cache entry")
-	}
-}
-
-func TestCachedRepodataErrors(t *testing.T) {
-	secret := errors.New("pq: password authentication failed for user secret")
-	for _, tc := range []struct {
-		name           string
-		fpErr, listErr error
-		code           int
-	}{
-		{"fingerprint", secret, nil, http.StatusInternalServerError},
-		{"list", nil, secret, http.StatusInternalServerError},
-		{"fingerprint deadline", context.DeadlineExceeded, nil, http.StatusServiceUnavailable},
-		{"list canceled", nil, context.Canceled, http.StatusServiceUnavailable},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			p, store, remote := newCacheFixture(t, true)
-			store.fpErr, store.listErr = tc.fpErr, tc.listErr
-			rec := serveReq(t, p, remote, store, httptest.NewRequest(http.MethodGet, "/x", nil), "repodata/repomd.xml")
-			if rec.Code != tc.code {
-				t.Fatalf("code %d, want %d", rec.Code, tc.code)
-			}
-			if strings.Contains(rec.Body.String(), "secret") {
-				t.Fatalf("DB error leaked: %q", rec.Body.String())
-			}
-			if retry := rec.Header().Get("Retry-After"); (tc.code == http.StatusServiceUnavailable) != (retry != "") {
-				t.Fatalf("Retry-After = %q for %d", retry, tc.code)
-			}
-			if _, ok := p.repodataCache[remote.Name]; ok {
-				t.Fatal("failed build was cached")
-			}
-		})
-	}
-}
-
-func TestCachedRepodataUnknownTail404sWithoutDB(t *testing.T) {
-	p, store, remote := newCacheFixture(t, true)
-	rec := serveReq(t, p, remote, store, httptest.NewRequest(http.MethodGet, "/x", nil), "repodata/bogus.txt")
-	if rec.Code != http.StatusNotFound {
-		t.Fatalf("code %d, want 404", rec.Code)
-	}
-	if store.fpCount() != 0 || store.listCount() != 0 {
-		t.Fatalf("unknown tail hit the DB: fps=%d lists=%d", store.fpCount(), store.listCount())
-	}
+func (s *fpStore) RPMMetadataFingerprint(_ context.Context, _ string) (int64, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return int64(len(s.rows)), 0, s.fpErr
 }
 
 func TestCacheEmptyUsesFingerprint(t *testing.T) {
 	p := newGitHubProvider()
 	store := &fpStore{fakeStore: newFakeStore()}
-	if !p.cacheEmpty(context.Background(), store, "cached-rpm") {
+	if !p.cacheEmpty(context.Background(), store, sharedRemote) {
 		t.Fatal("empty store not reported empty")
 	}
 	addPkg(t, store, "alpha")
-	if p.cacheEmpty(context.Background(), store, "cached-rpm") {
+	if p.cacheEmpty(context.Background(), store, sharedRemote) {
 		t.Fatal("populated store reported empty")
 	}
 	store.fpErr = errors.New("db down")
-	if p.cacheEmpty(context.Background(), store, "cached-rpm") {
+	if p.cacheEmpty(context.Background(), store, sharedRemote) {
 		t.Fatal("fingerprint error must not report empty")
 	}
-	if store.listCount() != 0 {
-		t.Fatalf("cacheEmpty did full reads: %d", store.listCount())
+	if store.lists != 0 {
+		t.Fatalf("cacheEmpty did full reads: %d", store.lists)
 	}
 }

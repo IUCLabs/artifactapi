@@ -72,7 +72,7 @@ resource "artifactapi_remote_github_rpm" "acme-tools" {
   base_url        = "https://api.github.com/repos/acme/tools" # the releases API root
   releases_remote = "github"                                  # backend for downloads
   mutable_ttl     = 3600                                      # release re-scan interval
-  cache_repodata  = true                                      # keep generated repodata in memory
+  cache_repodata  = true                                      # serve prebuilt repodata shared by all replicas
 
   # Optional: restrict which release assets become packages (regex on filename).
   patterns = [".*\\.x86_64\\.rpm$", ".*\\.noarch\\.rpm$"]
@@ -89,9 +89,21 @@ from the synthesized metadata.
 ### Repodata cache
 
 Repodata is regenerated from the metadata rows on every request by default. Set
-`cache_repodata = true` on the remote to keep the generated `repomd.xml` and its
-`primary`/`filelists`/`other` files in memory per replica. Each request checks a
-cheap row fingerprint (count + newest id) in the database and rebuilds only when
-it moved, so every replica picks up a scan's changes on its next request. The
-fingerprint relies on only one scan writing a remote's rows at a time; in the
-deployed server, the sync lease serialises scans across replicas.
+`cache_repodata = true` on the remote to serve a prebuilt copy instead:
+
+- The background syncer builds `repomd.xml` and its `primary`/`filelists`/`other`
+  files and stores them as content-addressed blobs in S3. A database row names
+  the current set. Every replica serves that set, so a new replica never builds
+  repodata itself.
+- Requests never build. They serve the current set even when it is behind a
+  newer scan. A remote with no set yet waits a few seconds for the first build,
+  then returns `503` with `Retry-After`. The first build waits for the first
+  scan to store packages, so clients never cache an empty index.
+- After each scan, and on every poll tick, a replica claims the remote's build
+  lease if the metadata rows changed since the last build (row count + newest
+  id). One replica builds per remote at a time; a crashed builder's lease
+  expires after 5 minutes and another replica takes over.
+- gc keeps the current set's blobs and reaps superseded ones after the usual
+  1-hour grace. A set whose blob is missing answers `503`, and the next build
+  replaces it.
+- Switching `cache_repodata` off makes the stored set collectable.

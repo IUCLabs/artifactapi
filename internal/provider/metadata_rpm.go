@@ -60,3 +60,11 @@ type RPMChangelog struct {
 	Date   int64  `json:"date"`
 	Text   string `json:"text"`
 }
+
+// RPMRepodataIndex names a built repodata set by the content hashes
+// (sha256:<hex>) of its files, and the rpm_metadata fingerprint it was built
+// from.
+type RPMRepodataIndex struct {
+	Count, MaxID                      int64
+	Repomd, Primary, Filelists, Other string
+}

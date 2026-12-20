@@ -97,8 +97,8 @@ type Remote struct {
 	ReleasesRemote string `json:"releases_remote,omitempty"`
 	ManagedBy      string `json:"managed_by,omitempty"`
 
-	// CacheRepodata keeps a github_rpm remote's generated repodata in memory,
-	// rebuilding it only when its metadata rows change.
+	// CacheRepodata serves a github_rpm remote's repodata from a set built in
+	// the background and shared by every replica, rebuilt when its metadata rows change.
 	CacheRepodata bool `json:"cache_repodata"`
 
 	// BreakerKey, when set, isolates this remote's circuit breaker and fetch

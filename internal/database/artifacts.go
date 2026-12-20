@@ -146,10 +146,11 @@ func (db *DB) InsertAccessLogBatch(ctx context.Context, entries []AccessLogEntry
 	return err
 }
 
-// FindOrphanedBlobs returns blobs no longer referenced by any artifact or
-// local file, restricted to those created before now()-minAge. The age cutoff
-// is a grace period that avoids a TOCTOU race with in-flight dedup uploads,
-// which insert the blob row before the referencing artifact/local_files row.
+// FindOrphanedBlobs returns blobs no longer referenced by any artifact, local
+// file or cache_repodata remote's current repodata, restricted to those created
+// before now()-minAge. The age cutoff is a grace period that avoids a TOCTOU
+// race with in-flight dedup uploads, which insert the blob row before the
+// referencing row.
 func (db *DB) FindOrphanedBlobs(ctx context.Context, minAge time.Duration) ([]models.Blob, error) {
 	cutoff := time.Now().Add(-minAge)
 	rows, err := db.Pool.Query(ctx, `
@@ -160,6 +161,11 @@ func (db *DB) FindOrphanedBlobs(ctx context.Context, minAge time.Duration) ([]mo
 			SELECT content_hash FROM artifacts
 			UNION
 			SELECT content_hash FROM local_files
+			UNION
+			SELECT h FROM github_rpm_repodata g
+			  JOIN remotes r ON r.name = g.remote_name AND r.cache_repodata,
+			       unnest(ARRAY[g.repomd_hash, g.primary_hash, g.filelists_hash, g.other_hash]) AS h
+			 WHERE h IS NOT NULL
 		)
 	`, cutoff)
 	if err != nil {

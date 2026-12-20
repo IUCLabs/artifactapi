@@ -81,7 +81,7 @@ func buildBackoff(t *testing.T, name string) (int, time.Duration) {
 	var wait float64
 	if err := testDB.Pool.QueryRow(ctx(), `
 		SELECT build_failures, COALESCE(extract(epoch FROM build_retry_at - now())::float8, 0)
-		  FROM rpm_repodata WHERE remote_name = $1`, name).Scan(&failures, &wait); err != nil {
+		  FROM github_rpm_repodata WHERE remote_name = $1`, name).Scan(&failures, &wait); err != nil {
 		t.Fatal(err)
 	}
 	return failures, time.Duration(wait * float64(time.Second))
@@ -89,7 +89,7 @@ func buildBackoff(t *testing.T, name string) (int, time.Duration) {
 
 func expireBuildBackoff(t *testing.T, name string) {
 	t.Helper()
-	if _, err := testDB.Pool.Exec(ctx(), `UPDATE rpm_repodata SET build_retry_at = now() - interval '1 second' WHERE remote_name = $1`, name); err != nil {
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE github_rpm_repodata SET build_retry_at = now() - interval '1 second' WHERE remote_name = $1`, name); err != nil {
 		t.Fatal(err)
 	}
 }

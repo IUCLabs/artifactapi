@@ -393,8 +393,8 @@ func TestServerLocalRPMRepodata(t *testing.T) {
 
 	var built bool
 	if err := testSrv.db.Pool.QueryRow(context.Background(),
-		`SELECT repomd_hash IS NOT NULL FROM rpm_repodata WHERE remote_name = 'srv-rpm'`).Scan(&built); err != nil || !built {
-		t.Fatalf("local repodata not recorded in rpm_repodata: built=%v err=%v", built, err)
+		`SELECT repomd_hash IS NOT NULL FROM github_rpm_repodata WHERE remote_name = 'srv-rpm'`).Scan(&built); err != nil || !built {
+		t.Fatalf("local repodata not recorded in github_rpm_repodata: built=%v err=%v", built, err)
 	}
 
 	if resp, b := req(t, "DELETE", "/api/v2/remotes/srv-rpm/files/Packages/e2e-testpkg-1.0-1.noarch.rpm", ""); resp.StatusCode != 204 {
@@ -423,7 +423,7 @@ func TestServerVirtualServesLocalRPMFromCache(t *testing.T) {
 			INSERT INTO rpm_metadata (repo_name, file_path, content_hash, name, version, release, arch)
 			VALUES ('srv-rpm-vm', 'Packages/unbuilt-1-1.noarch.rpm', 'sha256:unbuilt', 'unbuiltpkg', '1', '1', 'noarch')
 			RETURNING id)
-		UPDATE rpm_repodata SET fp_count = fp_count + 1, fp_max_id = (SELECT id FROM ins) WHERE remote_name = 'srv-rpm-vm'
+		UPDATE github_rpm_repodata SET fp_count = fp_count + 1, fp_max_id = (SELECT id FROM ins) WHERE remote_name = 'srv-rpm-vm'
 	`); err != nil {
 		t.Fatal(err)
 	}

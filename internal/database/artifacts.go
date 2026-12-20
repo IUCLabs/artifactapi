@@ -174,7 +174,7 @@ func (db *DB) FindOrphanedBlobs(ctx context.Context, minAge time.Duration) ([]mo
 			UNION
 			SELECT content_hash FROM local_files
 			UNION
-			SELECT h FROM rpm_repodata g
+			SELECT h FROM github_rpm_repodata g
 			  JOIN remotes r ON r.name = g.remote_name AND `+sharedRepodataRemote+`,
 			       unnest(ARRAY[g.repomd_hash, g.primary_hash, g.filelists_hash, g.other_hash,
 			                    g.prev_primary_hash, g.prev_filelists_hash, g.prev_other_hash]) AS h

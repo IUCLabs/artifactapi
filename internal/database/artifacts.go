@@ -9,6 +9,18 @@ import (
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
+// UpsertRecentBlob records a blob like UpsertBlob but also restarts an existing
+// blob's gc grace period, so a re-put blob cannot be reaped before the row that
+// will reference it is written.
+func (db *DB) UpsertRecentBlob(ctx context.Context, contentHash, s3Key string, sizeBytes int64, contentType string) error {
+	_, err := db.Pool.Exec(ctx, `
+		INSERT INTO blobs (content_hash, s3_key, size_bytes, content_type)
+		VALUES ($1, $2, $3, $4)
+		ON CONFLICT (content_hash) DO UPDATE SET created_at = now()
+	`, contentHash, s3Key, sizeBytes, contentType)
+	return err
+}
+
 func (db *DB) UpsertBlob(ctx context.Context, contentHash, s3Key string, sizeBytes int64, contentType string) error {
 	_, err := db.Pool.Exec(ctx, `
 		INSERT INTO blobs (content_hash, s3_key, size_bytes, content_type)
@@ -146,10 +158,11 @@ func (db *DB) InsertAccessLogBatch(ctx context.Context, entries []AccessLogEntry
 	return err
 }
 
-// FindOrphanedBlobs returns blobs no longer referenced by any artifact or
-// local file, restricted to those created before now()-minAge. The age cutoff
-// is a grace period that avoids a TOCTOU race with in-flight dedup uploads,
-// which insert the blob row before the referencing artifact/local_files row.
+// FindOrphanedBlobs returns blobs no longer referenced by any artifact, local
+// file or cache_repodata remote's current or previous repodata, restricted to those created
+// before now()-minAge. The age cutoff is a grace period that avoids a TOCTOU
+// race with in-flight dedup uploads, which insert the blob row before the
+// referencing row.
 func (db *DB) FindOrphanedBlobs(ctx context.Context, minAge time.Duration) ([]models.Blob, error) {
 	cutoff := time.Now().Add(-minAge)
 	rows, err := db.Pool.Query(ctx, `
@@ -160,6 +173,12 @@ func (db *DB) FindOrphanedBlobs(ctx context.Context, minAge time.Duration) ([]mo
 			SELECT content_hash FROM artifacts
 			UNION
 			SELECT content_hash FROM local_files
+			UNION
+			SELECT h FROM github_rpm_repodata g
+			  JOIN remotes r ON r.name = g.remote_name AND r.cache_repodata,
+			       unnest(ARRAY[g.repomd_hash, g.primary_hash, g.filelists_hash, g.other_hash,
+			                    g.prev_primary_hash, g.prev_filelists_hash, g.prev_other_hash]) AS h
+			 WHERE h IS NOT NULL
 		)
 	`, cutoff)
 	if err != nil {

@@ -72,7 +72,7 @@ resource "artifactapi_remote_github_rpm" "acme-tools" {
   base_url        = "https://api.github.com/repos/acme/tools" # the releases API root
   releases_remote = "github"                                  # backend for downloads
   mutable_ttl     = 3600                                      # release re-scan interval
-  cache_repodata  = true                                      # keep generated repodata in memory
+  cache_repodata  = true                                      # serve prebuilt repodata shared by all replicas
 
   # Optional: restrict which release assets become packages (regex on filename).
   patterns = [".*\\.x86_64\\.rpm$", ".*\\.noarch\\.rpm$"]
@@ -89,9 +89,32 @@ from the synthesized metadata.
 ### Repodata cache
 
 Repodata is regenerated from the metadata rows on every request by default. Set
-`cache_repodata = true` on the remote to keep the generated `repomd.xml` and its
-`primary`/`filelists`/`other` files in memory per replica. Each request checks a
-cheap row fingerprint (count + newest id) in the database and rebuilds only when
-it moved, so every replica picks up a scan's changes on its next request. The
-fingerprint relies on only one scan writing a remote's rows at a time; in the
-deployed server, the sync lease serialises scans across replicas.
+`cache_repodata = true` on the remote to serve a prebuilt copy instead:
+
+- The background syncer builds `repomd.xml` and its `primary`/`filelists`/`other`
+  files and stores them as content-addressed blobs in S3. A database row names
+  the current set. Every replica serves that set, so a new replica never builds
+  repodata itself.
+- Requests never build. They serve the current set even when it is behind a
+  newer scan. A remote with no set yet queues an immediate scan (even a
+  `sync_interval` remote outside its slot), waits a few seconds for the first
+  build, then returns `503` with `Retry-After`. The first build waits for the
+  first scan to store packages, so clients never cache an empty index.
+- `repomd.xml` is always the current set's. A `primary`/`filelists`/`other`
+  file is served only when the checksum in its name belongs to the current set
+  or the set it replaced, so a client that fetched `repomd.xml` just before a
+  rebuild still gets the files it references. Any other checksum is `404`, so
+  the client has to refetch `repomd.xml`.
+- After each scan, and on every poll tick, a replica claims the remote's build
+  lease if the metadata rows changed since the last build (row count + newest
+  id). A remote with rows but no set builds before it scans. One replica builds
+  per remote at a time; a crashed builder's lease expires after 5 minutes and
+  another replica takes over. A failed build keeps the current set and backs
+  off before the next attempt: 30 seconds, doubling per consecutive failure, up
+  to 10 minutes.
+- gc keeps the current set and the data files of the previous set. Every other
+  repodata file is reaped after the usual 1-hour grace, counted from when a
+  build last stored it. A current file whose blob is missing answers `503` and
+  makes the next claim rebuild.
+- Switching `cache_repodata` off drops the stored set, so gc reaps its files
+  and switching it back on builds a fresh set.

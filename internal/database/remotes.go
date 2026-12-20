@@ -101,7 +101,9 @@ func (db *DB) CreateRemote(ctx context.Context, r *models.Remote) error {
 }
 
 // UpdateRemote saves r. A changed github_app clears the remote's releases
-// ETags so its next sync re-reads the listing under the new credential.
+// ETags so its next sync re-reads the listing under the new credential, and
+// turning cache_repodata off drops the shared repodata row, whose blobs gc then
+// reaps, so turning it back on builds afresh instead of naming reaped blobs.
 func (db *DB) UpdateRemote(ctx context.Context, r *models.Remote) error {
 	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
 		var oldApp string
@@ -114,6 +116,11 @@ func (db *DB) UpdateRemote(ctx context.Context, r *models.Remote) error {
 		}
 		if err := updateRemote(ctx, tx, r); err != nil {
 			return err
+		}
+		if !r.CacheRepodata {
+			if _, err := tx.Exec(ctx, `DELETE FROM github_rpm_repodata WHERE remote_name = $1`, r.Name); err != nil {
+				return err
+			}
 		}
 		if oldApp == r.GitHubApp {
 			return nil

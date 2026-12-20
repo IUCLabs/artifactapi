@@ -77,8 +77,8 @@ type GitHubProvider struct {
 	// the shared background work queue instead of an inline per-replica scan.
 	syncer  *Syncer
 	evictor provider.CacheEvictor
-	// blobs, when set by the Syncer, holds the shared repodata of cache_repodata remotes.
-	blobs RepodataBlobs
+	// repodata, when set by the Syncer, serves and builds the shared repodata of cache_repodata remotes.
+	repodata *repodataCache
 
 	// serverCred overrides the process-wide GitHub credential for this provider
 	// instance. nil falls back to githubauth.Server(); set directly in tests.
@@ -171,7 +171,11 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 		tail := strings.TrimPrefix(path, "repodata/")
 
 		if idx, ok := p.sharedRepodata(remote, store); ok {
-			p.serveSharedRepodata(w, sr, remote, idx, tail)
+			// A prime while nothing is published, so a sync_interval remote created inside its current slot still scans now.
+			p.repodata.serve(w, sr, idx, remote.Name, tail, p.coldWait, repodataHooks{
+				afterRead:   func(unpublished bool) { p.syncer.enqueue(remote, unpublished) },
+				invalidated: func() { p.syncer.enqueue(remote, false) },
+			})
 			return true
 		}
 

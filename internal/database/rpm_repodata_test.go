@@ -2,6 +2,7 @@ package database
 
 import (
 	"slices"
+	"strings"
 	"testing"
 	"time"
 
@@ -80,7 +81,7 @@ func buildBackoff(t *testing.T, name string) (int, time.Duration) {
 	var wait float64
 	if err := testDB.Pool.QueryRow(ctx(), `
 		SELECT build_failures, COALESCE(extract(epoch FROM build_retry_at - now())::float8, 0)
-		  FROM github_rpm_repodata WHERE remote_name = $1`, name).Scan(&failures, &wait); err != nil {
+		  FROM rpm_repodata WHERE remote_name = $1`, name).Scan(&failures, &wait); err != nil {
 		t.Fatal(err)
 	}
 	return failures, time.Duration(wait * float64(time.Second))
@@ -88,7 +89,7 @@ func buildBackoff(t *testing.T, name string) (int, time.Duration) {
 
 func expireBuildBackoff(t *testing.T, name string) {
 	t.Helper()
-	if _, err := testDB.Pool.Exec(ctx(), `UPDATE github_rpm_repodata SET build_retry_at = now() - interval '1 second' WHERE remote_name = $1`, name); err != nil {
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE rpm_repodata SET build_retry_at = now() - interval '1 second' WHERE remote_name = $1`, name); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -311,5 +312,134 @@ func TestUpsertRecentBlobRestartsGrace(t *testing.T) {
 	}
 	if containsHash(blobs, hash) {
 		t.Fatal("re-put blob reapable inside the grace period")
+	}
+}
+
+func seedLocalRemote(t *testing.T, name string, pt models.PackageType) *models.Remote {
+	t.Helper()
+	r := &models.Remote{Name: name, PackageType: pt, RepoType: models.RepoTypeLocal}
+	if err := testDB.CreateRemote(ctx(), r); err != nil {
+		t.Fatalf("seed local remote: %v", err)
+	}
+	return r
+}
+
+// TestRPMRepodataLocalClaim covers local rpm repos, which share repodata with
+// no flag: an empty repo builds, a published set is rebuilt only when the
+// package set changes, and an unrelated update of the repo keeps its set.
+func TestRPMRepodataLocalClaim(t *testing.T) {
+	requireDB(t)
+	name := "rd-local-" + time.Now().Format("150405.000000")
+	r := seedLocalRemote(t, name, models.PackageRPM)
+	const lease = time.Minute
+
+	mustClaimBuild(t, name, "a", lease, true)
+	mustClaimBuild(t, name, "b", lease, false)
+	c, m := fingerprint(t, name)
+	empty := repodataSet(t, name+"-empty", c, m)
+	mustPublish(t, name, "a", empty)
+	if cur, _ := testDB.RPMRepodata(ctx(), name); cur == nil || *cur != empty {
+		t.Fatalf("empty local set = %+v, want %+v", cur, empty)
+	}
+	mustClaimBuild(t, name, "b", lease, false)
+
+	insertRPMRow(t, name, "pkg1")
+	mustClaimBuild(t, name, "b", lease, true)
+	c, m = fingerprint(t, name)
+	set1 := repodataSet(t, name+"-1", c, m)
+	mustPublish(t, name, "b", set1)
+
+	if err := testDB.DeleteRPMMetadata(ctx(), name, "pkg1.rpm"); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimBuild(t, name, "c", lease, true)
+	c, m = fingerprint(t, name)
+	mustPublish(t, name, "c", repodataSet(t, name+"-2", c, m))
+
+	r.Description = "renamed"
+	if err := testDB.UpdateRemote(ctx(), r); err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := testDB.RPMRepodata(ctx(), name); cur == nil {
+		t.Fatal("updating a local rpm repo dropped its shared repodata")
+	}
+	mustClaimBuild(t, name, "c", lease, false)
+}
+
+func TestRPMRepodataClaimRefusesOtherLocals(t *testing.T) {
+	requireDB(t)
+	name := "rd-helm-" + time.Now().Format("150405.000000")
+	seedLocalRemote(t, name, models.PackageHelm)
+	mustClaimBuild(t, name, "a", time.Minute, false)
+}
+
+func TestListLocalRPMRepos(t *testing.T) {
+	requireDB(t)
+	suffix := time.Now().Format("150405.000000")
+	local := "lr-rpm-" + suffix
+	seedLocalRemote(t, local, models.PackageRPM)
+	seedLocalRemote(t, "lr-helm-"+suffix, models.PackageHelm)
+	seedCachedRPMRemote(t, "lr-gh-"+suffix)
+
+	got, err := testDB.ListLocalRPMRepos(ctx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !slices.Contains(got, local) {
+		t.Fatalf("local rpm repo %s not listed: %v", local, got)
+	}
+	for _, n := range got {
+		if strings.HasSuffix(n, suffix) && n != local {
+			t.Fatalf("listed %s, which is not a local rpm repo", n)
+		}
+	}
+}
+
+// TestFindOrphanedBlobsKeepsLocalRepodata checks gc keeps a local rpm repo's
+// current and previous sets with no cache_repodata flag, and reaps them once
+// the repo is deleted.
+func TestFindOrphanedBlobsKeepsLocalRepodata(t *testing.T) {
+	requireDB(t)
+	name := "rd-local-gc-" + time.Now().Format("150405.000000")
+	seedLocalRemote(t, name, models.PackageRPM)
+	orphaned := func(hashes ...string) int {
+		t.Helper()
+		blobs, err := testDB.FindOrphanedBlobs(ctx(), -time.Hour)
+		if err != nil {
+			t.Fatal(err)
+		}
+		n := 0
+		for _, h := range hashes {
+			if containsHash(blobs, h) {
+				n++
+			}
+		}
+		return n
+	}
+
+	mustClaimBuild(t, name, "a", time.Minute, true)
+	set1 := repodataSet(t, name+"-1", 0, 0)
+	mustPublish(t, name, "a", set1)
+	insertRPMRow(t, name, "pkg1")
+	mustClaimBuild(t, name, "a", time.Minute, true)
+	c, m := fingerprint(t, name)
+	set2 := repodataSet(t, name+"-2", c, m)
+	mustPublish(t, name, "a", set2)
+
+	if n := orphaned(set2.Repomd, set2.Primary, set2.Filelists, set2.Other); n != 0 {
+		t.Fatalf("%d files of the current local set orphaned", n)
+	}
+	if n := orphaned(set1.Primary, set1.Filelists, set1.Other); n != 0 {
+		t.Fatalf("%d data files of the previous local set orphaned", n)
+	}
+	if n := orphaned(set1.Repomd); n != 1 {
+		t.Fatal("previous local repomd kept")
+	}
+
+	if err := testDB.DeleteRemote(ctx(), name); err != nil {
+		t.Fatal(err)
+	}
+	if n := orphaned(set2.Repomd, set2.Primary, set2.Filelists, set2.Other); n != 4 {
+		t.Fatalf("deleted local repo's set: %d/4 orphaned", n)
 	}
 }

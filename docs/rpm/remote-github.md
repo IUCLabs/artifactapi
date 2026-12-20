@@ -118,3 +118,4 @@ Repodata is regenerated from the metadata rows on every request by default. Set
   makes the next claim rebuild.
 - Switching `cache_repodata` off drops the stored set, so gc reaps its files
   and switching it back on builds a fresh set.
+- [Local rpm repos](local.md#repodata) use the same store, always on.

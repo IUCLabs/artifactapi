@@ -49,6 +49,7 @@ type Server struct {
 	tfRegistry   *tfregistry.Handler
 	gc           *gc.Collector
 	syncer       *rpm.Syncer
+	rpmLocal     *rpm.LocalRepodata
 	debSyncer    *deb.Syncer
 	alpineSyncer *alpine.Syncer
 	vaultHealth  *keycrypt.Health
@@ -106,14 +107,16 @@ func New(cfg *config.Config, version string) (*Server, error) {
 	localHandler := v2.NewLocalHandler(db, s3)
 	virtEngine := virtual.NewEngine(db, engine)
 	collector := gc.New(db, s3, 1*time.Hour)
+	repodataBlobs := rpm.NewS3RepodataBlobs(s3, db)
 	syncer := rpm.NewSyncer(db, rpm.SyncConfig{
 		RatePerSec:   cfg.GitHubSyncRatePerSec,
 		Burst:        cfg.GitHubSyncBurst,
 		Workers:      cfg.GitHubSyncWorkers,
 		PollInterval: time.Duration(cfg.GitHubSyncPollInterval) * time.Second,
 		Evictor:      engine,
-		Repodata:     rpm.NewS3RepodataBlobs(s3, db),
+		Repodata:     repodataBlobs,
 	})
+	localRepodata := rpm.NewLocalRepodata(db, repodataBlobs)
 	debSyncer := deb.NewSyncer(db, deb.SyncConfig{
 		RatePerSec:   cfg.GitHubSyncRatePerSec,
 		Burst:        cfg.GitHubSyncBurst,
@@ -160,6 +163,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		tfRegistry:   tfRegistry,
 		gc:           collector,
 		syncer:       syncer,
+		rpmLocal:     localRepodata,
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
 		storage:      db.NewStorageLeader(),
@@ -393,6 +397,7 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	}()
 	go s.gc.Run(ctx)
 	go s.syncer.Run(ctx)
+	go s.rpmLocal.Run(ctx)
 	go s.debSyncer.Run(ctx)
 	go s.alpineSyncer.Run(ctx)
 	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)

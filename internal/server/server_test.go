@@ -2,6 +2,7 @@ package server
 
 import (
 	"bytes"
+	"compress/gzip"
 	"context"
 	"fmt"
 	"io"
@@ -10,6 +11,7 @@ import (
 	"net/http/httptest"
 	"net/url"
 	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -81,11 +83,14 @@ func TestMain(m *testing.M) {
 		panic(err)
 	}
 	testSrv = srv
+	bgCtx, bgCancel := context.WithCancel(ctx)
+	go srv.rpmLocal.Run(bgCtx)
 	testTS = httptest.NewServer(srv.router)
 	upstream = httptest.NewServer(http.HandlerFunc(mockUpstream))
 
 	code := m.Run()
 
+	bgCancel()
 	testTS.Close()
 	upstream.Close()
 	termMinio()
@@ -324,6 +329,52 @@ func TestServerLocalPyPI(t *testing.T) {
 	}
 }
 
+var primaryHrefRE = regexp.MustCompile(`href="(repodata/[0-9a-f]{64}-primary\.xml\.gz)"`)
+
+// rpmPrimary fetches repomd.xml under base and the primary it references,
+// returning the unzipped primary or "" while either is not served yet.
+func rpmPrimary(t *testing.T, base string) string {
+	t.Helper()
+	resp, repomd := req(t, "GET", base+"/repodata/repomd.xml", "")
+	if resp.StatusCode != 200 {
+		return ""
+	}
+	m := primaryHrefRE.FindSubmatch(repomd)
+	if m == nil {
+		t.Fatalf("%s repomd has no primary href: %s", base, repomd)
+	}
+	resp, gz := req(t, "GET", base+"/"+string(m[1]), "")
+	if resp.StatusCode != 200 {
+		return ""
+	}
+	zr, err := gzip.NewReader(bytes.NewReader(gz))
+	if err != nil {
+		t.Fatalf("%s primary not gzip: %v", base, err)
+	}
+	out, err := io.ReadAll(zr)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(out)
+}
+
+// awaitPrimary polls until base serves a primary that ok accepts.
+func awaitPrimary(t *testing.T, base, what string, ok func(string) bool) string {
+	t.Helper()
+	var primary string
+	for i := 0; i < 80; i++ {
+		if primary = rpmPrimary(t, base); primary != "" && ok(primary) {
+			return primary
+		}
+		time.Sleep(250 * time.Millisecond)
+	}
+	t.Fatalf("%s: %s never served: %s", base, what, primary)
+	return ""
+}
+
+// TestServerLocalRPMRepodata drives a local rpm repo through the real stack:
+// an empty repo serves a valid index, and an upload and a delete each show in
+// repodata built in the background and served from the shared cache.
 func TestServerLocalRPMRepodata(t *testing.T) {
 	requireStack(t)
 	rpm := testsupport.MinimalRPM("e2e-testpkg", "1.0", "1", "noarch")
@@ -331,22 +382,60 @@ func TestServerLocalRPMRepodata(t *testing.T) {
 		t.Fatalf("create rpm local: %d %s", resp.StatusCode, b)
 	}
 	defer req(t, "DELETE", "/api/v2/remotes/srv-rpm", "")
+	const base = "/api/v1/local/srv-rpm"
+
+	awaitPrimary(t, base, "empty index", func(p string) bool { return strings.Contains(p, `packages="0"`) })
 
 	if resp, b := put(t, "/api/v2/remotes/srv-rpm/files/e2e-testpkg-1.0-1.noarch.rpm", rpm); resp.StatusCode != 201 {
 		t.Fatalf("upload rpm: %d %s", resp.StatusCode, b)
 	}
+	awaitPrimary(t, base, "uploaded package", func(p string) bool { return strings.Contains(p, "<name>e2e-testpkg</name>") })
 
-	// repodata is generated asynchronously; poll for it.
-	var body []byte
-	for i := 0; i < 40; i++ {
-		var resp *http.Response
-		resp, body = req(t, "GET", "/api/v1/local/srv-rpm/repodata/repomd.xml", "")
-		if resp.StatusCode == 200 && strings.Contains(string(body), "<repomd") {
-			return
-		}
-		time.Sleep(250 * time.Millisecond)
+	var built bool
+	if err := testSrv.db.Pool.QueryRow(context.Background(),
+		`SELECT repomd_hash IS NOT NULL FROM rpm_repodata WHERE remote_name = 'srv-rpm'`).Scan(&built); err != nil || !built {
+		t.Fatalf("local repodata not recorded in rpm_repodata: built=%v err=%v", built, err)
 	}
-	t.Errorf("repomd.xml not generated: %s", body)
+
+	if resp, b := req(t, "DELETE", "/api/v2/remotes/srv-rpm/files/Packages/e2e-testpkg-1.0-1.noarch.rpm", ""); resp.StatusCode != 204 {
+		t.Fatalf("delete rpm: %d %s", resp.StatusCode, b)
+	}
+	awaitPrimary(t, base, "index without the deleted package", func(p string) bool { return !strings.Contains(p, "e2e-testpkg") })
+}
+
+// TestServerVirtualServesLocalRPMFromCache checks a virtual reads its local rpm
+// member's published set: a row that no build has picked up yet, which a
+// per-request build would list, stays out of the merged index.
+func TestServerVirtualServesLocalRPMFromCache(t *testing.T) {
+	requireStack(t)
+	if resp, b := req(t, "POST", "/api/v2/remotes", `{"name":"srv-rpm-vm","package_type":"rpm","repo_type":"local"}`); resp.StatusCode != 201 {
+		t.Fatalf("create rpm local: %d %s", resp.StatusCode, b)
+	}
+	defer req(t, "DELETE", "/api/v2/remotes/srv-rpm-vm", "")
+	if resp, b := put(t, "/api/v2/remotes/srv-rpm-vm/files/cachedpkg-1.0-1.noarch.rpm", testsupport.MinimalRPM("cachedpkg", "1.0", "1", "noarch")); resp.StatusCode != 201 {
+		t.Fatalf("upload rpm: %d %s", resp.StatusCode, b)
+	}
+	awaitPrimary(t, "/api/v1/local/srv-rpm-vm", "uploaded package", func(p string) bool { return strings.Contains(p, "<name>cachedpkg</name>") })
+
+	// One statement, so no build can see the row before the fingerprint claims it is built.
+	if _, err := testSrv.db.Pool.Exec(context.Background(), `
+		WITH ins AS (
+			INSERT INTO rpm_metadata (repo_name, file_path, content_hash, name, version, release, arch)
+			VALUES ('srv-rpm-vm', 'Packages/unbuilt-1-1.noarch.rpm', 'sha256:unbuilt', 'unbuiltpkg', '1', '1', 'noarch')
+			RETURNING id)
+		UPDATE rpm_repodata SET fp_count = fp_count + 1, fp_max_id = (SELECT id FROM ins) WHERE remote_name = 'srv-rpm-vm'
+	`); err != nil {
+		t.Fatal(err)
+	}
+
+	if resp, b := req(t, "POST", "/api/v2/virtuals", `{"name":"srv-vrpm","package_type":"rpm","members":["srv-rpm-vm"]}`); resp.StatusCode != 201 {
+		t.Fatalf("create virtual: %d %s", resp.StatusCode, b)
+	}
+	defer req(t, "DELETE", "/api/v2/virtuals/srv-vrpm", "")
+	primary := awaitPrimary(t, "/api/v1/virtual/srv-vrpm", "merged index", func(p string) bool { return strings.Contains(p, "<name>cachedpkg</name>") })
+	if strings.Contains(primary, "unbuiltpkg") {
+		t.Fatal("virtual built its local member's repodata per request instead of reading the published set")
+	}
 }
 
 func TestServerObjectEviction(t *testing.T) {

@@ -23,6 +23,10 @@ const (
 	repodataBuildLease   = 5 * time.Minute
 	repodataBuildTimeout = 4 * time.Minute
 	repodataPollEvery    = 400 * time.Millisecond
+	// repodataCopyTimeout bounds streaming one file to a slow client.
+	repodataCopyTimeout = 10 * time.Minute
+	repodataRetryBase   = 30 * time.Second
+	repodataRetryMax    = 10 * time.Minute
 )
 
 // RepodataIndex is the shared per-remote record of the current built repodata
@@ -32,8 +36,8 @@ type RepodataIndex interface {
 	RPMRepodata(ctx context.Context, remoteName string) (*provider.RPMRepodataIndex, error)
 	ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner string, lease time.Duration) (bool, error)
 	PublishRPMRepodata(ctx context.Context, remoteName, owner string, idx provider.RPMRepodataIndex) (bool, error)
-	ReleaseRPMRepodataBuild(ctx context.Context, remoteName, owner string) error
-	InvalidateRPMRepodata(ctx context.Context, remoteName string) error
+	ReleaseRPMRepodataBuild(ctx context.Context, remoteName, owner string, backoff, maxBackoff time.Duration) error
+	InvalidateRPMRepodata(ctx context.Context, remoteName, hash string) (bool, error)
 }
 
 // RepodataBlobs stores repodata files by content hash (sha256:<hex>) where every
@@ -46,7 +50,7 @@ type RepodataBlobs interface {
 var errRepodataBlobMissing = errors.New("repodata blob missing")
 
 type blobRecorder interface {
-	UpsertBlob(ctx context.Context, contentHash, s3Key string, sizeBytes int64, contentType string) error
+	UpsertRecentBlob(ctx context.Context, contentHash, s3Key string, sizeBytes int64, contentType string) error
 }
 
 type s3RepodataBlobs struct {
@@ -66,7 +70,7 @@ func (b *s3RepodataBlobs) Put(ctx context.Context, data []byte, contentType stri
 	if err != nil {
 		return "", err
 	}
-	if err := b.db.UpsertBlob(ctx, res.ContentHash, res.S3Key, res.SizeBytes, contentType); err != nil {
+	if err := b.db.UpsertRecentBlob(ctx, res.ContentHash, res.S3Key, res.SizeBytes, contentType); err != nil {
 		return "", err
 	}
 	return res.ContentHash, nil
@@ -94,26 +98,47 @@ func (p *GitHubProvider) sharedRepodata(remote models.Remote, store provider.Rem
 	return idx, ok
 }
 
-func repodataFile(tail string) (func(*provider.RPMRepodataIndex) string, string) {
-	switch {
-	case tail == "repomd.xml":
-		return func(i *provider.RPMRepodataIndex) string { return i.Repomd }, "application/xml"
-	case strings.HasSuffix(tail, "-primary.xml.gz"):
-		return func(i *provider.RPMRepodataIndex) string { return i.Primary }, "application/gzip"
-	case strings.HasSuffix(tail, "-filelists.xml.gz"):
-		return func(i *provider.RPMRepodataIndex) string { return i.Filelists }, "application/gzip"
-	case strings.HasSuffix(tail, "-other.xml.gz"):
-		return func(i *provider.RPMRepodataIndex) string { return i.Other }, "application/gzip"
-	}
-	return nil, ""
+// repodataFile is one kind of repodata file. A data file's href prefix is its
+// sha256, which is also its blob key, so a request resolves only to the current
+// or previous set's file of that hash: a client holding the previous repomd
+// gets the bytes it expects, and no other blob is ever opened by request.
+type repodataFile struct {
+	name        string
+	contentType string
+	pick        func(*provider.RPMRepodataIndex) (cur, prev string)
 }
 
-// serveSharedRepodata streams the current published file, however stale. It
+func repodataFileFor(tail string) (repodataFile, bool) {
+	if tail == "repomd.xml" {
+		return repodataFile{tail, "application/xml", func(i *provider.RPMRepodataIndex) (string, string) { return i.Repomd, "" }}, true
+	}
+	for _, f := range []repodataFile{
+		{"primary", "application/gzip", func(i *provider.RPMRepodataIndex) (string, string) { return i.Primary, i.PrevPrimary }},
+		{"filelists", "application/gzip", func(i *provider.RPMRepodataIndex) (string, string) { return i.Filelists, i.PrevFilelists }},
+		{"other", "application/gzip", func(i *provider.RPMRepodataIndex) (string, string) { return i.Other, i.PrevOther }},
+	} {
+		if strings.HasSuffix(tail, "-"+f.name+".xml.gz") {
+			return f, true
+		}
+	}
+	return repodataFile{}, false
+}
+
+func (f repodataFile) hash(idx *provider.RPMRepodataIndex, tail string) (string, bool) {
+	cur, prev := f.pick(idx)
+	if f.name == "repomd.xml" {
+		return cur, true
+	}
+	want := "sha256:" + strings.TrimSuffix(tail, "-"+f.name+".xml.gz")
+	return want, want == cur || want == prev
+}
+
+// serveSharedRepodata streams a file of the published set, however stale. It
 // never builds: a remote with nothing published yet gets a retryable 503 while
 // the background syncer builds it.
 func (p *GitHubProvider) serveSharedRepodata(w http.ResponseWriter, r *http.Request, remote models.Remote, idx RepodataIndex, tail string) {
-	pick, contentType := repodataFile(tail)
-	if pick == nil {
+	file, ok := repodataFileFor(tail)
+	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
@@ -126,45 +151,53 @@ func (p *GitHubProvider) serveSharedRepodata(w http.ResponseWriter, r *http.Requ
 		retryLater(w, "metadata is being prepared, retry shortly")
 		return
 	}
-	// The body outlives the serve timeout on a large file; a gone client ends the copy instead.
-	body, size, err := p.blobs.Open(context.WithoutCancel(r.Context()), pick(cur))
+	hash, ok := file.hash(cur, tail)
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	// The body outlives the serve timeout on a large file; a gone client or the copy deadline ends it instead.
+	octx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), repodataCopyTimeout)
+	defer cancel()
+	body, size, err := p.blobs.Open(octx, hash)
 	if err != nil {
 		slog.Warn("github_rpm: open shared repodata", "remote", remote.Name, "error", err)
 		if errors.Is(err, errRepodataBlobMissing) {
-			if ierr := idx.InvalidateRPMRepodata(r.Context(), remote.Name); ierr != nil {
+			invalidated, ierr := idx.InvalidateRPMRepodata(r.Context(), remote.Name, hash)
+			if ierr != nil {
 				slog.Warn("github_rpm: invalidate shared repodata", "remote", remote.Name, "error", ierr)
 			}
-			p.syncer.enqueue(remote, false)
+			if invalidated {
+				p.syncer.enqueue(remote, false)
+			}
 		}
 		retryLater(w, "metadata unavailable, retry shortly")
 		return
 	}
 	defer func() { _ = body.Close() }()
-	w.Header().Set("Content-Type", contentType)
+	w.Header().Set("Content-Type", file.contentType)
 	w.Header().Set("Content-Length", strconv.FormatInt(size, 10))
 	w.WriteHeader(http.StatusOK)
 	_, _ = io.Copy(w, body)
 }
 
 // awaitRepodata returns the published repodata, waiting up to coldWait for a
-// first build. It returns nil with no error if none lands in time.
+// first build. It returns nil with no error if none lands in time. It queues a
+// refresh, and a prime while nothing is published, so a sync_interval remote
+// created inside its current slot still scans now instead of in its next slot.
 func (p *GitHubProvider) awaitRepodata(ctx context.Context, remote models.Remote, idx RepodataIndex) (*provider.RPMRepodataIndex, error) {
+	cur, err := idx.RPMRepodata(ctx, remote.Name)
+	p.syncer.enqueue(remote, err == nil && cur == nil)
 	deadline := time.Now().Add(p.coldWait)
-	for {
-		cur, err := idx.RPMRepodata(ctx, remote.Name)
-		if err != nil || cur != nil {
-			return cur, err
-		}
-		p.syncer.enqueue(remote, false)
-		if !time.Now().Before(deadline) {
-			return nil, nil
-		}
+	for err == nil && cur == nil && time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
 			return nil, nil
 		case <-time.After(repodataPollEvery):
 		}
+		cur, err = idx.RPMRepodata(ctx, remote.Name)
 	}
+	return cur, err
 }
 
 func retryLater(w http.ResponseWriter, msg string) {
@@ -172,9 +205,21 @@ func retryLater(w http.ResponseWriter, msg string) {
 	http.Error(w, msg, http.StatusServiceUnavailable)
 }
 
+// repodataUnpublished reports whether a cache_repodata remote has no published
+// set yet. A read error reports false, leaving the build to its usual turn.
+func (s *Syncer) repodataUnpublished(ctx context.Context, remote models.Remote) bool {
+	idx, ok := s.store.(RepodataIndex)
+	if !ok || s.prov.blobs == nil {
+		return false
+	}
+	cur, err := idx.RPMRepodata(ctx, remote.Name)
+	return err == nil && cur == nil
+}
+
 // refreshRepodata rebuilds a cache_repodata remote's shared repodata when its
 // rpm_metadata moved since the last build. The DB lease makes this one task per
-// remote across replicas; a replica that loses the claim does nothing.
+// remote across replicas; a replica that loses the claim, or whose remote is
+// still backing off a failed build, does nothing.
 func (s *Syncer) refreshRepodata(ctx context.Context, remote models.Remote) {
 	idx, ok := s.store.(RepodataIndex)
 	if !ok || s.prov.blobs == nil {
@@ -201,7 +246,7 @@ func (s *Syncer) refreshRepodata(ctx context.Context, remote models.Remote) {
 		slog.Error("github_rpm syncer: build repodata", "remote", remote.Name, "error", err)
 		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer relCancel()
-		if err := idx.ReleaseRPMRepodataBuild(relCtx, remote.Name, s.owner); err != nil {
+		if err := idx.ReleaseRPMRepodataBuild(relCtx, remote.Name, s.owner, repodataRetryBase, repodataRetryMax); err != nil {
 			slog.Warn("github_rpm syncer: release repodata lease", "remote", remote.Name, "error", err)
 		}
 		return

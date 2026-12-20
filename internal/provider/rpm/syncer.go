@@ -203,7 +203,8 @@ func (s *Syncer) worker(ctx context.Context) {
 
 // process scans the remote and then, for a cache_repodata remote, rebuilds its
 // shared repodata if any replica's scan has changed the rows since the last
-// build.
+// build. A cache_repodata remote with stored rows but nothing published builds
+// first, so waiting clients are not held behind a scan.
 func (s *Syncer) process(ctx context.Context, job syncJob) {
 	defer func() {
 		s.mu.Lock()
@@ -211,6 +212,9 @@ func (s *Syncer) process(ctx context.Context, job syncJob) {
 		s.mu.Unlock()
 	}()
 
+	if job.remote.CacheRepodata && s.repodataUnpublished(ctx, job.remote) {
+		s.refreshRepodata(ctx, job.remote)
+	}
 	s.scan(ctx, job)
 	if job.remote.CacheRepodata {
 		s.refreshRepodata(ctx, job.remote)

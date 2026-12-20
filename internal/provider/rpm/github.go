@@ -155,9 +155,13 @@ func (p *GitHubProvider) AuthHeaders(ctx context.Context, remote models.Remote) 
 // for paths it does not own and, on private GitHub App remotes, for .rpm
 // downloads, letting the normal proxy path take over.
 func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, remote models.Remote, path, proxyBaseURL string, store provider.RemoteMetadataStore) bool {
-	p.onRequest(remote, store)
+	isRepodata := strings.HasPrefix(path, "repodata/")
+	// Shared repodata queues its own job, which must be a prime when nothing is published yet.
+	if _, shared := p.sharedRepodata(remote, store); !shared || !isRepodata {
+		p.onRequest(remote, store)
+	}
 
-	if strings.HasPrefix(path, "repodata/") {
+	if isRepodata {
 		// Serve repodata on a context detached from the inbound request: a
 		// client disconnect (e.g. dnf makecache timing out) must never cancel
 		// the metadata DB read and surface as a 500.

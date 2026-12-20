@@ -10,6 +10,8 @@ import (
 	"maps"
 	"net/http"
 	"net/http/httptest"
+	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -20,21 +22,35 @@ import (
 )
 
 // sharedStore is an in-memory SyncStore plus RepodataIndex whose claim mirrors
-// the SQL: due when the stored fingerprint differs from rpm_metadata's and no
-// live lease is held.
+// the SQL: due when the stored fingerprint differs from rpm_metadata's, no live
+// lease is held and any failure backoff has passed.
 type sharedStore struct {
 	*fakeSyncStore
 
-	imu        sync.Mutex
-	seq        int64
-	lists      int
-	fps        int
-	published  *provider.RPMRepodataIndex
-	leaseOwner string
-	leaseExp   time.Time
-	builds     int
-	readErr    error
-	listGate   chan struct{}
+	imu          sync.Mutex
+	seq          int64
+	lists        int
+	fps          int
+	published    *provider.RPMRepodataIndex
+	leaseOwner   string
+	leaseExp     time.Time
+	buildFails   int
+	buildRetryAt time.Time
+	builds       int
+	readErr      error
+	listGate     chan struct{}
+	events       []string
+}
+
+func (s *sharedStore) event(e string) {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	s.events = append(s.events, e)
+}
+
+func (s *sharedStore) ClaimGitHubSyncLease(ctx context.Context, name, owner string, freshness, lease, interval, phase time.Duration) (bool, string, error) {
+	s.event("scan")
+	return s.fakeSyncStore.ClaimGitHubSyncLease(ctx, name, owner, freshness, lease, interval, phase)
 }
 
 func newSharedStore() *sharedStore {
@@ -96,7 +112,7 @@ func (s *sharedStore) RPMRepodata(_ context.Context, _ string) (*provider.RPMRep
 func (s *sharedStore) ClaimRPMRepodataBuild(_ context.Context, _, owner string, lease time.Duration) (bool, error) {
 	s.imu.Lock()
 	defer s.imu.Unlock()
-	if s.leaseOwner != "" && time.Now().Before(s.leaseExp) {
+	if s.leaseOwner != "" && time.Now().Before(s.leaseExp) || time.Now().Before(s.buildRetryAt) {
 		return false, nil
 	}
 	c, m := s.fingerprintLocked()
@@ -116,28 +132,52 @@ func (s *sharedStore) PublishRPMRepodata(_ context.Context, _, owner string, idx
 	if s.leaseOwner != owner {
 		return false, nil
 	}
+	if old := s.published; old != nil {
+		idx.PrevPrimary, idx.PrevFilelists, idx.PrevOther = old.PrevPrimary, old.PrevFilelists, old.PrevOther
+		if old.Primary != idx.Primary {
+			idx.PrevPrimary = old.Primary
+		}
+		if old.Filelists != idx.Filelists {
+			idx.PrevFilelists = old.Filelists
+		}
+		if old.Other != idx.Other {
+			idx.PrevOther = old.Other
+		}
+	}
 	s.published = &idx
 	s.leaseOwner = ""
+	s.buildFails, s.buildRetryAt = 0, time.Time{}
 	s.builds++
+	s.events = append(s.events, "publish")
 	return true, nil
 }
 
-func (s *sharedStore) ReleaseRPMRepodataBuild(_ context.Context, _, owner string) error {
+func (s *sharedStore) ReleaseRPMRepodataBuild(_ context.Context, _, owner string, backoff, maxBackoff time.Duration) error {
 	s.imu.Lock()
 	defer s.imu.Unlock()
 	if s.leaseOwner == owner {
 		s.leaseOwner = ""
+		s.buildRetryAt = time.Now().Add(min(backoff<<min(s.buildFails, 20), maxBackoff))
+		s.buildFails++
 	}
 	return nil
 }
 
-func (s *sharedStore) InvalidateRPMRepodata(_ context.Context, _ string) error {
+func (s *sharedStore) InvalidateRPMRepodata(_ context.Context, _, hash string) (bool, error) {
 	s.imu.Lock()
 	defer s.imu.Unlock()
-	if s.published != nil {
-		s.published.Count, s.published.MaxID = -1, -1
+	cur := s.published
+	if cur == nil || !slices.Contains([]string{cur.Repomd, cur.Primary, cur.Filelists, cur.Other}, hash) {
+		return false, nil
 	}
-	return nil
+	cur.Count, cur.MaxID = -1, -1
+	return true, nil
+}
+
+func (s *sharedStore) expireBackoff() {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	s.buildRetryAt = time.Time{}
 }
 
 func (s *sharedStore) counts() (lists, fps, builds int) {
@@ -148,9 +188,11 @@ func (s *sharedStore) counts() (lists, fps, builds int) {
 
 // memBlobs is a content-addressed RepodataBlobs shared by every replica in a test.
 type memBlobs struct {
-	mu     sync.Mutex
-	data   map[string][]byte
-	putErr error
+	mu      sync.Mutex
+	data    map[string][]byte
+	putErr  error
+	openCtx context.Context
+	opened  []string
 }
 
 func newMemBlobs() *memBlobs { return &memBlobs{data: map[string][]byte{}} }
@@ -167,9 +209,11 @@ func (b *memBlobs) Put(_ context.Context, data []byte, _ string) (string, error)
 	return h, nil
 }
 
-func (b *memBlobs) Open(_ context.Context, hash string) (io.ReadCloser, int64, error) {
+func (b *memBlobs) Open(ctx context.Context, hash string) (io.ReadCloser, int64, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
+	b.openCtx = ctx
+	b.opened = append(b.opened, hash)
 	d, ok := b.data[hash]
 	if !ok {
 		return nil, 0, errRepodataBlobMissing
@@ -177,10 +221,15 @@ func (b *memBlobs) Open(_ context.Context, hash string) (io.ReadCloser, int64, e
 	return io.NopCloser(bytes.NewReader(d)), int64(len(d)), nil
 }
 
-func (b *memBlobs) drop() {
+func (b *memBlobs) drop(hashes ...string) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
-	b.data = map[string][]byte{}
+	if len(hashes) == 0 {
+		b.data = map[string][]byte{}
+	}
+	for _, h := range hashes {
+		delete(b.data, h)
+	}
 }
 
 const sharedRemote = "cached-rpm"
@@ -202,8 +251,9 @@ func newSharedFixture(t *testing.T) (*sharedStore, *memBlobs, models.Remote) {
 	t.Helper()
 	remote := models.Remote{Name: sharedRemote, PackageType: models.PackageGitHubRPM, MutableTTL: 3600, CacheRepodata: true}
 	store := newSharedStore()
-	// A fresh last sync keeps the scan lease unclaimable; these tests drive rows directly.
+	// A pending retry keeps the scan lease unclaimable, even for a prime; these tests drive rows directly.
 	store.lastSynced[remote.Name] = time.Now()
+	store.retryAt[remote.Name] = time.Now().Add(time.Hour)
 	addPkg(t, store, "alpha")
 	return store, newMemBlobs(), remote
 }
@@ -241,18 +291,28 @@ func serve(t *testing.T, p *GitHubProvider, remote models.Remote, store provider
 	return rec.Body.Bytes()
 }
 
-var repodataPaths = []string{
-	"repodata/repomd.xml",
-	"repodata/x-primary.xml.gz",
-	"repodata/x-filelists.xml.gz",
-	"repodata/x-other.xml.gz",
-}
+var hrefRE = regexp.MustCompile(`href="(repodata/[0-9a-f]{64}-(primary|filelists|other)\.xml\.gz)"`)
 
-func serveAll(t *testing.T, p *GitHubProvider, remote models.Remote, store provider.RemoteMetadataStore) map[string]string {
+// repomdHrefs maps each data file kind to the path repomd references.
+func repomdHrefs(t *testing.T, repomd []byte) map[string]string {
 	t.Helper()
 	out := map[string]string{}
-	for _, path := range repodataPaths {
-		out[path] = string(serve(t, p, remote, store, path))
+	for _, m := range hrefRE.FindAllStringSubmatch(string(repomd), -1) {
+		out[m[2]] = m[1]
+	}
+	if len(out) != 3 {
+		t.Fatalf("repomd hrefs = %v", out)
+	}
+	return out
+}
+
+// serveAll fetches repomd and every file it references, keyed by kind.
+func serveAll(t *testing.T, p *GitHubProvider, remote models.Remote, store provider.RemoteMetadataStore) map[string]string {
+	t.Helper()
+	repomd := serve(t, p, remote, store, "repodata/repomd.xml")
+	out := map[string]string{"repomd": string(repomd)}
+	for kind, path := range repomdHrefs(t, repomd) {
+		out[kind] = string(serve(t, p, remote, store, path))
 	}
 	return out
 }
@@ -270,16 +330,12 @@ func TestSharedRepodataNewReplicaServesWithoutBuilding(t *testing.T) {
 	}
 	metas, _ := store.fakeStore.ListRPMMetadataEntries(context.Background(), remote.Name)
 	want := buildRepodata(metas)
-	for path, body := range map[string][]byte{
-		repodataPaths[0]: want.repomd, repodataPaths[1]: want.primary,
-		repodataPaths[2]: want.filelists, repodataPaths[3]: want.other,
+	for kind, body := range map[string][]byte{
+		"repomd": want.repomd, "primary": want.primary, "filelists": want.filelists, "other": want.other,
 	} {
-		if got[path] != string(body) {
-			t.Errorf("%s differs from a direct build", path)
+		if got[kind] != string(body) {
+			t.Errorf("%s differs from a direct build", kind)
 		}
-	}
-	if !strings.Contains(got[repodataPaths[0]], sha256Hex([]byte(got[repodataPaths[1]]))+"-primary.xml.gz") {
-		t.Fatal("served repomd does not reference served primary")
 	}
 }
 
@@ -311,7 +367,7 @@ func TestSharedRepodataRebuildsOnlyWhenFingerprintMoves(t *testing.T) {
 
 	addPkg(t, store, "beta")
 	r.s.refreshRepodata(ctx, remote)
-	if !strings.Contains(gunzip(t, serve(t, r.p, remote, store, "repodata/x-primary.xml.gz")), "<name>beta</name>") {
+	if !strings.Contains(gunzip(t, []byte(serveAll(t, r.p, remote, store)["primary"])), "<name>beta</name>") {
 		t.Fatal("rebuilt primary missing new package")
 	}
 }
@@ -374,7 +430,7 @@ func TestSharedRepodataColdWaitPicksUpBuild(t *testing.T) {
 	r := newReplica(store, blobs)
 	r.p.coldWait = 10 * time.Second
 	go func() { r.s.process(context.Background(), <-r.s.jobs) }()
-	serve(t, r.p, remote, store, "repodata/x-other.xml.gz")
+	serve(t, r.p, remote, store, "repodata/repomd.xml")
 }
 
 func TestSharedRepodataLeaseHeldElsewhereSkipsBuild(t *testing.T) {
@@ -400,23 +456,165 @@ func TestSharedRepodataLeaseHeldElsewhereSkipsBuild(t *testing.T) {
 	}
 }
 
-func TestSharedRepodataFailedBuildKeepsPreviousAndFreesLease(t *testing.T) {
+func TestSharedRepodataFailedBuildKeepsPreviousAndBacksOff(t *testing.T) {
 	store, blobs, remote := newSharedFixture(t)
 	r := newReplica(store, blobs)
-	r.s.refreshRepodata(context.Background(), remote)
+	ctx := context.Background()
+	r.s.refreshRepodata(ctx, remote)
 	before := serve(t, r.p, remote, store, "repodata/repomd.xml")
 
 	addPkg(t, store, "beta")
 	blobs.putErr = errors.New("s3 down")
-	r.s.refreshRepodata(context.Background(), remote)
+	start := time.Now()
+	r.s.refreshRepodata(ctx, remote)
 	if after := serve(t, r.p, remote, store, "repodata/repomd.xml"); !bytes.Equal(before, after) {
 		t.Fatal("failed build replaced the published repodata")
 	}
+	if wait := store.buildRetryAt.Sub(start); wait < repodataRetryBase || wait > repodataRetryBase+time.Second {
+		t.Fatalf("first failure backs off %v, want %v", wait, repodataRetryBase)
+	}
 
 	blobs.putErr = nil
-	newReplica(store, blobs).s.refreshRepodata(context.Background(), remote)
+	other := newReplica(store, blobs)
+	other.s.refreshRepodata(ctx, remote)
+	if _, _, b := store.counts(); b != 1 {
+		t.Fatalf("a replica rebuilt inside the failure backoff: builds=%d", b)
+	}
+
+	store.expireBackoff()
+	blobs.putErr = errors.New("s3 down")
+	start = time.Now()
+	other.s.refreshRepodata(ctx, remote)
+	if wait := store.buildRetryAt.Sub(start); wait < 2*repodataRetryBase || wait > 2*repodataRetryBase+time.Second {
+		t.Fatalf("second failure backs off %v, want %v", wait, 2*repodataRetryBase)
+	}
+
+	blobs.putErr = nil
+	store.expireBackoff()
+	other.s.refreshRepodata(ctx, remote)
 	if after := serve(t, r.p, remote, store, "repodata/repomd.xml"); bytes.Equal(before, after) {
-		t.Fatal("failed build kept its lease: another replica could not rebuild")
+		t.Fatal("failed build kept its lease: another replica could not rebuild after the backoff")
+	}
+	if store.buildFails != 0 {
+		t.Fatalf("a successful build left %d failures recorded", store.buildFails)
+	}
+}
+
+// TestSharedRepodataServesPreviousSetByHash covers a client that fetched repomd
+// just before a new set was published: its hrefs must still return the bytes
+// that repomd's checksums describe.
+func TestSharedRepodataServesPreviousSetByHash(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	ctx := context.Background()
+	r.s.refreshRepodata(ctx, remote)
+	old := serveAll(t, r.p, remote, store)
+	oldHrefs := repomdHrefs(t, []byte(old["repomd"]))
+
+	addPkg(t, store, "beta")
+	r.s.refreshRepodata(ctx, remote)
+	cur := serveAll(t, r.p, remote, store)
+	if cur["primary"] == old["primary"] {
+		t.Fatal("new set did not change primary")
+	}
+	for kind, path := range oldHrefs {
+		if got := serve(t, r.p, remote, store, path); string(got) != old[kind] {
+			t.Errorf("previous %s href served other bytes", kind)
+		}
+		if sha256Hex([]byte(old[kind])) != strings.TrimSuffix(strings.TrimPrefix(path, "repodata/"), "-"+kind+".xml.gz") {
+			t.Errorf("previous %s bytes do not match their href checksum", kind)
+		}
+	}
+
+	addPkg(t, store, "gamma")
+	r.s.refreshRepodata(ctx, remote)
+	blobs.opened = nil
+	for kind, path := range oldHrefs {
+		if rec := serveReq(t, r.p, remote, store, path); rec.Code != http.StatusNotFound {
+			t.Errorf("%s two sets old: code %d, want 404", kind, rec.Code)
+		}
+	}
+	if rec := serveReq(t, r.p, remote, store, "repodata/"+strings.Repeat("0", 64)+"-primary.xml.gz"); rec.Code != http.StatusNotFound {
+		t.Errorf("unknown hash: code %d, want 404", rec.Code)
+	}
+	if len(blobs.opened) != 0 {
+		t.Fatalf("opened blobs by a requested hash outside the current and previous sets: %v", blobs.opened)
+	}
+}
+
+// TestSharedRepodataColdStartPrimesSyncIntervalRemote covers a sync_interval
+// remote created inside its current slot: its regular scan is not due until the
+// next slot, so the first request must queue a prime that ignores the slot.
+func TestSharedRepodataColdStartPrimesSyncIntervalRemote(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	remote.SyncInterval = 3600
+	r := newReplica(store, blobs)
+
+	if rec := serveReq(t, r.p, remote, store, "repodata/repomd.xml"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("cold code %d, want 503", rec.Code)
+	}
+	job := <-r.s.jobs
+	if !job.prime {
+		t.Fatal("cold request queued a slot-gated scan instead of a prime")
+	}
+	r.s.process(context.Background(), job)
+	if store.interval != 0 || store.freshness != 0 {
+		t.Fatalf("prime claimed with interval %v freshness %v, want both 0", store.interval, store.freshness)
+	}
+
+	serve(t, r.p, remote, store, "repodata/repomd.xml")
+	if job := <-r.s.jobs; job.prime {
+		t.Fatal("request for a published set queued a prime")
+	}
+}
+
+func TestSharedRepodataProcessBuildsBeforeScanWhenUnpublished(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+
+	r.s.process(context.Background(), syncJob{remote: remote})
+	if want := []string{"publish", "scan"}; !slices.Equal(store.events, want) {
+		t.Fatalf("unpublished remote events %v, want %v", store.events, want)
+	}
+
+	store.events = nil
+	addPkg(t, store, "beta")
+	r.s.process(context.Background(), syncJob{remote: remote})
+	if want := []string{"scan", "publish"}; !slices.Equal(store.events, want) {
+		t.Fatalf("published remote events %v, want %v", store.events, want)
+	}
+}
+
+func TestSharedRepodataBlobReadHasDeadline(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.s.refreshRepodata(context.Background(), remote)
+	serve(t, r.p, remote, store, "repodata/repomd.xml")
+	dl, ok := blobs.openCtx.Deadline()
+	if !ok {
+		t.Fatal("blob read has no deadline")
+	}
+	if left := time.Until(dl); left > repodataCopyTimeout || left < repodataCopyTimeout-time.Minute {
+		t.Fatalf("blob read deadline in %v, want about %v", left, repodataCopyTimeout)
+	}
+}
+
+func TestSharedRepodataMissingSupersededBlobKeepsCurrent(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	ctx := context.Background()
+	r.s.refreshRepodata(ctx, remote)
+	oldHrefs := repomdHrefs(t, serve(t, r.p, remote, store, "repodata/repomd.xml"))
+	prev, _ := store.RPMRepodata(ctx, remote.Name)
+	addPkg(t, store, "beta")
+	r.s.refreshRepodata(ctx, remote)
+	blobs.drop(prev.Primary)
+
+	if rec := serveReq(t, r.p, remote, store, oldHrefs["primary"]); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("missing previous blob code %d, want 503", rec.Code)
+	}
+	if cur, _ := store.RPMRepodata(ctx, remote.Name); cur.Count == -1 {
+		t.Fatal("a missing blob of the previous set invalidated the current set")
 	}
 }
 
@@ -489,8 +687,8 @@ func TestRepodataWithoutSharedCacheMatchesAndReadsEveryTime(t *testing.T) {
 			if got := serveAll(t, rp.p, rm, store); !maps.Equal(got, cached) {
 				t.Fatal("per-request repodata differs from the shared build")
 			}
-			if l, _, _ := store.counts(); l-lists != len(repodataPaths) {
-				t.Fatalf("per-request reads = %d, want %d", l-lists, len(repodataPaths))
+			if l, _, _ := store.counts(); l-lists != len(cached) {
+				t.Fatalf("per-request reads = %d, want %d", l-lists, len(cached))
 			}
 		})
 	}

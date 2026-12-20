@@ -15,10 +15,12 @@ import (
 func (db *DB) RPMRepodata(ctx context.Context, remoteName string) (*provider.RPMRepodataIndex, error) {
 	var idx provider.RPMRepodataIndex
 	err := db.Pool.QueryRow(ctx, `
-		SELECT COALESCE(fp_count, -1), COALESCE(fp_max_id, -1), repomd_hash, primary_hash, filelists_hash, other_hash
+		SELECT COALESCE(fp_count, -1), COALESCE(fp_max_id, -1), repomd_hash, primary_hash, filelists_hash, other_hash,
+		       COALESCE(prev_primary_hash, ''), COALESCE(prev_filelists_hash, ''), COALESCE(prev_other_hash, '')
 		  FROM github_rpm_repodata
 		 WHERE remote_name = $1 AND repomd_hash IS NOT NULL
-	`, remoteName).Scan(&idx.Count, &idx.MaxID, &idx.Repomd, &idx.Primary, &idx.Filelists, &idx.Other)
+	`, remoteName).Scan(&idx.Count, &idx.MaxID, &idx.Repomd, &idx.Primary, &idx.Filelists, &idx.Other,
+		&idx.PrevPrimary, &idx.PrevFilelists, &idx.PrevOther)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -30,9 +32,10 @@ func (db *DB) RPMRepodata(ctx context.Context, remoteName string) (*provider.RPM
 
 // ClaimRPMRepodataBuild claims the per-remote build lease. It succeeds only for
 // a cache_repodata remote whose stored fingerprint differs from rpm_metadata's
-// current one and whose lease is free or expired, so every replica can poll it
-// cheaply and at most one builds. A remote is not built until its first scan
-// has stored rows, so clients never cache an empty index for a new remote.
+// current one, whose lease is free or expired and whose failure backoff has
+// passed, so every replica can poll it cheaply and at most one builds. A remote
+// is not built until its first scan has stored rows, so clients never cache an
+// empty index for a new remote.
 func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner string, lease time.Duration) (bool, error) {
 	row := db.Pool.QueryRow(ctx, `
 		INSERT INTO github_rpm_repodata AS g (remote_name, build_lease_owner, build_lease_expires)
@@ -45,6 +48,7 @@ func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner strin
 			SET build_lease_owner   = $2,
 			    build_lease_expires = now() + make_interval(secs => $3)
 			WHERE (g.build_lease_expires IS NULL OR g.build_lease_expires < now())
+			  AND (g.build_retry_at IS NULL OR g.build_retry_at <= now())
 			  AND (g.repomd_hash IS NOT NULL OR EXISTS (SELECT 1 FROM rpm_metadata m WHERE m.repo_name = $1))
 			  AND NOT EXISTS (
 			      SELECT 1 FROM (SELECT count(*) AS c, coalesce(max(m.id), 0) AS id FROM rpm_metadata m WHERE m.repo_name = $1) f
@@ -61,14 +65,20 @@ func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner strin
 	return true, nil
 }
 
-// PublishRPMRepodata records a built set and frees the lease. It returns false
-// when owner no longer holds the lease, leaving a newer owner's result alone.
+// PublishRPMRepodata records a built set, moves each data file it replaces to
+// the previous set, clears any failure backoff and frees the lease. It returns
+// false when owner no longer holds the lease, leaving a newer owner's result
+// alone. idx's Prev fields are ignored.
 func (db *DB) PublishRPMRepodata(ctx context.Context, remoteName, owner string, idx provider.RPMRepodataIndex) (bool, error) {
 	tag, err := db.Pool.Exec(ctx, `
 		UPDATE github_rpm_repodata
 		   SET fp_count = $3, fp_max_id = $4,
+		       prev_primary_hash   = CASE WHEN primary_hash   IS DISTINCT FROM $6 THEN primary_hash   ELSE prev_primary_hash   END,
+		       prev_filelists_hash = CASE WHEN filelists_hash IS DISTINCT FROM $7 THEN filelists_hash ELSE prev_filelists_hash END,
+		       prev_other_hash     = CASE WHEN other_hash     IS DISTINCT FROM $8 THEN other_hash     ELSE prev_other_hash     END,
 		       repomd_hash = $5, primary_hash = $6, filelists_hash = $7, other_hash = $8,
-		       built_at = now(), build_lease_owner = '', build_lease_expires = NULL
+		       built_at = now(), build_lease_owner = '', build_lease_expires = NULL,
+		       build_failures = 0, build_retry_at = NULL
 		 WHERE remote_name = $1 AND build_lease_owner = $2
 	`, remoteName, owner, idx.Count, idx.MaxID, idx.Repomd, idx.Primary, idx.Filelists, idx.Other)
 	if err != nil {
@@ -78,18 +88,30 @@ func (db *DB) PublishRPMRepodata(ctx context.Context, remoteName, owner string, 
 }
 
 // ReleaseRPMRepodataBuild frees a lease whose build failed, keeping the
-// previously published set.
-func (db *DB) ReleaseRPMRepodataBuild(ctx context.Context, remoteName, owner string) error {
+// previously published set, and gates the next claim with exponential backoff
+// from the consecutive-failure count, capped at maxBackoff.
+func (db *DB) ReleaseRPMRepodataBuild(ctx context.Context, remoteName, owner string, backoff, maxBackoff time.Duration) error {
 	_, err := db.Pool.Exec(ctx, `
-		UPDATE github_rpm_repodata SET build_lease_owner = '', build_lease_expires = NULL
+		UPDATE github_rpm_repodata
+		   SET build_lease_owner = '', build_lease_expires = NULL,
+		       build_failures = build_failures + 1,
+		       build_retry_at = now() + make_interval(secs => LEAST($3 * power(2, LEAST(build_failures, 20)), $4))
 		 WHERE remote_name = $1 AND build_lease_owner = $2
-	`, remoteName, owner)
+	`, remoteName, owner, backoff.Seconds(), maxBackoff.Seconds())
 	return err
 }
 
 // InvalidateRPMRepodata forces the next claim to rebuild while the current set
-// keeps serving.
-func (db *DB) InvalidateRPMRepodata(ctx context.Context, remoteName string) error {
-	_, err := db.Pool.Exec(ctx, `UPDATE github_rpm_repodata SET fp_count = NULL, fp_max_id = NULL WHERE remote_name = $1`, remoteName)
-	return err
+// keeps serving, but only while hash is one of the current set's files: a
+// missing blob of a set already replaced needs no rebuild. It reports whether
+// the set was invalidated.
+func (db *DB) InvalidateRPMRepodata(ctx context.Context, remoteName, hash string) (bool, error) {
+	tag, err := db.Pool.Exec(ctx, `
+		UPDATE github_rpm_repodata SET fp_count = NULL, fp_max_id = NULL
+		 WHERE remote_name = $1 AND $2 IN (repomd_hash, primary_hash, filelists_hash, other_hash)
+	`, remoteName, hash)
+	if err != nil {
+		return false, err
+	}
+	return tag.RowsAffected() == 1, nil
 }

@@ -12,8 +12,8 @@ import (
 )
 
 // TestSweepKeepsPublishedRepodata drives shared repodata through real S3 and
-// Postgres: the published set survives a sweep past the grace period, and a
-// superseded set is reaped.
+// Postgres: the published set and the data files of the set it replaced survive
+// a sweep past the grace period, and older sets are reaped.
 func TestSweepKeepsPublishedRepodata(t *testing.T) {
 	if testDB == nil {
 		t.Skip("Docker unavailable")
@@ -52,14 +52,15 @@ func TestSweepKeepsPublishedRepodata(t *testing.T) {
 		if ok, err := testDB.PublishRPMRepodata(ctx, name, "builder", idx); err != nil || !ok {
 			t.Fatalf("publish %s: ok=%v err=%v", tag, ok, err)
 		}
-		if _, err := testDB.Pool.Exec(ctx, `UPDATE blobs SET created_at = now() - interval '2 hours'`); err != nil {
+		if _, err := testDB.Pool.Exec(ctx, `UPDATE blobs SET created_at = now() - interval '2 hours' WHERE content_hash = ANY($1)`,
+			[]string{idx.Repomd, idx.Primary, idx.Filelists, idx.Other}); err != nil {
 			t.Fatal(err)
 		}
 		return idx
 	}
-	readable := func(idx provider.RPMRepodataIndex) int {
+	readable := func(hashes ...string) int {
 		n := 0
-		for _, h := range []string{idx.Repomd, idx.Primary, idx.Filelists, idx.Other} {
+		for _, h := range hashes {
 			if rc, _, err := blobs.Open(ctx, h); err == nil {
 				_, _ = io.Copy(io.Discard, rc)
 				_ = rc.Close()
@@ -68,21 +69,40 @@ func TestSweepKeepsPublishedRepodata(t *testing.T) {
 		}
 		return n
 	}
+	all := func(idx provider.RPMRepodataIndex) []string {
+		return []string{idx.Repomd, idx.Primary, idx.Filelists, idx.Other}
+	}
 
 	addRow("a.rpm")
 	set1 := publish("one")
 	New(testDB, testStore, time.Hour).sweep(ctx)
-	if n := readable(set1); n != 4 {
+	if n := readable(all(set1)...); n != 4 {
 		t.Fatalf("published set readable after sweep: %d/4", n)
 	}
 
 	addRow("b.rpm")
 	set2 := publish("two")
 	New(testDB, testStore, time.Hour).sweep(ctx)
-	if n := readable(set1); n != 0 {
-		t.Fatalf("superseded set still readable after sweep: %d/4", n)
+	if n := readable(set1.Primary, set1.Filelists, set1.Other); n != 3 {
+		t.Fatalf("previous set's data files readable after sweep: %d/3", n)
 	}
-	if n := readable(set2); n != 4 {
+	if n := readable(set1.Repomd); n != 0 {
+		t.Fatal("previous set's repomd still readable after sweep")
+	}
+	if n := readable(all(set2)...); n != 4 {
+		t.Fatalf("current set readable after sweep: %d/4", n)
+	}
+
+	addRow("c.rpm")
+	set3 := publish("three")
+	New(testDB, testStore, time.Hour).sweep(ctx)
+	if n := readable(all(set1)...); n != 0 {
+		t.Fatalf("set two generations old still readable after sweep: %d/4", n)
+	}
+	if n := readable(set2.Primary, set2.Filelists, set2.Other); n != 3 {
+		t.Fatalf("previous set's data files readable after sweep: %d/3", n)
+	}
+	if n := readable(all(set3)...); n != 4 {
 		t.Fatalf("current set readable after sweep: %d/4", n)
 	}
 }

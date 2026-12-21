@@ -582,11 +582,17 @@ func TestRPMMetadataFingerprint(t *testing.T) {
 	}
 	insert("b.rpm")
 	two := fp()
+	if err := testDB.DeleteRPMMetadata(ctx(), "r-rpm-fp", "missing.rpm"); err != nil {
+		t.Fatal(err)
+	}
+	if fp() != two {
+		t.Fatal("deleting a missing row changed fingerprint")
+	}
 	if err := testDB.DeleteRPMMetadata(ctx(), "r-rpm-fp", "a.rpm"); err != nil {
 		t.Fatal(err)
 	}
 	afterDelete := fp()
-	if one[0] != 1 || two[0] != 2 || afterDelete[0] != 1 || afterDelete == one || afterDelete == two {
+	if one != [2]int64{1, 1} || two != [2]int64{2, 2} || afterDelete != [2]int64{1, 3} {
 		t.Fatalf("fingerprints did not track changes: %v %v %v", one, two, afterDelete)
 	}
 }

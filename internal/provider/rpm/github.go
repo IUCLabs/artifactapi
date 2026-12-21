@@ -89,10 +89,10 @@ type GitHubProvider struct {
 	lastScan map[string]time.Time
 }
 
-// rpmFingerprinter is a cheap change detector over a remote's metadata rows.
-// Rows are insert-or-delete only, so (count, max id) changes whenever they do.
+// rpmFingerprinter reads a remote's metadata row count and a generation that
+// moves with every committed row insert or delete.
 type rpmFingerprinter interface {
-	RPMMetadataFingerprint(ctx context.Context, repoName string) (count, maxID int64, err error)
+	RPMMetadataFingerprint(ctx context.Context, repoName string) (count, generation int64, err error)
 }
 
 func newGitHubProvider() *GitHubProvider {

@@ -25,7 +25,7 @@ import (
 type localStore struct {
 	mu       sync.Mutex
 	locals   []string
-	nextID   int64
+	gen      map[string]int64
 	rows     map[string]map[string]localRow
 	sets     map[string]*localSet
 	lists    int
@@ -35,7 +35,6 @@ type localStore struct {
 }
 
 type localRow struct {
-	id   int64
 	meta provider.RPMMetadata
 }
 
@@ -48,7 +47,7 @@ type localSet struct {
 }
 
 func newLocalStore(locals ...string) *localStore {
-	return &localStore{locals: locals, rows: map[string]map[string]localRow{}, sets: map[string]*localSet{}}
+	return &localStore{locals: locals, gen: map[string]int64{}, rows: map[string]map[string]localRow{}, sets: map[string]*localSet{}}
 }
 
 func (s *localStore) ListLocalRPMRepos(context.Context) ([]string, error) {
@@ -66,8 +65,8 @@ func (s *localStore) InsertRPMMetadata(_ context.Context, m *provider.RPMMetadat
 	if _, ok := s.rows[m.RepoName][m.FilePath]; ok {
 		return nil
 	}
-	s.nextID++
-	s.rows[m.RepoName][m.FilePath] = localRow{id: s.nextID, meta: *m}
+	s.gen[m.RepoName]++
+	s.rows[m.RepoName][m.FilePath] = localRow{meta: *m}
 	return nil
 }
 
@@ -76,7 +75,10 @@ func (s *localStore) InsertDebMetadata(context.Context, *provider.DebMetadata) e
 func (s *localStore) DeleteRPMMetadata(_ context.Context, repo, path string) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	delete(s.rows[repo], path)
+	if _, ok := s.rows[repo][path]; ok {
+		s.gen[repo]++
+		delete(s.rows[repo], path)
+	}
 	return nil
 }
 
@@ -107,11 +109,7 @@ func (s *localStore) ListFilesByPrefix(context.Context, string, string) ([]provi
 func (s *localStore) ListPackages(context.Context, string) ([]string, error) { return nil, nil }
 
 func (s *localStore) fingerprintLocked(repo string) (int64, int64) {
-	var maxID int64
-	for _, r := range s.rows[repo] {
-		maxID = max(maxID, r.id)
-	}
-	return int64(len(s.rows[repo])), maxID
+	return int64(len(s.rows[repo])), s.gen[repo]
 }
 
 func (s *localStore) RPMMetadataFingerprint(_ context.Context, repo string) (int64, int64, error) {
@@ -148,8 +146,7 @@ func (s *localStore) ClaimRPMRepodataBuild(_ context.Context, repo, owner string
 	if set.owner != "" && time.Now().Before(set.exp) || time.Now().Before(set.retryAt) {
 		return false, nil
 	}
-	c, m := s.fingerprintLocked(repo)
-	if set.pub != nil && set.pub.Count == c && set.pub.MaxID == m {
+	if _, g := s.fingerprintLocked(repo); set.pub != nil && set.pub.Generation == g {
 		return false, nil
 	}
 	set.owner, set.exp = owner, time.Now().Add(lease)
@@ -197,7 +194,7 @@ func (s *localStore) InvalidateRPMRepodata(_ context.Context, repo, hash string)
 	if set == nil || set.pub == nil || !slices.Contains([]string{set.pub.Repomd, set.pub.Primary, set.pub.Filelists, set.pub.Other}, hash) {
 		return false, nil
 	}
-	set.pub.Count, set.pub.MaxID = -1, -1
+	set.pub.Generation = -1
 	return true, nil
 }
 

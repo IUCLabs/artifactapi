@@ -20,15 +20,15 @@ const localRPMRemote = `(r.repo_type = '` + string(models.RepoTypeLocal) + `' AN
 const sharedRepodataRemote = `(r.cache_repodata OR ` + localRPMRemote + `)`
 
 // RPMRepodata returns the shared repodata built for a repo, or nil
-// when none has been built yet. Count and MaxID are -1 once invalidated.
+// when none has been built yet. Generation is -1 once invalidated.
 func (db *DB) RPMRepodata(ctx context.Context, remoteName string) (*provider.RPMRepodataIndex, error) {
 	var idx provider.RPMRepodataIndex
 	err := db.Pool.QueryRow(ctx, `
-		SELECT COALESCE(fp_count, -1), COALESCE(fp_max_id, -1), repomd_hash, primary_hash, filelists_hash, other_hash,
+		SELECT COALESCE(fp_generation, -1), repomd_hash, primary_hash, filelists_hash, other_hash,
 		       COALESCE(prev_primary_hash, ''), COALESCE(prev_filelists_hash, ''), COALESCE(prev_other_hash, '')
 		  FROM rpm_repodata
 		 WHERE remote_name = $1 AND repomd_hash IS NOT NULL
-	`, remoteName).Scan(&idx.Count, &idx.MaxID, &idx.Repomd, &idx.Primary, &idx.Filelists, &idx.Other,
+	`, remoteName).Scan(&idx.Generation, &idx.Repomd, &idx.Primary, &idx.Filelists, &idx.Other,
 		&idx.PrevPrimary, &idx.PrevFilelists, &idx.PrevOther)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -40,7 +40,7 @@ func (db *DB) RPMRepodata(ctx context.Context, remoteName string) (*provider.RPM
 }
 
 // ClaimRPMRepodataBuild claims the per-repo build lease. It succeeds only for a
-// shared-repodata repo whose stored fingerprint differs from rpm_metadata's
+// shared-repodata repo whose stored generation differs from rpm_metadata's
 // current one, whose lease is free or expired and whose failure backoff has
 // passed, so every replica can poll it cheaply and at most one builds. A
 // github_rpm remote is not built until its first scan has stored rows, so
@@ -50,7 +50,11 @@ func (db *DB) RPMRepodata(ctx context.Context, remoteName string) (*provider.RPM
 // re-reads cache_repodata instead of re-inserting the row that UpdateRemote
 // just dropped.
 func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner string, lease time.Duration) (bool, error) {
-	row := db.Pool.QueryRow(ctx, `
+	return claimRPMRepodataBuild(ctx, db.Pool, remoteName, owner, lease)
+}
+
+func claimRPMRepodataBuild(ctx context.Context, q querier, remoteName, owner string, lease time.Duration) (bool, error) {
+	row := q.QueryRow(ctx, `
 		INSERT INTO rpm_repodata AS g (remote_name, build_lease_owner, build_lease_expires)
 		SELECT r.name, $2, now() + make_interval(secs => $3)
 		  FROM remotes r
@@ -68,8 +72,7 @@ func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner strin
 			       OR EXISTS (SELECT 1 FROM rpm_metadata m WHERE m.repo_name = $1)
 			       OR EXISTS (SELECT 1 FROM remotes r WHERE r.name = $1 AND `+localRPMRemote+`))
 			  AND NOT EXISTS (
-			      SELECT 1 FROM (SELECT count(*) AS c, coalesce(max(m.id), 0) AS id FROM rpm_metadata m WHERE m.repo_name = $1) f
-			       WHERE f.c = g.fp_count AND f.id = g.fp_max_id)
+			      SELECT 1 WHERE coalesce((SELECT n.generation FROM rpm_metadata_generation n WHERE n.repo_name = $1), 0) = g.fp_generation)
 		RETURNING 1
 	`, remoteName, owner, lease.Seconds())
 	var one int
@@ -100,16 +103,16 @@ func (db *DB) ListLocalRPMRepos(ctx context.Context) ([]string, error) {
 func (db *DB) PublishRPMRepodata(ctx context.Context, remoteName, owner string, idx provider.RPMRepodataIndex) (bool, error) {
 	tag, err := db.Pool.Exec(ctx, `
 		UPDATE rpm_repodata
-		   SET fp_count = $3, fp_max_id = $4,
-		       prev_primary_hash   = CASE WHEN primary_hash   IS DISTINCT FROM $6 THEN primary_hash   ELSE prev_primary_hash   END,
-		       prev_filelists_hash = CASE WHEN filelists_hash IS DISTINCT FROM $7 THEN filelists_hash ELSE prev_filelists_hash END,
-		       prev_other_hash     = CASE WHEN other_hash     IS DISTINCT FROM $8 THEN other_hash     ELSE prev_other_hash     END,
-		       repomd_hash = $5, primary_hash = $6, filelists_hash = $7, other_hash = $8,
+		   SET fp_generation = $3, fp_count = NULL, fp_max_id = NULL,
+		       prev_primary_hash   = CASE WHEN primary_hash   IS DISTINCT FROM $5 THEN primary_hash   ELSE prev_primary_hash   END,
+		       prev_filelists_hash = CASE WHEN filelists_hash IS DISTINCT FROM $6 THEN filelists_hash ELSE prev_filelists_hash END,
+		       prev_other_hash     = CASE WHEN other_hash     IS DISTINCT FROM $7 THEN other_hash     ELSE prev_other_hash     END,
+		       repomd_hash = $4, primary_hash = $5, filelists_hash = $6, other_hash = $7,
 		       built_at = now(), build_lease_owner = '', build_lease_expires = NULL,
 		       build_failures = 0, build_retry_at = NULL
 		 WHERE remote_name = $1 AND build_lease_owner = $2
 		   AND EXISTS (SELECT 1 FROM remotes r WHERE r.name = $1 AND `+sharedRepodataRemote+`)
-	`, remoteName, owner, idx.Count, idx.MaxID, idx.Repomd, idx.Primary, idx.Filelists, idx.Other)
+	`, remoteName, owner, idx.Generation, idx.Repomd, idx.Primary, idx.Filelists, idx.Other)
 	if err != nil {
 		return false, err
 	}
@@ -146,7 +149,7 @@ func (db *DB) AbandonRPMRepodataBuild(ctx context.Context, remoteName, owner str
 // the set was invalidated.
 func (db *DB) InvalidateRPMRepodata(ctx context.Context, remoteName, hash string) (bool, error) {
 	tag, err := db.Pool.Exec(ctx, `
-		UPDATE rpm_repodata SET fp_count = NULL, fp_max_id = NULL
+		UPDATE rpm_repodata SET fp_generation = NULL
 		 WHERE remote_name = $1 AND $2 IN (repomd_hash, primary_hash, filelists_hash, other_hash)
 	`, remoteName, hash)
 	if err != nil {

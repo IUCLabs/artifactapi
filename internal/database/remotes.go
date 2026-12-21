@@ -172,6 +172,10 @@ func (db *DB) DeleteRemote(ctx context.Context, name string) error {
 				return err
 			}
 		}
+		// After the rpm_metadata delete, whose trigger would otherwise recreate the row.
+		if _, err := tx.Exec(ctx, `DELETE FROM rpm_metadata_generation WHERE repo_name = $1`, name); err != nil {
+			return err
+		}
 		_, err := tx.Exec(ctx, `DELETE FROM remotes WHERE name = $1`, name)
 		return err
 	})

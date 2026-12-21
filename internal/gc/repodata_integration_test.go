@@ -50,11 +50,11 @@ func sweepKeepsPublishedRepodata(t *testing.T, remote models.Remote) {
 		if ok, err := testDB.ClaimRPMRepodataBuild(ctx, name, "builder", time.Minute); err != nil || !ok {
 			t.Fatalf("claim %s: ok=%v err=%v", tag, ok, err)
 		}
-		count, maxID, err := testDB.RPMMetadataFingerprint(ctx, name)
+		_, gen, err := testDB.RPMMetadataFingerprint(ctx, name)
 		if err != nil {
 			t.Fatal(err)
 		}
-		idx := provider.RPMRepodataIndex{Count: count, MaxID: maxID}
+		idx := provider.RPMRepodataIndex{Generation: gen}
 		for _, f := range []*string{&idx.Repomd, &idx.Primary, &idx.Filelists, &idx.Other} {
 			if *f, err = blobs.Put(ctx, []byte(tag+"-"+name+"-"+time.Now().String()), "application/gzip"); err != nil {
 				t.Fatal(err)
@@ -165,11 +165,11 @@ func TestReapSkipsBlobRepublishedAfterListing(t *testing.T) {
 	if again, err := blobs.Put(ctx, data, "application/gzip"); err != nil || again != hash {
 		t.Fatalf("re-put = %q, %v", again, err)
 	}
-	count, maxID, err := testDB.RPMMetadataFingerprint(ctx, name)
+	_, gen, err := testDB.RPMMetadataFingerprint(ctx, name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	idx := provider.RPMRepodataIndex{Count: count, MaxID: maxID, Repomd: hash, Primary: hash, Filelists: hash, Other: hash}
+	idx := provider.RPMRepodataIndex{Generation: gen, Repomd: hash, Primary: hash, Filelists: hash, Other: hash}
 	if ok, err := testDB.PublishRPMRepodata(ctx, name, "builder", idx); err != nil || !ok {
 		t.Fatalf("publish: ok=%v err=%v", ok, err)
 	}

@@ -32,11 +32,11 @@ func insertRPMRow(t *testing.T, repo, name string) {
 	}
 }
 
-func repodataSet(t *testing.T, tag string, count, maxID int64) provider.RPMRepodataIndex {
+func repodataSet(t *testing.T, tag string, gen int64) provider.RPMRepodataIndex {
 	t.Helper()
 	return provider.RPMRepodataIndex{
-		Count: count, MaxID: maxID,
-		Repomd: seedBlob(t, tag+"-repomd"), Primary: seedBlob(t, tag+"-primary"),
+		Generation: gen,
+		Repomd:     seedBlob(t, tag+"-repomd"), Primary: seedBlob(t, tag+"-primary"),
 		Filelists: seedBlob(t, tag+"-filelists"), Other: seedBlob(t, tag+"-other"),
 	}
 }
@@ -65,13 +65,13 @@ func mustPublish(t *testing.T, name, owner string, set provider.RPMRepodataIndex
 	}
 }
 
-func fingerprint(t *testing.T, name string) (int64, int64) {
+func generation(t *testing.T, name string) int64 {
 	t.Helper()
-	c, m, err := testDB.RPMMetadataFingerprint(ctx(), name)
+	_, g, err := testDB.RPMMetadataFingerprint(ctx(), name)
 	if err != nil {
 		t.Fatal(err)
 	}
-	return c, m
+	return g
 }
 
 // buildBackoff returns the failure count and how far off the retry gate is.
@@ -115,8 +115,8 @@ func TestRPMRepodataBuildLease(t *testing.T) {
 		t.Fatal("a claim alone must not look published")
 	}
 
-	c, m := fingerprint(t, name)
-	set1 := repodataSet(t, name+"-1", c, m)
+	g := generation(t, name)
+	set1 := repodataSet(t, name+"-1", g)
 	if ok, err := testDB.PublishRPMRepodata(ctx(), name, "b", set1); err != nil || ok {
 		t.Fatalf("non-owner publish: ok=%v err=%v", ok, err)
 	}
@@ -150,11 +150,11 @@ func TestRPMRepodataBuildLease(t *testing.T) {
 
 	mustClaimBuild(t, name, "dead", -time.Second, true)
 	mustClaimBuild(t, name, "c", lease, true)
-	c, m = fingerprint(t, name)
-	if ok, _ := testDB.PublishRPMRepodata(ctx(), name, "dead", repodataSet(t, name+"-dead", c, m)); ok {
+	g = generation(t, name)
+	if ok, _ := testDB.PublishRPMRepodata(ctx(), name, "dead", repodataSet(t, name+"-dead", g)); ok {
 		t.Fatal("an expired owner published over its successor")
 	}
-	set2 := repodataSet(t, name+"-2", c, m)
+	set2 := repodataSet(t, name+"-2", g)
 	mustPublish(t, name, "c", set2)
 	if cur, _ := testDB.RPMRepodata(ctx(), name); cur == nil || *cur != withPrev(set2, set1) {
 		t.Fatalf("published = %+v, want set2 with set1 as previous", cur)
@@ -172,7 +172,7 @@ func TestRPMRepodataBuildLease(t *testing.T) {
 		t.Fatalf("invalidate by a current hash: ok=%v err=%v", ok, err)
 	}
 	cur, _ := testDB.RPMRepodata(ctx(), name)
-	if cur == nil || cur.Count != -1 || cur.Repomd != set2.Repomd {
+	if cur == nil || cur.Generation != -1 || cur.Repomd != set2.Repomd {
 		t.Fatalf("invalidated set = %+v, want served with count -1", cur)
 	}
 	mustClaimBuild(t, name, "d", lease, true)
@@ -183,9 +183,9 @@ func TestRPMRepodataBuildLease(t *testing.T) {
 
 	insertRPMRow(t, name, "pkg3")
 	mustClaimBuild(t, name, "d", lease, true)
-	c, m = fingerprint(t, name)
+	g = generation(t, name)
 	set3 := set2
-	set3.Count, set3.MaxID = c, m
+	set3.Generation = g
 	set3.Repomd, set3.Primary = seedBlob(t, name+"-3-repomd"), seedBlob(t, name+"-3-primary")
 	mustPublish(t, name, "d", set3)
 	want := set3
@@ -241,7 +241,7 @@ func TestFindOrphanedBlobsKeepsLiveRepodata(t *testing.T) {
 		t.Helper()
 		insertRPMRow(t, name, row)
 		mustClaimBuild(t, name, "a", time.Minute, true)
-		set := repodataSet(t, name+"-"+row, n, 0)
+		set := repodataSet(t, name+"-"+row, n)
 		mustPublish(t, name, "a", set)
 		return set
 	}
@@ -286,7 +286,7 @@ func TestFindOrphanedBlobsKeepsLiveRepodata(t *testing.T) {
 		t.Fatalf("re-enabled remote still names the reapable set: %+v", cur)
 	}
 	mustClaimBuild(t, name, "a", time.Minute, true)
-	set4 := repodataSet(t, name+"-4", 0, 0)
+	set4 := repodataSet(t, name+"-4", 0)
 	mustPublish(t, name, "a", set4)
 
 	if err := testDB.DeleteRemote(ctx(), name); err != nil {
@@ -359,8 +359,8 @@ func TestRPMRepodataLocalClaim(t *testing.T) {
 
 	mustClaimBuild(t, name, "a", lease, true)
 	mustClaimBuild(t, name, "b", lease, false)
-	c, m := fingerprint(t, name)
-	empty := repodataSet(t, name+"-empty", c, m)
+	g := generation(t, name)
+	empty := repodataSet(t, name+"-empty", g)
 	mustPublish(t, name, "a", empty)
 	if cur, _ := testDB.RPMRepodata(ctx(), name); cur == nil || *cur != empty {
 		t.Fatalf("empty local set = %+v, want %+v", cur, empty)
@@ -369,16 +369,16 @@ func TestRPMRepodataLocalClaim(t *testing.T) {
 
 	insertRPMRow(t, name, "pkg1")
 	mustClaimBuild(t, name, "b", lease, true)
-	c, m = fingerprint(t, name)
-	set1 := repodataSet(t, name+"-1", c, m)
+	g = generation(t, name)
+	set1 := repodataSet(t, name+"-1", g)
 	mustPublish(t, name, "b", set1)
 
 	if err := testDB.DeleteRPMMetadata(ctx(), name, "pkg1.rpm"); err != nil {
 		t.Fatal(err)
 	}
 	mustClaimBuild(t, name, "c", lease, true)
-	c, m = fingerprint(t, name)
-	mustPublish(t, name, "c", repodataSet(t, name+"-2", c, m))
+	g = generation(t, name)
+	mustPublish(t, name, "c", repodataSet(t, name+"-2", g))
 
 	r.Description = "renamed"
 	if err := testDB.UpdateRemote(ctx(), r); err != nil {
@@ -442,12 +442,12 @@ func TestFindOrphanedBlobsKeepsLocalRepodata(t *testing.T) {
 	}
 
 	mustClaimBuild(t, name, "a", time.Minute, true)
-	set1 := repodataSet(t, name+"-1", 0, 0)
+	set1 := repodataSet(t, name+"-1", 0)
 	mustPublish(t, name, "a", set1)
 	insertRPMRow(t, name, "pkg1")
 	mustClaimBuild(t, name, "a", time.Minute, true)
-	c, m := fingerprint(t, name)
-	set2 := repodataSet(t, name+"-2", c, m)
+	g := generation(t, name)
+	set2 := repodataSet(t, name+"-2", g)
 	mustPublish(t, name, "a", set2)
 
 	if n := orphaned(set2.Repomd, set2.Primary, set2.Filelists, set2.Other); n != 0 {
@@ -519,8 +519,8 @@ func TestRPMRepodataClaimRacesCacheRepodataOff(t *testing.T) {
 	if got.err != nil {
 		t.Fatal(got.err)
 	}
-	c, m := fingerprint(t, name)
-	published, err := testDB.PublishRPMRepodata(ctx(), name, "a", repodataSet(t, name+"-1", c, m))
+	g := generation(t, name)
+	published, err := testDB.PublishRPMRepodata(ctx(), name, "a", repodataSet(t, name+"-1", g))
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -543,8 +543,8 @@ func TestRPMRepodataPublishRequiresCacheRepodata(t *testing.T) {
 	if _, err := testDB.Pool.Exec(ctx(), `UPDATE remotes SET cache_repodata = false WHERE name = $1`, name); err != nil {
 		t.Fatal(err)
 	}
-	c, m := fingerprint(t, name)
-	if ok, err := testDB.PublishRPMRepodata(ctx(), name, "a", repodataSet(t, name+"-1", c, m)); err != nil || ok {
+	g := generation(t, name)
+	if ok, err := testDB.PublishRPMRepodata(ctx(), name, "a", repodataSet(t, name+"-1", g)); err != nil || ok {
 		t.Fatalf("publish with cache_repodata off: ok=%v err=%v", ok, err)
 	}
 }
@@ -557,8 +557,8 @@ func TestUpdateRemoteCacheRepodataOnDropsRow(t *testing.T) {
 	r := seedCachedRPMRemote(t, name)
 	insertRPMRow(t, name, "pkg1")
 	mustClaimBuild(t, name, "a", time.Minute, true)
-	c, m := fingerprint(t, name)
-	mustPublish(t, name, "a", repodataSet(t, name+"-1", c, m))
+	g := generation(t, name)
+	mustPublish(t, name, "a", repodataSet(t, name+"-1", g))
 	if _, err := testDB.Pool.Exec(ctx(), `UPDATE remotes SET cache_repodata = false WHERE name = $1`, name); err != nil {
 		t.Fatal(err)
 	}
@@ -569,4 +569,97 @@ func TestUpdateRemoteCacheRepodataOnDropsRow(t *testing.T) {
 		t.Fatalf("turning cache_repodata on kept a stale set: %+v", cur)
 	}
 	mustClaimBuild(t, name, "a", time.Minute, true)
+}
+
+// Issue #58: upload a reserves a lower id than b but commits after a build saw
+// only b, then a delete restores the old (count, max id). The generation still
+// moves, so the stale set is rebuilt.
+func TestRPMRepodataLocalClaimAfterOutOfOrderCommit(t *testing.T) {
+	requireDB(t)
+	name := "rd-ooo-" + time.Now().Format("150405.000000")
+	seedLocalRemote(t, name, models.PackageRPM)
+	const lease = time.Minute
+	oldFingerprint := func() [2]int64 {
+		t.Helper()
+		var fp [2]int64
+		if err := testDB.Pool.QueryRow(ctx(), `SELECT count(*), coalesce(max(id), 0) FROM rpm_metadata WHERE repo_name = $1`, name).Scan(&fp[0], &fp[1]); err != nil {
+			t.Fatal(err)
+		}
+		return fp
+	}
+
+	insertRPMRow(t, name, "x")
+	mustClaimBuild(t, name, "a", lease, true)
+	mustPublish(t, name, "a", repodataSet(t, name+"-1", generation(t, name)))
+
+	var reserved int64
+	if err := testDB.Pool.QueryRow(ctx(), `SELECT nextval('rpm_metadata_id_seq')`).Scan(&reserved); err != nil {
+		t.Fatal(err)
+	}
+	insertRPMRow(t, name, "b")
+	tx, err := testDB.Pool.Begin(ctx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx()) }()
+	if _, err := tx.Exec(ctx(), `
+		INSERT INTO rpm_metadata (id, repo_name, file_path, content_hash, name, version, release, arch)
+		VALUES ($1, $2, 'a.rpm', 'sha256:a', 'a', '1', '1', 'noarch')`, reserved, name); err != nil {
+		t.Fatal(err)
+	}
+
+	mustClaimBuild(t, name, "a", lease, true)
+	mustPublish(t, name, "a", repodataSet(t, name+"-2", generation(t, name)))
+	built := oldFingerprint()
+
+	if err := tx.Commit(ctx()); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.DeleteRPMMetadata(ctx(), name, "x.rpm"); err != nil {
+		t.Fatal(err)
+	}
+	if got := oldFingerprint(); got != built {
+		t.Fatalf("scenario no longer reproduces #58: (count, max id) %v != built %v", got, built)
+	}
+	mustClaimBuild(t, name, "a", lease, true)
+}
+
+// Sets built before migration 0021 have no generation and must rebuild once.
+func TestRPMRepodataClaimRebuildsSetWithoutGeneration(t *testing.T) {
+	requireDB(t)
+	name := "rd-nogen-" + time.Now().Format("150405.000000")
+	seedLocalRemote(t, name, models.PackageRPM)
+	insertRPMRow(t, name, "pkg1")
+	mustClaimBuild(t, name, "a", time.Minute, true)
+	mustPublish(t, name, "a", repodataSet(t, name+"-1", generation(t, name)))
+	mustClaimBuild(t, name, "a", time.Minute, false)
+
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE rpm_repodata SET fp_generation = NULL WHERE remote_name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimBuild(t, name, "a", time.Minute, true)
+}
+
+// A github_rpm remote's sync rebuilds only on a real insert or delete.
+func TestRPMRepodataGitHubClaimTracksGeneration(t *testing.T) {
+	requireDB(t)
+	name := "rd-ghgen-" + time.Now().Format("150405.000000")
+	seedCachedRPMRemote(t, name)
+	const lease = time.Minute
+
+	mustClaimBuild(t, name, "a", lease, false)
+	insertRPMRow(t, name, "pkg1")
+	mustClaimBuild(t, name, "a", lease, true)
+	mustPublish(t, name, "a", repodataSet(t, name+"-1", generation(t, name)))
+
+	insertRPMRow(t, name, "pkg1")
+	if err := testDB.DeleteRPMMetadata(ctx(), name, "missing.rpm"); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimBuild(t, name, "a", lease, false)
+
+	if err := testDB.DeleteRPMMetadata(ctx(), name, "pkg1.rpm"); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimBuild(t, name, "a", lease, true)
 }

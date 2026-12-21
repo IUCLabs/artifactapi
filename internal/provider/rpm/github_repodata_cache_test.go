@@ -76,6 +76,19 @@ func (s *sharedStore) InsertRPMMetadata(ctx context.Context, m *provider.RPMMeta
 	return nil
 }
 
+func (s *sharedStore) DeleteRPMMetadata(ctx context.Context, repo, path string) error {
+	s.fakeStore.mu.Lock()
+	_, exists := s.rows[path]
+	s.fakeStore.mu.Unlock()
+	if err := s.fakeStore.DeleteRPMMetadata(ctx, repo, path); err != nil || !exists {
+		return err
+	}
+	s.imu.Lock()
+	s.seq++
+	s.imu.Unlock()
+	return nil
+}
+
 func (s *sharedStore) ListRPMMetadataEntries(ctx context.Context, name string) ([]provider.RPMMetadata, error) {
 	s.imu.Lock()
 	s.lists++
@@ -125,7 +138,7 @@ func (s *sharedStore) ClaimRPMRepodataBuild(_ context.Context, _, owner string, 
 	if s.published == nil && c == 0 {
 		return false, nil
 	}
-	if s.published != nil && s.published.Count == c && s.published.MaxID == m {
+	if s.published != nil && s.published.Generation == m {
 		return false, nil
 	}
 	s.leaseOwner, s.leaseExp = owner, time.Now().Add(lease)
@@ -189,7 +202,7 @@ func (s *sharedStore) InvalidateRPMRepodata(_ context.Context, _, hash string) (
 	if cur == nil || !slices.Contains([]string{cur.Repomd, cur.Primary, cur.Filelists, cur.Other}, hash) {
 		return false, nil
 	}
-	cur.Count, cur.MaxID = -1, -1
+	cur.Generation = -1
 	return true, nil
 }
 
@@ -732,7 +745,7 @@ func TestSharedRepodataMissingSupersededBlobKeepsCurrent(t *testing.T) {
 	if rec := serveReq(t, r.p, remote, store, oldHrefs["primary"]); rec.Code != http.StatusNotFound || rec.Header().Get("Retry-After") != "" {
 		t.Fatalf("missing previous blob code %d Retry-After %q, want 404 without Retry-After", rec.Code, rec.Header().Get("Retry-After"))
 	}
-	if cur, _ := store.RPMRepodata(ctx, remote.Name); cur.Count == -1 {
+	if cur, _ := store.RPMRepodata(ctx, remote.Name); cur.Generation == -1 {
 		t.Fatal("a missing blob of the previous set invalidated the current set")
 	}
 }
@@ -747,7 +760,7 @@ func TestSharedRepodataMissingBlobInvalidatesAndRebuilds(t *testing.T) {
 	if rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing blob code %d, want 503", rec.Code)
 	}
-	if cur, _ := store.RPMRepodata(context.Background(), remote.Name); cur.Count != -1 {
+	if cur, _ := store.RPMRepodata(context.Background(), remote.Name); cur.Generation != -1 {
 		t.Fatal("missing blob did not invalidate the published fingerprint")
 	}
 

@@ -290,18 +290,18 @@ func (c *repodataCache) refresh(ctx context.Context, idx RepodataIndex, rows pro
 }
 
 func (c *repodataCache) build(ctx context.Context, idx RepodataIndex, rows provider.RPMMetadataReader, name string) (bool, error) {
-	count, maxID, err := idx.RPMMetadataFingerprint(ctx, name)
+	_, gen, err := idx.RPMMetadataFingerprint(ctx, name)
 	if err != nil {
 		return false, err
 	}
-	// Rows read after the fingerprint can only be newer than it, so the worst
-	// case is one extra rebuild.
+	// Generation and rows commit together, so rows read after it are at least
+	// as new; the worst case is one extra rebuild.
 	metas, err := rows.ListRPMMetadataEntries(ctx, name)
 	if err != nil {
 		return false, err
 	}
 	rd := buildRepodata(metas)
-	rec := provider.RPMRepodataIndex{Count: count, MaxID: maxID}
+	rec := provider.RPMRepodataIndex{Generation: gen}
 	for _, f := range []struct {
 		dst  *string
 		data []byte

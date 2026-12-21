@@ -109,7 +109,10 @@ func newSyncer(store SyncStore, prov *GitHubProvider, cfg SyncConfig) *Syncer {
 	prov.limiter = lim
 	prov.syncer = s
 	prov.evictor = cfg.Evictor
-	prov.blobs = cfg.Repodata
+	prov.repodata = nil
+	if cfg.Repodata != nil {
+		prov.repodata = newRepodataCache(cfg.Repodata, s.owner)
+	}
 	return s
 }
 
@@ -286,6 +289,23 @@ func (s *Syncer) scan(ctx context.Context, job syncJob) {
 	if scanErr == nil && changed {
 		slog.Info("github_rpm syncer: refreshed", "remote", job.remote.Name, "prime", job.prime)
 	}
+}
+
+// repodataUnpublished reports whether a cache_repodata remote has no published
+// set yet.
+func (s *Syncer) repodataUnpublished(ctx context.Context, remote models.Remote) bool {
+	idx, ok := s.store.(RepodataIndex)
+	return ok && s.prov.repodata != nil && s.prov.repodata.unpublished(ctx, idx, remote.Name)
+}
+
+// refreshRepodata rebuilds a cache_repodata remote's shared repodata if any
+// replica's scan has changed its rows since the last build.
+func (s *Syncer) refreshRepodata(ctx context.Context, remote models.Remote) {
+	idx, ok := s.store.(RepodataIndex)
+	if !ok || s.prov.repodata == nil {
+		return
+	}
+	s.prov.repodata.refresh(ctx, idx, s.store, remote.Name)
 }
 
 // leaseOwner is a per-replica identity for the lease: hostname plus a random

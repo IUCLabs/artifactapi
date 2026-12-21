@@ -12,18 +12,29 @@ import (
 )
 
 // TestSweepKeepsPublishedRepodata drives shared repodata through real S3 and
-// Postgres: the published set and the data files of the set it replaced survive
-// a sweep past the grace period, and older sets are reaped.
+// Postgres, for a cache_repodata github_rpm remote and for a local rpm repo:
+// the published set and the data files of the set it replaced survive a sweep
+// past the grace period, and older sets are reaped.
 func TestSweepKeepsPublishedRepodata(t *testing.T) {
 	if testDB == nil {
 		t.Skip("Docker unavailable")
 	}
+	for kind, remote := range map[string]models.Remote{
+		"github_rpm": {
+			PackageType: models.PackageGitHubRPM, RepoType: models.RepoTypeRemote,
+			BaseURL: "https://api.github.com/repos/acme/tools", ReleasesRemote: "github", MutableTTL: 3600, CacheRepodata: true,
+		},
+		"local rpm": {PackageType: models.PackageRPM, RepoType: models.RepoTypeLocal},
+	} {
+		t.Run(kind, func(t *testing.T) { sweepKeepsPublishedRepodata(t, remote) })
+	}
+}
+
+func sweepKeepsPublishedRepodata(t *testing.T, remote models.Remote) {
 	ctx := context.Background()
 	name := "gc-repodata-" + time.Now().Format("150405.000000")
-	if err := testDB.CreateRemote(ctx, &models.Remote{
-		Name: name, PackageType: models.PackageGitHubRPM, RepoType: models.RepoTypeRemote,
-		BaseURL: "https://api.github.com/repos/acme/tools", ReleasesRemote: "github", MutableTTL: 3600, CacheRepodata: true,
-	}); err != nil {
+	remote.Name = name
+	if err := testDB.CreateRemote(ctx, &remote); err != nil {
 		t.Fatal(err)
 	}
 	blobs := rpm.NewS3RepodataBlobs(testStore, testDB)

@@ -160,7 +160,7 @@ func (db *DB) InsertAccessLogBatch(ctx context.Context, entries []AccessLogEntry
 }
 
 // orphanedBlob matches a blob row b created before $1 and referenced by no
-// artifact, local file or cache_repodata remote's current or previous repodata.
+// artifact, local file or shared-repodata repo's current or previous repodata.
 const orphanedBlob = `
 	b.created_at < $1
 	AND b.content_hash NOT IN (
@@ -168,15 +168,15 @@ const orphanedBlob = `
 		UNION
 		SELECT content_hash FROM local_files
 		UNION
-		SELECT h FROM github_rpm_repodata g
-		  JOIN remotes r ON r.name = g.remote_name AND r.cache_repodata,
+		SELECT h FROM rpm_repodata g
+		  JOIN remotes r ON r.name = g.remote_name AND ` + sharedRepodataRemote + `,
 		       unnest(ARRAY[g.repomd_hash, g.primary_hash, g.filelists_hash, g.other_hash,
 		                    g.prev_primary_hash, g.prev_filelists_hash, g.prev_other_hash]) AS h
 		 WHERE h IS NOT NULL
 	)`
 
 // FindOrphanedBlobs returns blobs no longer referenced by any artifact, local
-// file or cache_repodata remote's current or previous repodata, restricted to
+// file or shared-repodata repo's current or previous repodata, restricted to
 // those created before now()-minAge. The age cutoff is a grace period that
 // avoids a TOCTOU race with in-flight dedup uploads, which insert the blob row
 // before the referencing row.

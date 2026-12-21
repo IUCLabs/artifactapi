@@ -124,3 +124,4 @@ Repodata is regenerated from the metadata rows on every request by default. Set
   `404`.
 - Switching `cache_repodata` off drops the stored set, so gc reaps its files,
   and switching it back on drops any leftover set and builds a fresh one.
+- [Local rpm repos](local.md#repodata) use the same store, always on.

@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"compress/gzip"
 	"context"
+	"errors"
 	"io"
 	"net/http"
 	"net/http/httptest"
@@ -121,8 +122,8 @@ func TestRPMAfterUploadErrors(t *testing.T) {
 }
 
 func TestRPMServeRepodata(t *testing.T) {
-	p := &Provider{}
-	reader := fakeRPMReader{metas: []provider.RPMMetadata{{
+	meta := provider.RPMMetadata{
+		RepoName: localRepo, FilePath: "Packages/e2e-testpkg-1.0-1.noarch.rpm",
 		Name: "e2e-testpkg", Version: "1.0", Release: "1", Arch: "noarch",
 		Summary:     "test & <special>",
 		ContentHash: "sha256:abc",
@@ -130,38 +131,67 @@ func TestRPMServeRepodata(t *testing.T) {
 		Provides:    []provider.RPMDep{{Name: "e2e-testpkg"}},
 		Files:       []provider.RPMFile{{Path: "/usr/share/e2e/README", Type: "file"}},
 		Changelogs:  []provider.RPMChangelog{{Author: "e2e", Date: 1, Text: "init"}},
-	}}}
+	}
+	shared := func() (*Provider, provider.FileStore) {
+		store := newLocalStore(localRepo)
+		if err := store.InsertRPMMetadata(context.Background(), &meta); err != nil {
+			t.Fatal(err)
+		}
+		b, p := localPod(store, newMemBlobs())
+		b.sweep(context.Background())
+		return p, store
+	}
+	for name, setup := range map[string]func() (*Provider, provider.FileStore){
+		"per request": func() (*Provider, provider.FileStore) {
+			return &Provider{}, fakeRPMReader{metas: []provider.RPMMetadata{meta}}
+		},
+		"shared cache": shared,
+	} {
+		t.Run(name, func(t *testing.T) {
+			p, files := setup()
+			serve := func(path string) *httptest.ResponseRecorder {
+				w := httptest.NewRecorder()
+				r := httptest.NewRequest(http.MethodGet, "/"+path, nil)
+				if !p.ServeLocalIndex(w, r, files, localRepo, path) {
+					t.Fatalf("ServeLocalIndex returned false for %q", path)
+				}
+				return w
+			}
 
-	serve := func(path string) *httptest.ResponseRecorder {
-		w := httptest.NewRecorder()
-		r := httptest.NewRequest(http.MethodGet, "/"+path, nil)
-		if !p.ServeLocalIndex(w, r, reader, "myrepo", path) {
-			t.Fatalf("ServeLocalIndex returned false for %q", path)
-		}
-		return w
+			w := serve("repodata/repomd.xml")
+			if w.Code != 200 || !strings.Contains(w.Body.String(), "<repomd") {
+				t.Fatalf("repomd: code=%d body=%s", w.Code, w.Body.String())
+			}
+			for _, href := range repomdHrefs(t, w.Body.Bytes()) {
+				w := serve(href)
+				if w.Code != 200 {
+					t.Errorf("%s: code %d", href, w.Code)
+				}
+				if _, err := gzip.NewReader(bytes.NewReader(w.Body.Bytes())); err != nil {
+					t.Errorf("%s: not gzip: %v", href, err)
+				}
+			}
+			if w := serve("repodata/bogus"); w.Code != http.StatusNotFound {
+				t.Errorf("bogus repodata: code %d", w.Code)
+			}
+			w = httptest.NewRecorder()
+			r := httptest.NewRequest(http.MethodGet, "/Packages/x.rpm", nil)
+			if p.ServeLocalIndex(w, r, files, localRepo, "Packages/x.rpm") {
+				t.Error("expected ServeLocalIndex false for non-repodata path")
+			}
+		})
 	}
+}
 
-	if w := serve("repodata/repomd.xml"); w.Code != 200 || !strings.Contains(w.Body.String(), "<repomd") {
-		t.Errorf("repomd: code=%d body=%s", w.Code, w.Body.String())
-	}
-	for _, name := range []string{"repodata/h-primary.xml.gz", "repodata/h-filelists.xml.gz", "repodata/h-other.xml.gz"} {
-		w := serve(name)
-		if w.Code != 200 {
-			t.Errorf("%s: code %d", name, w.Code)
+func TestRPMServeSharedUnknownHash404s(t *testing.T) {
+	store := newLocalStore(localRepo)
+	b, p := localPod(store, newMemBlobs())
+	b.sweep(context.Background())
+	for _, kind := range []string{"primary", "filelists", "other"} {
+		path := "repodata/" + strings.Repeat("0", 64) + "-" + kind + ".xml.gz"
+		if rec := localServe(t, p, store, path); rec.Code != http.StatusNotFound {
+			t.Errorf("%s: code %d, want 404", path, rec.Code)
 		}
-		if _, err := gzip.NewReader(bytes.NewReader(w.Body.Bytes())); err != nil {
-			t.Errorf("%s: not gzip: %v", name, err)
-		}
-	}
-	// Unknown repodata file -> 404.
-	if w := serve("repodata/bogus"); w.Code != http.StatusNotFound {
-		t.Errorf("bogus repodata: code %d", w.Code)
-	}
-	// Non-repodata path -> not handled.
-	w := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/Packages/x.rpm", nil)
-	if p.ServeLocalIndex(w, r, reader, "myrepo", "Packages/x.rpm") {
-		t.Error("expected ServeLocalIndex false for non-repodata path")
 	}
 }
 
@@ -184,6 +214,14 @@ func TestRPMServeMetadataError(t *testing.T) {
 		if w.Code != 500 {
 			t.Errorf("%s with failing reader = %d, want 500", path, w.Code)
 		}
+	}
+
+	store := newLocalStore(localRepo)
+	store.readErr = errors.New("pq: password authentication failed for user secret")
+	_, shared := localPod(store, newMemBlobs())
+	rec := localServe(t, shared, store, "repodata/repomd.xml")
+	if rec.Code != http.StatusInternalServerError || strings.Contains(rec.Body.String(), "secret") {
+		t.Errorf("shared read error: code %d body %q, want a 500 that hides the DB error", rec.Code, rec.Body.String())
 	}
 }
 

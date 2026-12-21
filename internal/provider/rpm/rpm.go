@@ -13,6 +13,7 @@ import (
 	"net/http"
 	"regexp"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	rpmlib "github.com/cavaliergopher/rpm"
@@ -33,7 +34,11 @@ var mutableRe = []*regexp.Regexp{
 	regexp.MustCompile(`Packages\.gz$`),
 }
 
-type Provider struct{}
+type Provider struct {
+	// local serves local repos' repodata from the shared cache and builds it in
+	// the background. Without one, repodata is generated per request.
+	local atomic.Pointer[LocalRepodata]
+}
 
 func (p *Provider) Type() models.PackageType { return models.PackageRPM }
 
@@ -158,6 +163,7 @@ func (p *Provider) AfterUpload(ctx context.Context, repoName, storagePath, conte
 	}
 
 	slog.Info("rpm metadata: parsed", "repo", repoName, "name", meta.Name, "version", meta.Version, "arch", meta.Arch)
+	p.local.Load().Wake(repoName)
 }
 
 func (p *Provider) AfterDelete(ctx context.Context, repoName, storagePath string, db provider.MetadataDeleter) error {
@@ -166,6 +172,7 @@ func (p *Provider) AfterDelete(ctx context.Context, repoName, storagePath string
 		return err
 	}
 	slog.Info("rpm metadata: deleted", "repo", repoName, "path", storagePath)
+	p.local.Load().Wake(repoName)
 	return nil
 }
 
@@ -235,6 +242,10 @@ func rpmFiles(h *rpmlib.Header) []provider.RPMFile {
 func (p *Provider) ServeLocalIndex(w http.ResponseWriter, r *http.Request, files provider.FileStore, repoName, path string) bool {
 	if !strings.HasPrefix(path, "repodata/") {
 		return false
+	}
+	if local := p.local.Load(); local != nil {
+		local.serve(w, r, repoName, strings.TrimPrefix(path, "repodata/"))
+		return true
 	}
 
 	rpmReader, ok := files.(provider.RPMMetadataReader)

@@ -796,7 +796,7 @@ func TestRepodataWithoutSharedCacheMatchesAndReadsEveryTime(t *testing.T) {
 
 	for name, setup := range map[string]func(*replica, *models.Remote){
 		"cache_repodata off": func(_ *replica, rm *models.Remote) { rm.CacheRepodata = false },
-		"no blob store":      func(rp *replica, _ *models.Remote) { rp.p.blobs = nil },
+		"no blob store":      func(rp *replica, _ *models.Remote) { rp.p.repodata = nil },
 	} {
 		t.Run(name, func(t *testing.T) {
 			rp := newReplica(store, blobs)

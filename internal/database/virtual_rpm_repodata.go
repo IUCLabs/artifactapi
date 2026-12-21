@@ -11,6 +11,8 @@ import (
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
+var errEmptyRepodataFingerprint = errors.New("virtual rpm repodata: empty fingerprint")
+
 // rpmVirtual matches, as alias v of virtuals, a virtual that serves shared rpm repodata.
 const rpmVirtual = `(v.package_type = '` + string(models.PackageRPM) + `')`
 
@@ -72,8 +74,12 @@ func claimVirtualRPMRepodataBuild(ctx context.Context, q querier, virtualName, f
 // PublishVirtualRPMRepodata records a built set under idx.Fingerprint, moves
 // each data file it replaces to the previous set, clears any failure backoff
 // and frees the lease. It returns false when owner no longer holds the lease or
-// the virtual is no longer rpm. idx's Prev fields are ignored.
+// the virtual is no longer rpm. idx's Prev fields are ignored. An empty
+// fingerprint is an error: no claim could ever match it.
 func (db *DB) PublishVirtualRPMRepodata(ctx context.Context, virtualName, owner string, idx provider.RPMRepodataIndex) (bool, error) {
+	if idx.Fingerprint == "" {
+		return false, errEmptyRepodataFingerprint
+	}
 	tag, err := db.Pool.Exec(ctx, `
 		UPDATE virtual_rpm_repodata
 		   SET fingerprint = $3,

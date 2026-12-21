@@ -219,6 +219,88 @@ func TestVirtualRPMRepodataPublishRequiresRPM(t *testing.T) {
 	}
 }
 
+// TestVirtualRPMRepodataPublishRejectsEmptyFingerprint checks a set with no
+// fingerprint, which no claim could ever match again, is refused and the lease
+// kept.
+func TestVirtualRPMRepodataPublishRejectsEmptyFingerprint(t *testing.T) {
+	requireDB(t)
+	name := "vrd-nofp-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageRPM)
+	mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
+	if ok, err := testDB.PublishVirtualRPMRepodata(ctx(), name, "a", virtualSet(t, name+"-1", "")); err == nil || ok {
+		t.Fatalf("publish with an empty fingerprint: ok=%v err=%v, want an error", ok, err)
+	}
+	mustVirtualSet(t, name, nil)
+	mustPublishVirtual(t, name, "a", virtualSet(t, name+"-1", "fp1"))
+}
+
+// TestVirtualRPMRepodataClaimRacesTypeChange leaves rpm, or deletes the
+// virtual, in an open transaction shaped like UpdateVirtual or DeleteVirtual
+// while a claim runs concurrently: the claim must wait for the virtual's row
+// and then see it gone from rpm, leaving no row naming blobs gc reaps.
+func TestVirtualRPMRepodataClaimRacesTypeChange(t *testing.T) {
+	requireDB(t)
+	typeChange := []string{
+		`UPDATE virtuals SET package_type = 'helm' WHERE name = $1`,
+		`DELETE FROM virtual_rpm_repodata WHERE virtual_name = $1`,
+	}
+	for _, tc := range []struct {
+		name      string
+		published bool
+		stmts     []string
+	}{
+		{"unbuilt", false, typeChange},
+		{"published", true, typeChange},
+		{"deleted", true, []string{`DELETE FROM virtuals WHERE name = $1`}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			name := "vrd-race-" + tc.name + "-" + time.Now().Format("150405.000000")
+			seedVirtual(t, name, models.PackageRPM)
+			if tc.published {
+				mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
+				mustPublishVirtual(t, name, "a", virtualSet(t, name+"-1", "fp1"))
+			}
+
+			tx, err := testDB.Pool.Begin(ctx())
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer func() { _ = tx.Rollback(ctx()) }()
+			for _, q := range tc.stmts {
+				if _, err := tx.Exec(ctx(), q, name); err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			type result struct {
+				ok  bool
+				err error
+			}
+			done := make(chan result, 1)
+			go func() {
+				ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, "fp2", "b", time.Minute)
+				done <- result{ok, err}
+			}()
+			select {
+			case r := <-done:
+				t.Fatalf("claim returned %v, %v before the type change committed, want it to wait", r.ok, r.err)
+			case <-time.After(500 * time.Millisecond):
+			}
+			if err := tx.Commit(ctx()); err != nil {
+				t.Fatal(err)
+			}
+			got := <-done
+			if got.err != nil || got.ok {
+				t.Fatalf("claim = %v, err %v; want false once the virtual left rpm", got.ok, got.err)
+			}
+			var rows int
+			if err := testDB.Pool.QueryRow(ctx(), `SELECT count(*) FROM virtual_rpm_repodata WHERE virtual_name = $1`, name).Scan(&rows); err != nil || rows != 0 {
+				t.Fatalf("rows after the race = %d, err %v; want none", rows, err)
+			}
+		})
+	}
+}
+
 // TestFindOrphanedBlobsKeepsVirtualRepodata checks gc keeps a virtual's
 // current set and the data files of the one it replaced, reaps older ones, and
 // reaps all once the virtual is deleted, which cascades its row.
@@ -262,6 +344,21 @@ func TestFindOrphanedBlobsKeepsVirtualRepodata(t *testing.T) {
 	}
 	if got := orphaned(set3); !equal(got, none) {
 		t.Fatalf("live set orphaned: %v", got)
+	}
+
+	setType := func(pt models.PackageType) {
+		t.Helper()
+		if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtuals SET package_type = $2 WHERE name = $1`, name, pt); err != nil {
+			t.Fatal(err)
+		}
+	}
+	setType(models.PackageHelm)
+	if got := orphaned(set3); !equal(got, all) {
+		t.Fatalf("set of a non-rpm virtual not collectable: %v", got)
+	}
+	setType(models.PackageRPM)
+	if got := orphaned(set3); !equal(got, none) {
+		t.Fatalf("live set orphaned once rpm again: %v", got)
 	}
 
 	if err := testDB.DeleteVirtual(ctx(), name); err != nil {

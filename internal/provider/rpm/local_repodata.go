@@ -181,7 +181,7 @@ func (b *LocalRepodata) sweep(ctx context.Context) {
 }
 
 func (b *LocalRepodata) refresh(ctx context.Context, name string) {
-	b.cache.Refresh(ctx, b.store, name, metadataBuild(b.store, b.store))
+	b.cache.Refresh(ctx, metadataSets{b.store}, name, nil, metadataBuild(b.store, b.store))
 }
 
 // serve streams a repodata file of repo's published set, never building it.
@@ -189,7 +189,7 @@ func (b *LocalRepodata) serve(w http.ResponseWriter, r *http.Request, repo, tail
 	// Detached so a client disconnect never cancels the DB read into a 500.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultServeTimeout)
 	defer cancel()
-	b.cache.Serve(w, r.WithContext(sctx), r.Context(), b.store, repo, tail, b.coldWait, RepodataHooks{
+	b.cache.Serve(w, r.WithContext(sctx), r.Context(), metadataSets{b.store}, repo, tail, b.coldWait, RepodataHooks{
 		AfterRead: func(unpublished bool) {
 			if unpublished {
 				b.Wake(repo)

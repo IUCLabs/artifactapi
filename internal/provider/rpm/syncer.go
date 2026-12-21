@@ -295,7 +295,7 @@ func (s *Syncer) scan(ctx context.Context, job syncJob) {
 // set yet.
 func (s *Syncer) repodataUnpublished(ctx context.Context, remote models.Remote) bool {
 	idx, ok := s.store.(RepodataIndex)
-	return ok && s.prov.repodata != nil && s.prov.repodata.Unpublished(ctx, idx, remote.Name)
+	return ok && s.prov.repodata != nil && s.prov.repodata.Unpublished(ctx, metadataSets{idx}, remote.Name)
 }
 
 // refreshRepodata rebuilds a cache_repodata remote's shared repodata if any
@@ -305,7 +305,7 @@ func (s *Syncer) refreshRepodata(ctx context.Context, remote models.Remote) {
 	if !ok || s.prov.repodata == nil {
 		return
 	}
-	s.prov.repodata.Refresh(ctx, idx, remote.Name, metadataBuild(idx, s.store))
+	s.prov.repodata.Refresh(ctx, metadataSets{idx}, remote.Name, nil, metadataBuild(idx, s.store))
 }
 
 // leaseOwner is a per-replica identity for the lease: hostname plus a random

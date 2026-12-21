@@ -78,7 +78,7 @@ type GitHubProvider struct {
 	syncer  *Syncer
 	evictor provider.CacheEvictor
 	// repodata, when set by the Syncer, serves and builds the shared repodata of cache_repodata remotes.
-	repodata *repodataCache
+	repodata *RepodataCache
 
 	// serverCred overrides the process-wide GitHub credential for this provider
 	// instance. nil falls back to githubauth.Server(); set directly in tests.
@@ -172,8 +172,8 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 
 		if idx, ok := p.sharedRepodata(remote, store); ok {
 			// A prime while nothing is published and no rows are stored, so a sync_interval remote created inside its current slot still scans now.
-			p.repodata.serve(w, sr, r.Context(), idx, remote.Name, tail, p.coldWait, repodataHooks{
-				afterRead: func(unpublished bool) {
+			p.repodata.Serve(w, sr, r.Context(), idx, remote.Name, tail, p.coldWait, RepodataHooks{
+				AfterRead: func(unpublished bool) {
 					prime := false
 					if unpublished {
 						count, _, ferr := idx.RPMMetadataFingerprint(sctx, remote.Name)
@@ -181,7 +181,7 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 					}
 					p.syncer.enqueue(remote, prime)
 				},
-				invalidated: func() { p.syncer.enqueue(remote, false) },
+				Invalidated: func() { p.syncer.enqueue(remote, false) },
 			})
 			return true
 		}

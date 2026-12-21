@@ -160,7 +160,8 @@ func (db *DB) InsertAccessLogBatch(ctx context.Context, entries []AccessLogEntry
 }
 
 // orphanedBlob matches a blob row b created before $1 and referenced by no
-// artifact, local file or shared-repodata repo's current or previous repodata.
+// artifact, local file, or shared-repodata repo's or rpm virtual's current or
+// previous repodata.
 const orphanedBlob = `
 	b.created_at < $1
 	AND b.content_hash NOT IN (
@@ -170,6 +171,12 @@ const orphanedBlob = `
 		UNION
 		SELECT h FROM rpm_repodata g
 		  JOIN remotes r ON r.name = g.remote_name AND ` + sharedRepodataRemote + `,
+		       unnest(ARRAY[g.repomd_hash, g.primary_hash, g.filelists_hash, g.other_hash,
+		                    g.prev_primary_hash, g.prev_filelists_hash, g.prev_other_hash]) AS h
+		 WHERE h IS NOT NULL
+		UNION
+		SELECT h FROM virtual_rpm_repodata g
+		  JOIN virtuals v ON v.name = g.virtual_name AND ` + rpmVirtual + `,
 		       unnest(ARRAY[g.repomd_hash, g.primary_hash, g.filelists_hash, g.other_hash,
 		                    g.prev_primary_hash, g.prev_filelists_hash, g.prev_other_hash]) AS h
 		 WHERE h IS NOT NULL

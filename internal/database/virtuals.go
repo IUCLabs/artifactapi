@@ -3,6 +3,8 @@ package database
 import (
 	"context"
 
+	"github.com/jackc/pgx/v5"
+
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -49,13 +51,23 @@ func (db *DB) CreateVirtual(ctx context.Context, v *models.Virtual) error {
 	return err
 }
 
+// UpdateVirtual saves v. A virtual that is no longer rpm drops its shared
+// repodata row, whose blobs gc then reaps.
 func (db *DB) UpdateVirtual(ctx context.Context, v *models.Virtual) error {
-	_, err := db.Pool.Exec(ctx, `
-		UPDATE virtuals SET
-			package_type=$2, description=$3, members=$4, managed_by=$5, parallel_fetch=$6, updated_at=NOW()
-		WHERE name=$1
-	`, v.Name, v.PackageType, v.Description, v.Members, v.ManagedBy, v.ParallelFetch)
-	return err
+	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
+		if _, err := tx.Exec(ctx, `
+			UPDATE virtuals SET
+				package_type=$2, description=$3, members=$4, managed_by=$5, parallel_fetch=$6, updated_at=NOW()
+			WHERE name=$1
+		`, v.Name, v.PackageType, v.Description, v.Members, v.ManagedBy, v.ParallelFetch); err != nil {
+			return err
+		}
+		if v.PackageType == models.PackageRPM {
+			return nil
+		}
+		_, err := tx.Exec(ctx, `DELETE FROM virtual_rpm_repodata WHERE virtual_name = $1`, v.Name)
+		return err
+	})
 }
 
 func (db *DB) DeleteVirtual(ctx context.Context, name string) error {

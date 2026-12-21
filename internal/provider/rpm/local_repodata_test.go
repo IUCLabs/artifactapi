@@ -168,6 +168,15 @@ func (s *localStore) PublishRPMRepodata(_ context.Context, repo, owner string, i
 	return true, nil
 }
 
+func (s *localStore) AbandonRPMRepodataBuild(_ context.Context, repo, owner string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if set := s.sets[repo]; set != nil && set.owner == owner {
+		set.owner = ""
+	}
+	return nil
+}
+
 func (s *localStore) ReleaseRPMRepodataBuild(_ context.Context, repo, owner string, backoff, _ time.Duration) error {
 	s.mu.Lock()
 	defer s.mu.Unlock()

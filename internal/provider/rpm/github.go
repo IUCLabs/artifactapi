@@ -171,9 +171,16 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 		tail := strings.TrimPrefix(path, "repodata/")
 
 		if idx, ok := p.sharedRepodata(remote, store); ok {
-			// A prime while nothing is published, so a sync_interval remote created inside its current slot still scans now.
+			// A prime while nothing is published and no rows are stored, so a sync_interval remote created inside its current slot still scans now.
 			p.repodata.serve(w, sr, idx, remote.Name, tail, p.coldWait, repodataHooks{
-				afterRead:   func(unpublished bool) { p.syncer.enqueue(remote, unpublished) },
+				afterRead: func(unpublished bool) {
+					prime := false
+					if unpublished {
+						count, _, ferr := idx.RPMMetadataFingerprint(sctx, remote.Name)
+						prime = ferr == nil && count == 0
+					}
+					p.syncer.enqueue(remote, prime)
+				},
 				invalidated: func() { p.syncer.enqueue(remote, false) },
 			})
 			return true

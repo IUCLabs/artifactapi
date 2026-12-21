@@ -40,7 +40,13 @@ type sharedStore struct {
 	readErr      error
 	listGate     chan struct{}
 	events       []string
+	releases     []releaseArgs
+	abandons     int
 }
+
+type releaseArgs struct{ backoff, maxBackoff time.Duration }
+
+var _ RepodataIndex = (*sharedStore)(nil)
 
 func (s *sharedStore) event(e string) {
 	s.imu.Lock()
@@ -152,13 +158,26 @@ func (s *sharedStore) PublishRPMRepodata(_ context.Context, _, owner string, idx
 	return true, nil
 }
 
+// ReleaseRPMRepodataBuild records its arguments; the backoff arithmetic is the
+// SQL's and is tested against Postgres.
 func (s *sharedStore) ReleaseRPMRepodataBuild(_ context.Context, _, owner string, backoff, maxBackoff time.Duration) error {
 	s.imu.Lock()
 	defer s.imu.Unlock()
 	if s.leaseOwner == owner {
 		s.leaseOwner = ""
-		s.buildRetryAt = time.Now().Add(min(backoff<<min(s.buildFails, 20), maxBackoff))
+		s.buildRetryAt = time.Now().Add(time.Hour)
 		s.buildFails++
+		s.releases = append(s.releases, releaseArgs{backoff, maxBackoff})
+	}
+	return nil
+}
+
+func (s *sharedStore) AbandonRPMRepodataBuild(_ context.Context, _, owner string) error {
+	s.imu.Lock()
+	defer s.imu.Unlock()
+	if s.leaseOwner == owner {
+		s.leaseOwner = ""
+		s.abandons++
 	}
 	return nil
 }
@@ -197,11 +216,14 @@ type memBlobs struct {
 
 func newMemBlobs() *memBlobs { return &memBlobs{data: map[string][]byte{}} }
 
-func (b *memBlobs) Put(_ context.Context, data []byte, _ string) (string, error) {
+func (b *memBlobs) Put(ctx context.Context, data []byte, _ string) (string, error) {
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	if b.putErr != nil {
 		return "", b.putErr
+	}
+	if err := ctx.Err(); err != nil {
+		return "", err
 	}
 	sum := sha256.Sum256(data)
 	h := "sha256:" + hex.EncodeToString(sum[:])
@@ -465,13 +487,13 @@ func TestSharedRepodataFailedBuildKeepsPreviousAndBacksOff(t *testing.T) {
 
 	addPkg(t, store, "beta")
 	blobs.putErr = errors.New("s3 down")
-	start := time.Now()
 	r.s.refreshRepodata(ctx, remote)
 	if after := serve(t, r.p, remote, store, "repodata/repomd.xml"); !bytes.Equal(before, after) {
 		t.Fatal("failed build replaced the published repodata")
 	}
-	if wait := store.buildRetryAt.Sub(start); wait < repodataRetryBase || wait > repodataRetryBase+time.Second {
-		t.Fatalf("first failure backs off %v, want %v", wait, repodataRetryBase)
+	want := []releaseArgs{{repodataRetryBase, repodataRetryMax}}
+	if !slices.Equal(store.releases, want) {
+		t.Fatalf("failed build released with %v, want %v", store.releases, want)
 	}
 
 	blobs.putErr = nil
@@ -483,10 +505,9 @@ func TestSharedRepodataFailedBuildKeepsPreviousAndBacksOff(t *testing.T) {
 
 	store.expireBackoff()
 	blobs.putErr = errors.New("s3 down")
-	start = time.Now()
 	other.s.refreshRepodata(ctx, remote)
-	if wait := store.buildRetryAt.Sub(start); wait < 2*repodataRetryBase || wait > 2*repodataRetryBase+time.Second {
-		t.Fatalf("second failure backs off %v, want %v", wait, 2*repodataRetryBase)
+	if want = append(want, want[0]); !slices.Equal(store.releases, want) {
+		t.Fatalf("second failed build released with %v, want %v", store.releases, want)
 	}
 
 	blobs.putErr = nil
@@ -547,6 +568,9 @@ func TestSharedRepodataServesPreviousSetByHash(t *testing.T) {
 // next slot, so the first request must queue a prime that ignores the slot.
 func TestSharedRepodataColdStartPrimesSyncIntervalRemote(t *testing.T) {
 	store, blobs, remote := newSharedFixture(t)
+	if err := store.DeleteRPMMetadata(context.Background(), remote.Name, "alpha-1-1.noarch.rpm"); err != nil {
+		t.Fatal(err)
+	}
 	remote.SyncInterval = 3600
 	r := newReplica(store, blobs)
 
@@ -562,9 +586,104 @@ func TestSharedRepodataColdStartPrimesSyncIntervalRemote(t *testing.T) {
 		t.Fatalf("prime claimed with interval %v freshness %v, want both 0", store.interval, store.freshness)
 	}
 
+	addPkg(t, store, "alpha")
+	r.s.refreshRepodata(context.Background(), remote)
 	serve(t, r.p, remote, store, "repodata/repomd.xml")
 	if job := <-r.s.jobs; job.prime {
 		t.Fatal("request for a published set queued a prime")
+	}
+}
+
+// TestSharedRepodataUnpublishedWithRowsDoesNotPrime covers a remote whose rows
+// are stored but whose build is failing: requests must not force GitHub scans.
+func TestSharedRepodataUnpublishedWithRowsDoesNotPrime(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	store.buildRetryAt = time.Now().Add(time.Hour)
+
+	if rec := serveReq(t, r.p, remote, store, "repodata/repomd.xml"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("unpublished code %d, want 503", rec.Code)
+	}
+	job := <-r.s.jobs
+	if job.prime {
+		t.Fatal("request for a remote with stored rows queued a prime")
+	}
+	r.s.process(context.Background(), job)
+	if store.freshness == 0 {
+		t.Fatal("scan claimed with freshness 0")
+	}
+}
+
+// TestSharedRepodataShutdownDoesNotBackOff cancels a build mid-flight, as a
+// shutdown does: the lease is freed without counting a failure, so another
+// replica can build at once.
+func TestSharedRepodataShutdownDoesNotBackOff(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	gate := make(chan struct{})
+	store.listGate = gate
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		r.s.refreshRepodata(ctx, remote)
+		close(done)
+	}()
+	waitFor(t, func() bool { l, _, _ := store.counts(); return l == 1 })
+	cancel()
+	close(gate)
+	<-done
+
+	if len(store.releases) != 0 || store.abandons != 1 || store.buildFails != 0 {
+		t.Fatalf("cancelled build: releases %v abandons %d failures %d, want none, 1, 0", store.releases, store.abandons, store.buildFails)
+	}
+	store.listGate = nil
+	newReplica(store, blobs).s.refreshRepodata(context.Background(), remote)
+	if _, _, b := store.counts(); b != 1 {
+		t.Fatalf("another replica could not build after a shutdown: builds=%d", b)
+	}
+}
+
+func TestEnqueueUpgradesQueuedJobToPrime(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.s.enqueue(remote, false)
+	r.s.enqueue(remote, true)
+	if len(r.s.jobs) != 1 {
+		t.Fatalf("queued %d jobs, want 1", len(r.s.jobs))
+	}
+	r.s.process(context.Background(), <-r.s.jobs)
+	if store.freshness != 0 {
+		t.Fatalf("coalesced prime claimed with freshness %v, want 0", store.freshness)
+	}
+	if len(r.s.jobs) != 0 {
+		t.Fatal("a prime consumed by the queued job was queued again")
+	}
+}
+
+func TestEnqueuePrimeDuringInFlightJobRunsAfter(t *testing.T) {
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.s.enqueue(remote, false)
+	job := <-r.s.jobs
+	gate := make(chan struct{})
+	store.listGate = gate
+	done := make(chan struct{})
+	go func() {
+		r.s.process(context.Background(), job)
+		close(done)
+	}()
+	waitFor(t, func() bool { l, _, _ := store.counts(); return l == 1 })
+	r.s.enqueue(remote, true)
+	close(gate)
+	<-done
+
+	select {
+	case next := <-r.s.jobs:
+		if !next.prime {
+			t.Fatal("prime requested during an in-flight job was queued as a plain job")
+		}
+	default:
+		t.Fatal("prime requested during an in-flight job was dropped")
 	}
 }
 
@@ -610,8 +729,8 @@ func TestSharedRepodataMissingSupersededBlobKeepsCurrent(t *testing.T) {
 	r.s.refreshRepodata(ctx, remote)
 	blobs.drop(prev.Primary)
 
-	if rec := serveReq(t, r.p, remote, store, oldHrefs["primary"]); rec.Code != http.StatusServiceUnavailable {
-		t.Fatalf("missing previous blob code %d, want 503", rec.Code)
+	if rec := serveReq(t, r.p, remote, store, oldHrefs["primary"]); rec.Code != http.StatusNotFound || rec.Header().Get("Retry-After") != "" {
+		t.Fatalf("missing previous blob code %d Retry-After %q, want 404 without Retry-After", rec.Code, rec.Header().Get("Retry-After"))
 	}
 	if cur, _ := store.RPMRepodata(ctx, remote.Name); cur.Count == -1 {
 		t.Fatal("a missing blob of the previous set invalidated the current set")

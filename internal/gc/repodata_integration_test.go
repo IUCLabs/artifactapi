@@ -117,3 +117,69 @@ func sweepKeepsPublishedRepodata(t *testing.T, remote models.Remote) {
 		t.Fatalf("current set readable after sweep: %d/4", n)
 	}
 }
+
+// TestReapSkipsBlobRepublishedAfterListing lists an old orphan, then re-puts the
+// same content as a rebuild does (CAS skips the upload because the object
+// exists) and publishes it: the sweep that listed it must not delete it.
+func TestReapSkipsBlobRepublishedAfterListing(t *testing.T) {
+	if testDB == nil {
+		t.Skip("Docker unavailable")
+	}
+	ctx := context.Background()
+	name := "gc-reap-" + time.Now().Format("150405.000000")
+	if err := testDB.CreateRemote(ctx, &models.Remote{
+		Name: name, PackageType: models.PackageGitHubRPM, RepoType: models.RepoTypeRemote,
+		BaseURL: "https://api.github.com/repos/acme/tools", ReleasesRemote: "github", MutableTTL: 3600, CacheRepodata: true,
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.InsertRPMMetadata(ctx, &provider.RPMMetadata{RepoName: name, FilePath: "a.rpm", Name: "a"}); err != nil {
+		t.Fatal(err)
+	}
+	blobs := rpm.NewS3RepodataBlobs(testStore, testDB)
+	data := []byte("same content " + name)
+	hash, err := blobs.Put(ctx, data, "application/gzip")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := testDB.Pool.Exec(ctx, `UPDATE blobs SET created_at = now() - interval '2 hours' WHERE content_hash = $1`, hash); err != nil {
+		t.Fatal(err)
+	}
+	orphaned, err := testDB.FindOrphanedBlobs(ctx, blobGracePeriod)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var listed *models.Blob
+	for i := range orphaned {
+		if orphaned[i].ContentHash == hash {
+			listed = &orphaned[i]
+		}
+	}
+	if listed == nil {
+		t.Fatal("old unreferenced blob not listed as orphaned")
+	}
+
+	if ok, err := testDB.ClaimRPMRepodataBuild(ctx, name, "builder", time.Minute); err != nil || !ok {
+		t.Fatalf("claim: ok=%v err=%v", ok, err)
+	}
+	if again, err := blobs.Put(ctx, data, "application/gzip"); err != nil || again != hash {
+		t.Fatalf("re-put = %q, %v", again, err)
+	}
+	count, maxID, err := testDB.RPMMetadataFingerprint(ctx, name)
+	if err != nil {
+		t.Fatal(err)
+	}
+	idx := provider.RPMRepodataIndex{Count: count, MaxID: maxID, Repomd: hash, Primary: hash, Filelists: hash, Other: hash}
+	if ok, err := testDB.PublishRPMRepodata(ctx, name, "builder", idx); err != nil || !ok {
+		t.Fatalf("publish: ok=%v err=%v", ok, err)
+	}
+
+	if New(testDB, testStore, time.Hour).reap(ctx, *listed) {
+		t.Fatal("reaped a blob republished after it was listed")
+	}
+	rc, _, err := blobs.Open(ctx, hash)
+	if err != nil {
+		t.Fatalf("published blob unreadable after reap: %v", err)
+	}
+	_ = rc.Close()
+}

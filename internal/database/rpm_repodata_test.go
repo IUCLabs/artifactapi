@@ -181,6 +181,30 @@ func TestRPMRepodataBuildLease(t *testing.T) {
 		t.Fatalf("republishing the same set must keep the previous one: %+v", cur)
 	}
 
+	insertRPMRow(t, name, "pkg3")
+	mustClaimBuild(t, name, "d", lease, true)
+	c, m = fingerprint(t, name)
+	set3 := set2
+	set3.Count, set3.MaxID = c, m
+	set3.Repomd, set3.Primary = seedBlob(t, name+"-3-repomd"), seedBlob(t, name+"-3-primary")
+	mustPublish(t, name, "d", set3)
+	want := set3
+	want.PrevPrimary, want.PrevFilelists, want.PrevOther = set2.Primary, set1.Filelists, set1.Other
+	if cur, _ := testDB.RPMRepodata(ctx(), name); cur == nil || *cur != want {
+		t.Fatalf("primary-only publish = %+v, want %+v", cur, want)
+	}
+
+	insertRPMRow(t, name, "pkg4")
+	mustClaimBuild(t, name, "f", lease, true)
+	if err := testDB.AbandonRPMRepodataBuild(ctx(), name, "f"); err != nil {
+		t.Fatal(err)
+	}
+	if n, wait := buildBackoff(t, name); n != 0 || wait != 0 {
+		t.Fatalf("abandoned build left failures=%d retry in %v", n, wait)
+	}
+	mustClaimBuild(t, name, "g", lease, true)
+	mustPublish(t, name, "g", set3)
+
 	if _, err := testDB.Pool.Exec(ctx(), `DELETE FROM rpm_metadata WHERE repo_name = $1`, name); err != nil {
 		t.Fatal(err)
 	}
@@ -442,4 +466,107 @@ func TestFindOrphanedBlobsKeepsLocalRepodata(t *testing.T) {
 	if n := orphaned(set2.Repomd, set2.Primary, set2.Filelists, set2.Other); n != 4 {
 		t.Fatalf("deleted local repo's set: %d/4 orphaned", n)
 	}
+}
+
+// TestRPMRepodataClaimRacesCacheRepodataOff turns cache_repodata off in an open
+// transaction shaped like UpdateRemote and claims a first build concurrently:
+// the claim must wait for the remote's row and then see the flag off, so no row
+// is left naming blobs that gc reaps while the flag is off.
+func TestRPMRepodataClaimRacesCacheRepodataOff(t *testing.T) {
+	requireDB(t)
+	name := "rd-race-" + time.Now().Format("150405.000000")
+	seedCachedRPMRemote(t, name)
+	insertRPMRow(t, name, "pkg1")
+
+	tx, err := testDB.Pool.Begin(ctx())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(ctx()) }()
+	for _, q := range []string{
+		`SELECT 1 FROM remotes WHERE name = $1 FOR UPDATE`,
+		`UPDATE remotes SET cache_repodata = false WHERE name = $1`,
+		`DELETE FROM github_rpm_repodata WHERE remote_name = $1`,
+	} {
+		if _, err := tx.Exec(ctx(), q, name); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	type result struct {
+		ok  bool
+		err error
+	}
+	done := make(chan result, 1)
+	go func() {
+		ok, err := testDB.ClaimRPMRepodataBuild(ctx(), name, "a", time.Minute)
+		done <- result{ok, err}
+	}()
+	var early *result
+	select {
+	case r := <-done:
+		early = &r
+	case <-time.After(500 * time.Millisecond):
+	}
+	if err := tx.Commit(ctx()); err != nil {
+		t.Fatal(err)
+	}
+	got := early
+	if got == nil {
+		r := <-done
+		got = &r
+	}
+	if got.err != nil {
+		t.Fatal(got.err)
+	}
+	c, m := fingerprint(t, name)
+	published, err := testDB.PublishRPMRepodata(ctx(), name, "a", repodataSet(t, name+"-1", c, m))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.ok || published {
+		t.Fatalf("claim=%v publish=%v while cache_repodata turned off, want both false", got.ok, published)
+	}
+	if cur, _ := testDB.RPMRepodata(ctx(), name); cur != nil {
+		t.Fatalf("remote with cache_repodata off names a set gc reaps: %+v", cur)
+	}
+}
+
+// TestRPMRepodataPublishRequiresCacheRepodata checks a build that won its claim
+// before cache_repodata went off cannot publish afterwards.
+func TestRPMRepodataPublishRequiresCacheRepodata(t *testing.T) {
+	requireDB(t)
+	name := "rd-pub-off-" + time.Now().Format("150405.000000")
+	seedCachedRPMRemote(t, name)
+	insertRPMRow(t, name, "pkg1")
+	mustClaimBuild(t, name, "a", time.Minute, true)
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE remotes SET cache_repodata = false WHERE name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
+	c, m := fingerprint(t, name)
+	if ok, err := testDB.PublishRPMRepodata(ctx(), name, "a", repodataSet(t, name+"-1", c, m)); err != nil || ok {
+		t.Fatalf("publish with cache_repodata off: ok=%v err=%v", ok, err)
+	}
+}
+
+// TestUpdateRemoteCacheRepodataOnDropsRow checks turning cache_repodata on
+// drops a row left from before, whose blobs gc may have reaped while it was off.
+func TestUpdateRemoteCacheRepodataOnDropsRow(t *testing.T) {
+	requireDB(t)
+	name := "rd-on-" + time.Now().Format("150405.000000")
+	r := seedCachedRPMRemote(t, name)
+	insertRPMRow(t, name, "pkg1")
+	mustClaimBuild(t, name, "a", time.Minute, true)
+	c, m := fingerprint(t, name)
+	mustPublish(t, name, "a", repodataSet(t, name+"-1", c, m))
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE remotes SET cache_repodata = false WHERE name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.UpdateRemote(ctx(), r); err != nil {
+		t.Fatal(err)
+	}
+	if cur, _ := testDB.RPMRepodata(ctx(), name); cur != nil {
+		t.Fatalf("turning cache_repodata on kept a stale set: %+v", cur)
+	}
+	mustClaimBuild(t, name, "a", time.Minute, true)
 }

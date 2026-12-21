@@ -2,6 +2,7 @@ package database
 
 import (
 	"context"
+	"errors"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -158,29 +159,32 @@ func (db *DB) InsertAccessLogBatch(ctx context.Context, entries []AccessLogEntry
 	return err
 }
 
+// orphanedBlob matches a blob row b created before $1 and referenced by no
+// artifact, local file or shared-repodata repo's current or previous repodata.
+const orphanedBlob = `
+	b.created_at < $1
+	AND b.content_hash NOT IN (
+		SELECT content_hash FROM artifacts
+		UNION
+		SELECT content_hash FROM local_files
+		UNION
+		SELECT h FROM github_rpm_repodata g
+		  JOIN remotes r ON r.name = g.remote_name AND ` + sharedRepodataRemote + `,
+		       unnest(ARRAY[g.repomd_hash, g.primary_hash, g.filelists_hash, g.other_hash,
+		                    g.prev_primary_hash, g.prev_filelists_hash, g.prev_other_hash]) AS h
+		 WHERE h IS NOT NULL
+	)`
+
 // FindOrphanedBlobs returns blobs no longer referenced by any artifact, local
 // file or shared-repodata repo's current or previous repodata, restricted to
-// those created before now()-minAge. The age cutoff is a grace period that avoids a TOCTOU
-// race with in-flight dedup uploads, which insert the blob row before the
-// referencing row.
+// those created before now()-minAge. The age cutoff is a grace period that
+// avoids a TOCTOU race with in-flight dedup uploads, which insert the blob row
+// before the referencing row.
 func (db *DB) FindOrphanedBlobs(ctx context.Context, minAge time.Duration) ([]models.Blob, error) {
-	cutoff := time.Now().Add(-minAge)
 	rows, err := db.Pool.Query(ctx, `
 		SELECT b.content_hash, b.s3_key, b.size_bytes, b.content_type, b.created_at
 		FROM blobs b
-		WHERE b.created_at < $1
-		  AND b.content_hash NOT IN (
-			SELECT content_hash FROM artifacts
-			UNION
-			SELECT content_hash FROM local_files
-			UNION
-			SELECT h FROM github_rpm_repodata g
-			  JOIN remotes r ON r.name = g.remote_name AND `+sharedRepodataRemote+`,
-			       unnest(ARRAY[g.repomd_hash, g.primary_hash, g.filelists_hash, g.other_hash,
-			                    g.prev_primary_hash, g.prev_filelists_hash, g.prev_other_hash]) AS h
-			 WHERE h IS NOT NULL
-		)
-	`, cutoff)
+		WHERE `+orphanedBlob, time.Now().Add(-minAge))
 	if err != nil {
 		return nil, err
 	}
@@ -195,6 +199,35 @@ func (db *DB) FindOrphanedBlobs(ctx context.Context, minAge time.Duration) ([]mo
 		blobs = append(blobs, b)
 	}
 	return blobs, rows.Err()
+}
+
+// ReapOrphanedBlob deletes contentHash's row only if it is still an orphan by
+// FindOrphanedBlobs' rule, then calls deleteObject with its key before
+// committing. A blob re-put or re-referenced since it was listed is kept, and
+// the uncommitted delete holds the row so a concurrent UpsertRecentBlob waits
+// until the object is gone and then re-uploads it. It reports whether the
+// blob was reaped; a deleteObject error keeps the row.
+func (db *DB) ReapOrphanedBlob(ctx context.Context, contentHash string, minAge time.Duration, deleteObject func(ctx context.Context, s3Key string) error) (bool, error) {
+	var reaped bool
+	err := pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
+		var key string
+		err := tx.QueryRow(ctx, `
+			DELETE FROM blobs b
+			 WHERE b.content_hash = $2 AND `+orphanedBlob+`
+			RETURNING b.s3_key`, time.Now().Add(-minAge), contentHash).Scan(&key)
+		if errors.Is(err, pgx.ErrNoRows) {
+			return nil
+		}
+		if err != nil {
+			return err
+		}
+		if err := deleteObject(ctx, key); err != nil {
+			return err
+		}
+		reaped = true
+		return nil
+	})
+	return reaped && err == nil, err
 }
 
 func (db *DB) DeleteBlob(ctx context.Context, contentHash string) error {

@@ -96,26 +96,32 @@ Repodata is regenerated from the metadata rows on every request by default. Set
   the current set. Every replica serves that set, so a new replica never builds
   repodata itself.
 - Requests never build. They serve the current set even when it is behind a
-  newer scan. A remote with no set yet queues an immediate scan (even a
-  `sync_interval` remote outside its slot), waits a few seconds for the first
-  build, then returns `503` with `Retry-After`. The first build waits for the
+  newer scan. A remote with no set yet waits a few seconds for the first build,
+  then returns `503` with `Retry-After`. If no packages are stored yet it also
+  queues an immediate scan (even a `sync_interval` remote outside its slot); a
+  remote with packages whose build is failing waits for its backoff instead. The first build waits for the
   first scan to store packages, so clients never cache an empty index.
 - `repomd.xml` is always the current set's. A `primary`/`filelists`/`other`
   file is served only when the checksum in its name belongs to the current set
   or the set it replaced, so a client that fetched `repomd.xml` just before a
   rebuild still gets the files it references. Any other checksum is `404`, so
   the client has to refetch `repomd.xml`.
+- Only one previous generation is kept, with no minimum age. A client that
+  fetched `repomd.xml` and is still downloading when two rebuilds land gets
+  `404` for the files of the oldest set and must refetch `repomd.xml`.
 - After each scan, and on every poll tick, a replica claims the remote's build
   lease if the metadata rows changed since the last build (row count + newest
   id). A remote with rows but no set builds before it scans. One replica builds
   per remote at a time; a crashed builder's lease expires after 5 minutes and
   another replica takes over. A failed build keeps the current set and backs
   off before the next attempt: 30 seconds, doubling per consecutive failure, up
-  to 10 minutes.
+  to 10 minutes. A build cut short by shutdown frees its lease without backing
+  off.
 - gc keeps the current set and the data files of the previous set. Every other
   repodata file is reaped after the usual 1-hour grace, counted from when a
   build last stored it. A current file whose blob is missing answers `503` and
-  makes the next claim rebuild.
-- Switching `cache_repodata` off drops the stored set, so gc reaps its files
-  and switching it back on builds a fresh set.
+  makes the next claim rebuild; a missing file of the previous set answers
+  `404`.
+- Switching `cache_repodata` off drops the stored set, so gc reaps its files,
+  and switching it back on drops any leftover set and builds a fresh one.
 - [Local rpm repos](local.md#repodata) use the same store, always on.

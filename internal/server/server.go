@@ -370,7 +370,8 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 }
 
 // startBackground starts the metrics listener and background loops; the
-// returned func waits for the metrics server and refresh loop to stop.
+// returned func waits for the metrics server, refresh loop and local rpm
+// repodata builder to stop.
 func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	if err := metrics.RegisterPool(s.db.Pool.Stat); err != nil {
 		return nil, fmt.Errorf("db pool collector: %w", err)
@@ -397,7 +398,11 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	}()
 	go s.gc.Run(ctx)
 	go s.syncer.Run(ctx)
-	go s.rpmLocal.Run(ctx)
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.rpmLocal.Run(ctx)
+	}()
 	go s.debSyncer.Run(ctx)
 	go s.alpineSyncer.Run(ctx)
 	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)

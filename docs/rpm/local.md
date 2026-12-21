@@ -38,8 +38,10 @@ uses the same store as the github_rpm
   build (row count + newest id). One replica builds per repo at a time; a
   crashed builder's lease expires after 5 minutes, and a failed build keeps the
   current set and backs off from 30 seconds up to 10 minutes.
-- An upload or delete wakes the builder for that repo, so a change normally
-  shows within a second or two of its metadata being stored. Upload metadata is
+- An upload or delete wakes the builder for that repo. The wake waits 1.5
+  seconds so a burst of uploads rebuilds the repo once, and is served between
+  repos of a running sweep rather than after it, so a change normally shows
+  within a few seconds of its metadata being stored. Upload metadata is
   parsed after the `201`, so there is a short window where `repodata/` does not
   list a package that is already downloadable.
 - `repomd.xml` is always the current set's. A data file is served only when the

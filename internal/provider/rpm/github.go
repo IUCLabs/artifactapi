@@ -172,7 +172,7 @@ func (p *GitHubProvider) ServeRemote(w http.ResponseWriter, r *http.Request, rem
 
 		if idx, ok := p.sharedRepodata(remote, store); ok {
 			// A prime while nothing is published and no rows are stored, so a sync_interval remote created inside its current slot still scans now.
-			p.repodata.serve(w, sr, idx, remote.Name, tail, p.coldWait, repodataHooks{
+			p.repodata.serve(w, sr, r.Context(), idx, remote.Name, tail, p.coldWait, repodataHooks{
 				afterRead: func(unpublished bool) {
 					prime := false
 					if unpublished {

@@ -162,14 +162,15 @@ func (f repodataFile) hash(idx *provider.RPMRepodataIndex, tail string) (string,
 
 // serve streams a file of name's published set, however stale. It never
 // builds: a repo with nothing published after coldWait gets a retryable 503
-// while the background builder catches up.
-func (c *repodataCache) serve(w http.ResponseWriter, r *http.Request, idx RepodataIndex, name, tail string, coldWait time.Duration, hooks repodataHooks) {
+// while the background builder catches up. r carries the detached context for
+// DB reads; client is the inbound request's, which ends the cold wait.
+func (c *repodataCache) serve(w http.ResponseWriter, r *http.Request, client context.Context, idx RepodataIndex, name, tail string, coldWait time.Duration, hooks repodataHooks) {
 	file, ok := repodataFileFor(tail)
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	cur, err := c.await(r.Context(), idx, name, coldWait, hooks.afterRead)
+	cur, err := c.await(r.Context(), client, idx, name, coldWait, hooks.afterRead)
 	if err != nil {
 		writeMetadataError(w, name, err)
 		return
@@ -213,14 +214,16 @@ func (c *repodataCache) serve(w http.ResponseWriter, r *http.Request, idx Repoda
 }
 
 // await returns the published repodata, waiting up to coldWait for a first
-// build. It returns nil with no error if none lands in time.
-func (c *repodataCache) await(ctx context.Context, idx RepodataIndex, name string, coldWait time.Duration, afterRead func(unpublished bool)) (*provider.RPMRepodataIndex, error) {
+// build. It returns nil with no error if none lands in time or the client goes.
+func (c *repodataCache) await(ctx, client context.Context, idx RepodataIndex, name string, coldWait time.Duration, afterRead func(unpublished bool)) (*provider.RPMRepodataIndex, error) {
 	cur, err := idx.RPMRepodata(ctx, name)
 	afterRead(err == nil && cur == nil)
 	deadline := time.Now().Add(coldWait)
 	for err == nil && cur == nil && time.Now().Before(deadline) {
 		select {
 		case <-ctx.Done():
+			return nil, nil
+		case <-client.Done():
 			return nil, nil
 		case <-time.After(repodataPollEvery):
 		}

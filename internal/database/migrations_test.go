@@ -160,3 +160,58 @@ func TestMigrationLockKeyIsPinned(t *testing.T) {
 		t.Fatalf("LockKey(%q) = %d, want %d", migrationLockName, got, wantKey)
 	}
 }
+
+// 0020 renames the repodata table and its constraints. Rewind the live table to
+// its 0019 names inside a rolled-back transaction and apply 0020 again: it must
+// rename everything, and a second run over the renamed table must be a no-op.
+func TestRenameRPMRepodataMigration(t *testing.T) {
+	requireDB(t)
+	c := context.Background()
+	body, err := migrations.FS.ReadFile("0020_rpm_repodata.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	tx, err := testDB.Pool.Begin(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(c) }()
+	for _, stmt := range []string{
+		`DROP TABLE IF EXISTS github_rpm_repodata`,
+		`ALTER TABLE rpm_repodata RENAME TO github_rpm_repodata`,
+		`ALTER TABLE github_rpm_repodata RENAME CONSTRAINT rpm_repodata_pkey TO github_rpm_repodata_pkey`,
+		`ALTER TABLE github_rpm_repodata RENAME CONSTRAINT rpm_repodata_remote_name_fkey TO github_rpm_repodata_remote_name_fkey`,
+		string(body),
+		string(body),
+	} {
+		if _, err := tx.Exec(c, stmt); err != nil {
+			t.Fatalf("%s: %v", strings.SplitN(stmt, "\n", 2)[0], err)
+		}
+	}
+
+	var legacy bool
+	if err := tx.QueryRow(c, `SELECT to_regclass('github_rpm_repodata') IS NOT NULL`).Scan(&legacy); err != nil || legacy {
+		t.Fatalf("github_rpm_repodata still exists: %v %v", legacy, err)
+	}
+	rows, err := tx.Query(c, `
+		SELECT conname FROM pg_constraint WHERE conrelid = 'rpm_repodata'::regclass
+		UNION ALL
+		SELECT indexname FROM pg_indexes WHERE tablename = 'rpm_repodata'
+		ORDER BY 1`)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer rows.Close()
+	var names []string
+	for rows.Next() {
+		var n string
+		if err := rows.Scan(&n); err != nil {
+			t.Fatal(err)
+		}
+		names = append(names, n)
+	}
+	want := []string{"rpm_repodata_pkey", "rpm_repodata_pkey", "rpm_repodata_remote_name_fkey"}
+	if !slices.Equal(names, want) {
+		t.Fatalf("constraints and indexes = %v, want %v", names, want)
+	}
+}

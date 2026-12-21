@@ -4,6 +4,7 @@ import (
 	"context"
 	"encoding/xml"
 	"errors"
+	"maps"
 	"net/http"
 	"net/http/httptest"
 	"slices"
@@ -14,6 +15,7 @@ import (
 
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/testsupport"
+	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
 // localStore is an in-memory LocalRepodataStore over several repos whose claim
@@ -29,6 +31,7 @@ type localStore struct {
 	lists    int
 	listGate chan struct{}
 	readErr  error
+	order    []string
 }
 
 type localRow struct {
@@ -165,6 +168,7 @@ func (s *localStore) PublishRPMRepodata(_ context.Context, repo, owner string, i
 	}
 	set.pub, set.owner, set.retryAt = &idx, "", time.Time{}
 	set.builds++
+	s.order = append(s.order, repo)
 	return true, nil
 }
 
@@ -214,11 +218,27 @@ func (s *localStore) listCount() int {
 
 const localRepo = "local-rpm"
 
-// localPod is one replica: a builder and the rpm provider bound to it.
+func (s *localStore) buildOrder() []string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return slices.Clone(s.order)
+}
+
+// localPod is one replica: a builder, with no wake debounce, and the rpm
+// provider bound to it.
 func localPod(store *localStore, blobs RepodataBlobs) (*LocalRepodata, *Provider) {
-	b := newLocalRepodata(store, blobs)
+	b := NewLocalRepodata(store, blobs)
 	b.coldWait = 0
-	return b, &Provider{local: b}
+	b.debounce = 0
+	p := &Provider{}
+	p.local.Store(b)
+	return b, p
+}
+
+func (b *LocalRepodata) pendingRepos() []string {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	return slices.Sorted(maps.Keys(b.pending))
 }
 
 func localServe(t *testing.T, p *Provider, store *localStore, path string) *httptest.ResponseRecorder {
@@ -366,7 +386,7 @@ func TestLocalRepodataRequestNeverBuilds(t *testing.T) {
 	if l := store.listCount(); l != lists {
 		t.Fatalf("request path read rpm_metadata %d times", l-lists)
 	}
-	if len(b.wake) != 0 {
+	if len(b.pendingRepos()) != 0 {
 		t.Fatal("a request for a published repo woke the builder")
 	}
 }
@@ -405,8 +425,8 @@ func TestLocalRepodataColdStart(t *testing.T) {
 	if store.listCount() != 0 || store.builds(localRepo) != 0 {
 		t.Fatal("cold request built repodata")
 	}
-	if name := <-b.wake; name != localRepo {
-		t.Fatalf("cold request woke %q", name)
+	if pending := b.pendingRepos(); !slices.Equal(pending, []string{localRepo}) {
+		t.Fatalf("cold request woke %v", pending)
 	}
 
 	b.coldWait = 10 * time.Second
@@ -449,7 +469,9 @@ func TestLocalRepodataMissingBlobInvalidatesAndWakes(t *testing.T) {
 	if rec := localServe(t, p, store, "repodata/repomd.xml"); rec.Code != http.StatusServiceUnavailable {
 		t.Fatalf("missing blob code %d, want 503", rec.Code)
 	}
-	b.refresh(context.Background(), <-b.wake)
+	if due := b.drainDue(context.Background()); !slices.Equal(due, []string{localRepo}) {
+		t.Fatalf("missing blob woke %v", due)
+	}
 	localAll(t, p, store)
 }
 
@@ -480,5 +502,131 @@ func TestLocalRepodataUnwiredBuildsPerRequest(t *testing.T) {
 	if store.listCount() == 0 {
 		t.Fatal("unwired provider did not read rows")
 	}
-	p.local.Wake(localRepo)
+	p.local.Load().Wake(localRepo)
+}
+
+// TestLocalRepodataSweepServicesWakes wakes the last repo while a sweep is
+// building the first: it is built next, ahead of the rest of the sweep, and the
+// sweep does not build it again when it reaches it.
+func TestLocalRepodataSweepServicesWakes(t *testing.T) {
+	store, blobs := newLocalStore("a-rpm", "b-rpm", "c-rpm", "z-rpm"), newMemBlobs()
+	b, _ := localPod(store, blobs)
+	gate := make(chan struct{})
+	store.listGate = gate
+	done := make(chan struct{})
+	go func() {
+		b.sweep(context.Background())
+		close(done)
+	}()
+	waitFor(t, func() bool { return store.listCount() == 1 })
+
+	b.Wake("z-rpm")
+	b.Wake("z-rpm")
+	close(gate)
+	<-done
+	if order := store.buildOrder(); !slices.Equal(order, []string{"a-rpm", "z-rpm", "b-rpm", "c-rpm"}) {
+		t.Fatalf("build order %v, want the woken repo right after the in-flight one", order)
+	}
+	if l := store.listCount(); l != 4 {
+		t.Fatalf("rpm_metadata read %d times, want one per repo", l)
+	}
+}
+
+// TestLocalRepodataWakeBurstBuildsOnce uploads several packages in quick
+// succession: the debounce folds their wakes into one rebuild holding them all.
+func TestLocalRepodataWakeBurstBuildsOnce(t *testing.T) {
+	store, blobs := newLocalStore(localRepo), newMemBlobs()
+	b, p := localPod(store, blobs)
+	b.debounce = 200 * time.Millisecond
+	b.every = time.Hour
+	runPod(t, b)
+	waitFor(t, func() bool { return store.builds(localRepo) == 1 })
+
+	names := []string{"alpha", "beta", "gamma", "delta"}
+	for _, name := range names {
+		addLocalPkg(t, store, localRepo, name)
+		b.Wake(localRepo)
+	}
+	if n := store.builds(localRepo); n != 1 {
+		t.Fatalf("rebuilt before the debounce passed: builds = %d", n)
+	}
+	waitFor(t, func() bool { return store.builds(localRepo) == 2 })
+	time.Sleep(3 * b.debounce)
+	if n := store.builds(localRepo); n != 2 {
+		t.Fatalf("a burst of %d wakes rebuilt %d times, want once", len(names), n-1)
+	}
+	primary := localPrimary(t, p, store)
+	for _, name := range names {
+		if !strings.Contains(primary, "<name>"+name+"</name>") {
+			t.Errorf("%s missing from the coalesced rebuild", name)
+		}
+	}
+}
+
+// TestLocalRepodataWakeWaitsForDebounce keeps a woken repo pending until its
+// debounce passes, and a second wake does not push it back.
+func TestLocalRepodataWakeWaitsForDebounce(t *testing.T) {
+	store, blobs := newLocalStore(localRepo), newMemBlobs()
+	b, _ := localPod(store, blobs)
+	b.debounce = 50 * time.Millisecond
+	b.Wake(localRepo)
+	first, _ := b.nextDue()
+	b.Wake(localRepo)
+	if due := b.drainDue(context.Background()); len(due) != 0 {
+		t.Fatalf("drained %v before the debounce passed", due)
+	}
+	if again, _ := b.nextDue(); !again.Equal(first) {
+		t.Fatal("a repeated wake postponed the pending build")
+	}
+	time.Sleep(b.debounce)
+	if due := b.drainDue(context.Background()); !slices.Equal(due, []string{localRepo}) {
+		t.Fatalf("drained %v, want [%s]", due, localRepo)
+	}
+	if store.builds(localRepo) != 1 || len(b.pendingRepos()) != 0 {
+		t.Fatal("due wake was not built and cleared")
+	}
+}
+
+// TestLocalRepodataRunBindsRegisteredProvider covers the production wiring:
+// Run binds the registered rpm provider so local repos serve from the shared
+// cache, and unbinds it when the builder stops.
+func TestLocalRepodataRunBindsRegisteredProvider(t *testing.T) {
+	reg, err := provider.Get(models.PackageRPM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p := reg.(*Provider)
+	b := NewLocalRepodata(newLocalStore(), newMemBlobs())
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() {
+		b.Run(ctx)
+		close(done)
+	}()
+	waitFor(t, func() bool { return p.local.Load() == b })
+	cancel()
+	<-done
+	if p.local.Load() != nil {
+		t.Fatal("stopped builder left bound to the registered provider")
+	}
+}
+
+// TestLocalRepodataColdWaitEndsWithClient stops a cold request's wait as soon
+// as its client goes, rather than holding the handler for the full coldWait.
+func TestLocalRepodataColdWaitEndsWithClient(t *testing.T) {
+	store, blobs := newLocalStore(localRepo), newMemBlobs()
+	b, p := localPod(store, blobs)
+	b.coldWait = time.Minute
+	ctx, cancel := context.WithCancel(context.Background())
+	time.AfterFunc(50*time.Millisecond, cancel)
+
+	start := time.Now()
+	rec := httptest.NewRecorder()
+	p.ServeLocalIndex(rec, httptest.NewRequestWithContext(ctx, http.MethodGet, "/repodata/repomd.xml", nil), store, localRepo, "repodata/repomd.xml")
+	if took := time.Since(start); took > 10*time.Second {
+		t.Fatalf("cold wait outlived its client by %v", took)
+	}
+	if rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("code %d, want 503", rec.Code)
+	}
 }

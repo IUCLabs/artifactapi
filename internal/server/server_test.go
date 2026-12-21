@@ -84,13 +84,18 @@ func TestMain(m *testing.M) {
 	}
 	testSrv = srv
 	bgCtx, bgCancel := context.WithCancel(ctx)
-	go srv.rpmLocal.Run(bgCtx)
+	bgDone := make(chan struct{})
+	go func() {
+		srv.rpmLocal.Run(bgCtx)
+		close(bgDone)
+	}()
 	testTS = httptest.NewServer(srv.router)
 	upstream = httptest.NewServer(http.HandlerFunc(mockUpstream))
 
 	code := m.Run()
 
 	bgCancel()
+	<-bgDone
 	testTS.Close()
 	upstream.Close()
 	termMinio()
@@ -393,8 +398,8 @@ func TestServerLocalRPMRepodata(t *testing.T) {
 
 	var built bool
 	if err := testSrv.db.Pool.QueryRow(context.Background(),
-		`SELECT repomd_hash IS NOT NULL FROM github_rpm_repodata WHERE remote_name = 'srv-rpm'`).Scan(&built); err != nil || !built {
-		t.Fatalf("local repodata not recorded in github_rpm_repodata: built=%v err=%v", built, err)
+		`SELECT repomd_hash IS NOT NULL FROM rpm_repodata WHERE remote_name = 'srv-rpm'`).Scan(&built); err != nil || !built {
+		t.Fatalf("local repodata not recorded in rpm_repodata: built=%v err=%v", built, err)
 	}
 
 	if resp, b := req(t, "DELETE", "/api/v2/remotes/srv-rpm/files/Packages/e2e-testpkg-1.0-1.noarch.rpm", ""); resp.StatusCode != 204 {
@@ -423,7 +428,7 @@ func TestServerVirtualServesLocalRPMFromCache(t *testing.T) {
 			INSERT INTO rpm_metadata (repo_name, file_path, content_hash, name, version, release, arch)
 			VALUES ('srv-rpm-vm', 'Packages/unbuilt-1-1.noarch.rpm', 'sha256:unbuilt', 'unbuiltpkg', '1', '1', 'noarch')
 			RETURNING id)
-		UPDATE github_rpm_repodata SET fp_count = fp_count + 1, fp_max_id = (SELECT id FROM ins) WHERE remote_name = 'srv-rpm-vm'
+		UPDATE rpm_repodata SET fp_count = fp_count + 1, fp_max_id = (SELECT id FROM ins) WHERE remote_name = 'srv-rpm-vm'
 	`); err != nil {
 		t.Fatal(err)
 	}
@@ -435,6 +440,37 @@ func TestServerVirtualServesLocalRPMFromCache(t *testing.T) {
 	primary := awaitPrimary(t, "/api/v1/virtual/srv-vrpm", "merged index", func(p string) bool { return strings.Contains(p, "<name>cachedpkg</name>") })
 	if strings.Contains(primary, "unbuiltpkg") {
 		t.Fatal("virtual built its local member's repodata per request instead of reading the published set")
+	}
+}
+
+// TestServerVirtualWaitsForColdLocalRPMMember asks a virtual for its index
+// while its local member has never been built: the member's request wakes the
+// builder and waits for it, so the first answer already lists the upload.
+func TestServerVirtualWaitsForColdLocalRPMMember(t *testing.T) {
+	requireStack(t)
+	if resp, b := req(t, "POST", "/api/v2/remotes", `{"name":"srv-rpm-cold","package_type":"rpm","repo_type":"local"}`); resp.StatusCode != 201 {
+		t.Fatalf("create rpm local: %d %s", resp.StatusCode, b)
+	}
+	defer req(t, "DELETE", "/api/v2/remotes/srv-rpm-cold", "")
+	if resp, b := req(t, "POST", "/api/v2/virtuals", `{"name":"srv-vrpm-cold","package_type":"rpm","members":["srv-rpm-cold"]}`); resp.StatusCode != 201 {
+		t.Fatalf("create virtual: %d %s", resp.StatusCode, b)
+	}
+	defer req(t, "DELETE", "/api/v2/virtuals/srv-vrpm-cold", "")
+	if resp, b := put(t, "/api/v2/remotes/srv-rpm-cold/files/coldpkg-1.0-1.noarch.rpm", testsupport.MinimalRPM("coldpkg", "1.0", "1", "noarch")); resp.StatusCode != 201 {
+		t.Fatalf("upload rpm: %d %s", resp.StatusCode, b)
+	}
+
+	var built bool
+	if err := testSrv.db.Pool.QueryRow(context.Background(),
+		`SELECT EXISTS (SELECT 1 FROM rpm_repodata WHERE remote_name = 'srv-rpm-cold' AND repomd_hash IS NOT NULL)`).Scan(&built); err != nil {
+		t.Fatal(err)
+	}
+	if built {
+		t.Skip("a periodic sweep built the member before the virtual asked")
+	}
+	primary := rpmPrimary(t, "/api/v1/virtual/srv-vrpm-cold")
+	if !strings.Contains(primary, "<name>coldpkg</name>") {
+		t.Fatalf("virtual over a cold local member did not wait for its build: %q", primary)
 	}
 }
 

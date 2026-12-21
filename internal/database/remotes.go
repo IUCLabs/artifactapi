@@ -122,7 +122,7 @@ func (db *DB) UpdateRemote(ctx context.Context, r *models.Remote) error {
 		}
 		if !r.CacheRepodata || !oldCache {
 			if _, err := tx.Exec(ctx, `
-				DELETE FROM github_rpm_repodata
+				DELETE FROM rpm_repodata
 				 WHERE remote_name = $1
 				   AND NOT EXISTS (SELECT 1 FROM remotes r WHERE r.name = $1 AND `+localRPMRemote+`)
 			`, r.Name); err != nil {

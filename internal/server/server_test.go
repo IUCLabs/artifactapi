@@ -428,9 +428,15 @@ func TestServerVirtualServesLocalRPMFromCache(t *testing.T) {
 			INSERT INTO rpm_metadata (repo_name, file_path, content_hash, name, version, release, arch)
 			VALUES ('srv-rpm-vm', 'Packages/unbuilt-1-1.noarch.rpm', 'sha256:unbuilt', 'unbuiltpkg', '1', '1', 'noarch')
 			RETURNING id)
-		UPDATE rpm_repodata SET fp_count = fp_count + 1, fp_max_id = (SELECT id FROM ins) WHERE remote_name = 'srv-rpm-vm'
+		UPDATE rpm_repodata SET fp_generation = fp_generation + 1 FROM ins WHERE remote_name = 'srv-rpm-vm'
 	`); err != nil {
 		t.Fatal(err)
+	}
+	var current bool
+	if err := testSrv.db.Pool.QueryRow(context.Background(), `
+		SELECT g.fp_generation = n.generation FROM rpm_repodata g JOIN rpm_metadata_generation n ON n.repo_name = g.remote_name
+		 WHERE g.remote_name = 'srv-rpm-vm'`).Scan(&current); err != nil || !current {
+		t.Fatalf("hand-inserted row left the set looking stale: current=%v err=%v", current, err)
 	}
 
 	if resp, b := req(t, "POST", "/api/v2/virtuals", `{"name":"srv-vrpm","package_type":"rpm","members":["srv-rpm-vm"]}`); resp.StatusCode != 201 {

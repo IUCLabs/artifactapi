@@ -50,7 +50,11 @@ func (db *DB) RPMRepodata(ctx context.Context, remoteName string) (*provider.RPM
 // re-reads cache_repodata instead of re-inserting the row that UpdateRemote
 // just dropped.
 func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner string, lease time.Duration) (bool, error) {
-	row := db.Pool.QueryRow(ctx, `
+	return claimRPMRepodataBuild(ctx, db.Pool, remoteName, owner, lease)
+}
+
+func claimRPMRepodataBuild(ctx context.Context, q querier, remoteName, owner string, lease time.Duration) (bool, error) {
+	row := q.QueryRow(ctx, `
 		INSERT INTO rpm_repodata AS g (remote_name, build_lease_owner, build_lease_expires)
 		SELECT r.name, $2, now() + make_interval(secs => $3)
 		  FROM remotes r
@@ -99,7 +103,7 @@ func (db *DB) ListLocalRPMRepos(ctx context.Context) ([]string, error) {
 func (db *DB) PublishRPMRepodata(ctx context.Context, remoteName, owner string, idx provider.RPMRepodataIndex) (bool, error) {
 	tag, err := db.Pool.Exec(ctx, `
 		UPDATE rpm_repodata
-		   SET fp_generation = $3,
+		   SET fp_generation = $3, fp_count = NULL, fp_max_id = NULL,
 		       prev_primary_hash   = CASE WHEN primary_hash   IS DISTINCT FROM $5 THEN primary_hash   ELSE prev_primary_hash   END,
 		       prev_filelists_hash = CASE WHEN filelists_hash IS DISTINCT FROM $6 THEN filelists_hash ELSE prev_filelists_hash END,
 		       prev_other_hash     = CASE WHEN other_hash     IS DISTINCT FROM $7 THEN other_hash     ELSE prev_other_hash     END,

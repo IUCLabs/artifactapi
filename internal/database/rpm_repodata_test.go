@@ -1,8 +1,10 @@
 package database
 
 import (
+	"fmt"
 	"slices"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -173,7 +175,7 @@ func TestRPMRepodataBuildLease(t *testing.T) {
 	}
 	cur, _ := testDB.RPMRepodata(ctx(), name)
 	if cur == nil || cur.Generation != -1 || cur.Repomd != set2.Repomd {
-		t.Fatalf("invalidated set = %+v, want served with count -1", cur)
+		t.Fatalf("invalidated set = %+v, want served with generation -1", cur)
 	}
 	mustClaimBuild(t, name, "d", lease, true)
 	mustPublish(t, name, "d", set2)
@@ -662,4 +664,65 @@ func TestRPMRepodataGitHubClaimTracksGeneration(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustClaimBuild(t, name, "a", lease, true)
+}
+
+// Parallel writers on one repo: every real insert and delete bumps the
+// generation exactly once, and duplicate or missing-row writes not at all.
+func TestRPMMetadataGenerationConcurrentWrites(t *testing.T) {
+	requireDB(t)
+	name := "rd-conc-" + time.Now().Format("150405.000000")
+	seedLocalRemote(t, name, models.PackageRPM)
+	const n = 20
+	for i := range n {
+		insertRPMRow(t, name, fmt.Sprintf("old%d", i))
+	}
+	base := generation(t, name)
+
+	var wg sync.WaitGroup
+	errs := make(chan error, 6*n)
+	for i := range n {
+		for range 2 {
+			wg.Add(3)
+			go func() {
+				defer wg.Done()
+				errs <- testDB.InsertRPMMetadata(ctx(), &provider.RPMMetadata{
+					RepoName: name, FilePath: fmt.Sprintf("new%d.rpm", i), ContentHash: "sha256:new", Name: "new", Version: "1", Release: "1", Arch: "noarch",
+				})
+			}()
+			go func() {
+				defer wg.Done()
+				errs <- testDB.DeleteRPMMetadata(ctx(), name, fmt.Sprintf("old%d.rpm", i))
+			}()
+			go func() {
+				defer wg.Done()
+				errs <- testDB.DeleteRPMMetadata(ctx(), name, fmt.Sprintf("missing%d.rpm", i))
+			}()
+		}
+	}
+	wg.Wait()
+	close(errs)
+	for err := range errs {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, want := generation(t, name), base+2*n; got != want {
+		t.Fatalf("generation = %d, want %d (%d inserts + %d deletes)", got, want, n, n)
+	}
+}
+
+// DeleteRemote drops the repo's generation with its rows, so a recreated repo
+// starts from zero.
+func TestDeleteRemoteDropsRPMMetadataGeneration(t *testing.T) {
+	requireDB(t)
+	name := "rd-delgen-" + time.Now().Format("150405.000000")
+	seedLocalRemote(t, name, models.PackageRPM)
+	insertRPMRow(t, name, "pkg1")
+	if err := testDB.DeleteRemote(ctx(), name); err != nil {
+		t.Fatal(err)
+	}
+	var rows int
+	if err := testDB.Pool.QueryRow(ctx(), `SELECT count(*) FROM rpm_metadata_generation WHERE repo_name = $1`, name).Scan(&rows); err != nil || rows != 0 {
+		t.Fatalf("rpm_metadata_generation rows after DeleteRemote = %d, err %v", rows, err)
+	}
 }

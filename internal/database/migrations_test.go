@@ -10,10 +10,12 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/IUCLabs/golib/pg"
 
 	"github.com/IUCLabs/artifactapi/migrations"
+	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
 // migrationsDir is the repo's migrations/ directory, relative to this package.
@@ -213,5 +215,55 @@ func TestRenameRPMRepodataMigration(t *testing.T) {
 	want := []string{"rpm_repodata_pkey", "rpm_repodata_pkey", "rpm_repodata_remote_name_fkey"}
 	if !slices.Equal(names, want) {
 		t.Fatalf("constraints and indexes = %v, want %v", names, want)
+	}
+}
+
+// 0021 backfills a generation for every repo with rows and drops built sets'
+// fingerprints. Rewind it inside a rolled-back transaction and apply it twice:
+// seeded repos sit at generation 1 and their published sets are claimable.
+func TestRPMMetadataGenerationMigration(t *testing.T) {
+	requireDB(t)
+	c := context.Background()
+	body, err := migrations.FS.ReadFile("0021_rpm_metadata_generation.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	suffix := time.Now().Format("150405.000000")
+	built, unbuilt := "mig21-built-"+suffix, "mig21-unbuilt-"+suffix
+	seedLocalRemote(t, built, models.PackageRPM)
+	seedLocalRemote(t, unbuilt, models.PackageRPM)
+	insertRPMRow(t, built, "pkg1")
+	insertRPMRow(t, built, "pkg2")
+	insertRPMRow(t, unbuilt, "pkg1")
+	mustClaimBuild(t, built, "a", time.Minute, true)
+	mustPublish(t, built, "a", repodataSet(t, built, generation(t, built)))
+	mustClaimBuild(t, built, "a", time.Minute, false)
+
+	tx, err := testDB.Pool.Begin(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = tx.Rollback(c) }()
+	for _, stmt := range []string{
+		`DROP TRIGGER rpm_metadata_generation_bump ON rpm_metadata`,
+		`DROP FUNCTION bump_rpm_metadata_generation()`,
+		`DROP TABLE rpm_metadata_generation`,
+		`ALTER TABLE rpm_repodata DROP COLUMN fp_generation`,
+		string(body),
+		string(body),
+	} {
+		if _, err := tx.Exec(c, stmt); err != nil {
+			t.Fatalf("%s: %v", strings.SplitN(stmt, "\n", 2)[0], err)
+		}
+	}
+
+	for _, name := range []string{built, unbuilt} {
+		var gen int64
+		if err := tx.QueryRow(c, `SELECT generation FROM rpm_metadata_generation WHERE repo_name = $1`, name).Scan(&gen); err != nil || gen != 1 {
+			t.Fatalf("%s generation = %d, err %v; want 1", name, gen, err)
+		}
+		if ok, err := claimRPMRepodataBuild(c, tx, name, "b", time.Minute); err != nil || !ok {
+			t.Fatalf("%s claim after 0021 = %v, err %v; want true", name, ok, err)
+		}
 	}
 }

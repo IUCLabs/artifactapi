@@ -7,6 +7,7 @@ import (
 
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/storage"
+	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
 // blobGracePeriod is how old an orphaned blob must be before GC will delete
@@ -58,15 +59,9 @@ func (c *Collector) sweep(ctx context.Context) {
 
 	deleted := 0
 	for _, blob := range orphaned {
-		if err := c.store.Delete(ctx, blob.S3Key); err != nil {
-			slog.Warn("gc: delete s3 object", "key", blob.S3Key, "error", err)
-			continue
+		if c.reap(ctx, blob) {
+			deleted++
 		}
-		if err := c.db.DeleteBlob(ctx, blob.ContentHash); err != nil {
-			slog.Warn("gc: delete blob row", "hash", blob.ContentHash, "error", err)
-			continue
-		}
-		deleted++
 	}
 
 	if deleted > 0 || len(orphaned) > 0 {
@@ -76,6 +71,14 @@ func (c *Collector) sweep(ctx context.Context) {
 			"duration_ms", time.Since(start).Milliseconds(),
 		)
 	}
+}
+
+func (c *Collector) reap(ctx context.Context, blob models.Blob) bool {
+	reaped, err := c.db.ReapOrphanedBlob(ctx, blob.ContentHash, blobGracePeriod, c.store.Delete)
+	if err != nil {
+		slog.Warn("gc: reap blob", "hash", blob.ContentHash, "key", blob.S3Key, "error", err)
+	}
+	return reaped
 }
 
 // sweepUploads reaps docker blob-upload staging objects abandoned longer than

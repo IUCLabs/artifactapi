@@ -35,7 +35,9 @@ func (db *DB) RPMRepodata(ctx context.Context, remoteName string) (*provider.RPM
 // current one, whose lease is free or expired and whose failure backoff has
 // passed, so every replica can poll it cheaply and at most one builds. A remote
 // is not built until its first scan has stored rows, so clients never cache an
-// empty index for a new remote.
+// empty index for a new remote. The remote's row is locked FOR SHARE so a claim
+// racing UpdateRemote waits and re-reads cache_repodata instead of re-inserting
+// the row that UpdateRemote just dropped.
 func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner string, lease time.Duration) (bool, error) {
 	row := db.Pool.QueryRow(ctx, `
 		INSERT INTO github_rpm_repodata AS g (remote_name, build_lease_owner, build_lease_expires)
@@ -44,6 +46,7 @@ func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner strin
 		 WHERE r.name = $1 AND r.cache_repodata
 		   AND (EXISTS (SELECT 1 FROM rpm_metadata m WHERE m.repo_name = $1)
 		        OR EXISTS (SELECT 1 FROM github_rpm_repodata e WHERE e.remote_name = $1))
+		   FOR SHARE OF r
 		ON CONFLICT (remote_name) DO UPDATE
 			SET build_lease_owner   = $2,
 			    build_lease_expires = now() + make_interval(secs => $3)
@@ -68,7 +71,8 @@ func (db *DB) ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner strin
 // PublishRPMRepodata records a built set, moves each data file it replaces to
 // the previous set, clears any failure backoff and frees the lease. It returns
 // false when owner no longer holds the lease, leaving a newer owner's result
-// alone. idx's Prev fields are ignored.
+// alone, or when the remote no longer has cache_repodata. idx's Prev fields are
+// ignored.
 func (db *DB) PublishRPMRepodata(ctx context.Context, remoteName, owner string, idx provider.RPMRepodataIndex) (bool, error) {
 	tag, err := db.Pool.Exec(ctx, `
 		UPDATE github_rpm_repodata
@@ -80,6 +84,7 @@ func (db *DB) PublishRPMRepodata(ctx context.Context, remoteName, owner string, 
 		       built_at = now(), build_lease_owner = '', build_lease_expires = NULL,
 		       build_failures = 0, build_retry_at = NULL
 		 WHERE remote_name = $1 AND build_lease_owner = $2
+		   AND EXISTS (SELECT 1 FROM remotes r WHERE r.name = $1 AND r.cache_repodata)
 	`, remoteName, owner, idx.Count, idx.MaxID, idx.Repomd, idx.Primary, idx.Filelists, idx.Other)
 	if err != nil {
 		return false, err
@@ -98,6 +103,16 @@ func (db *DB) ReleaseRPMRepodataBuild(ctx context.Context, remoteName, owner str
 		       build_retry_at = now() + make_interval(secs => LEAST($3 * power(2, LEAST(build_failures, 20)), $4))
 		 WHERE remote_name = $1 AND build_lease_owner = $2
 	`, remoteName, owner, backoff.Seconds(), maxBackoff.Seconds())
+	return err
+}
+
+// AbandonRPMRepodataBuild frees a lease whose build was cut short by shutdown,
+// without counting a failure, so another replica can build at once.
+func (db *DB) AbandonRPMRepodataBuild(ctx context.Context, remoteName, owner string) error {
+	_, err := db.Pool.Exec(ctx, `
+		UPDATE github_rpm_repodata SET build_lease_owner = '', build_lease_expires = NULL
+		 WHERE remote_name = $1 AND build_lease_owner = $2
+	`, remoteName, owner)
 	return err
 }
 

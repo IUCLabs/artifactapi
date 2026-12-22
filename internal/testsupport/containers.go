@@ -2,7 +2,8 @@
 // MinIO) for integration-style unit tests. It is only ever imported from
 // *_test.go files, so it never reaches the production binary. Each Start*
 // function returns a connection detail plus a terminate func; callers wire
-// them up in a TestMain and skip the package's tests when Docker is absent.
+// them up in a TestMain and skip the package's tests when Docker is absent,
+// unless built with -tags=requirecontainers, where a failed start panics.
 package testsupport
 
 import (
@@ -16,6 +17,16 @@ import (
 	tcredis "github.com/testcontainers/testcontainers-go/modules/redis"
 	"github.com/testcontainers/testcontainers-go/wait"
 )
+
+// set by the requirecontainers build tag so CI fails instead of skipping
+var requireContainers bool
+
+func checkStart(name string, err error) error {
+	if err != nil && requireContainers {
+		panic(fmt.Sprintf("testsupport: %s container did not start and requirecontainers is set: %v", name, err))
+	}
+	return err
+}
 
 func init() {
 	// The Ryuk reaper container cannot start in this environment; each Start*
@@ -40,7 +51,7 @@ func StartPostgres(ctx context.Context) (dsn string, terminate func(), err error
 				WithStartupTimeout(60*time.Second),
 		),
 	)
-	if err != nil {
+	if err = checkStart("postgres", err); err != nil {
 		return "", nil, err
 	}
 	host, _ := c.Host(ctx)
@@ -57,7 +68,7 @@ func StartRedis(ctx context.Context) (url string, terminate func(), err error) {
 			wait.ForListeningPort("6379/tcp").WithStartupTimeout(60*time.Second),
 		),
 	)
-	if err != nil {
+	if err = checkStart("redis", err); err != nil {
 		return "", nil, err
 	}
 	host, _ := c.Host(ctx)
@@ -88,7 +99,7 @@ func StartMinio(ctx context.Context) (conn MinioConn, terminate func(), err erro
 		},
 		Started: true,
 	})
-	if err != nil {
+	if err = checkStart("minio", err); err != nil {
 		return MinioConn{}, nil, err
 	}
 	host, _ := c.Host(ctx)

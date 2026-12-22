@@ -427,7 +427,7 @@ additive and idempotent for the same reason; a test enforces it.
 
 ```bash
 make build       # Build binary
-make test        # Unit tests
+make test        # Unit tests (CI adds -tags=requirecontainers: fail, not skip, when Docker is absent)
 make e2e         # E2E tests (needs Docker; E2E_IMAGE_REGISTRY overrides the docker.io prefix for Docker Hub images)
 make lint        # golangci-lint + go vet
 make fmt         # gofmt + goimports

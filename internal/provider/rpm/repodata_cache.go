@@ -31,17 +31,58 @@ const (
 	repodataRetryMax    = 10 * time.Minute
 )
 
-// RepodataIndex is the shared per-repo record of the current built repodata
-// and the lease of the replica rebuilding it. *database.DB satisfies it.
+// RepodataSets is a name-keyed shared record of the current built repodata set
+// and the lease of the replica rebuilding it. ClaimRPMRepodataBuild takes the
+// lease only when name's published set was built from a fingerprint other than
+// fingerprint, which Refresh reads once and also hands to the build and
+// records on publish. A virtual's store adapts its own rows to it.
+type RepodataSets interface {
+	RPMRepodata(ctx context.Context, name string) (*provider.RPMRepodataIndex, error)
+	ClaimRPMRepodataBuild(ctx context.Context, name, fingerprint, owner string, lease time.Duration) (bool, error)
+	PublishRPMRepodata(ctx context.Context, name, owner string, idx provider.RPMRepodataIndex) (bool, error)
+	ReleaseRPMRepodataBuild(ctx context.Context, name, owner string, backoff, maxBackoff time.Duration) error
+	AbandonRPMRepodataBuild(ctx context.Context, name, owner string) error
+	InvalidateRPMRepodata(ctx context.Context, name, hash string) (bool, error)
+}
+
+// RepodataIndex is the shared per-repo record built from rpm_metadata.
+// *database.DB satisfies it; metadataSets adapts it to RepodataSets.
 type RepodataIndex interface {
 	rpmFingerprinter
-	RPMRepodata(ctx context.Context, remoteName string) (*provider.RPMRepodataIndex, error)
-	ClaimRPMRepodataBuild(ctx context.Context, remoteName, owner string, lease time.Duration) (bool, error)
-	PublishRPMRepodata(ctx context.Context, remoteName, owner string, idx provider.RPMRepodataIndex) (bool, error)
-	ReleaseRPMRepodataBuild(ctx context.Context, remoteName, owner string, backoff, maxBackoff time.Duration) error
-	AbandonRPMRepodataBuild(ctx context.Context, remoteName, owner string) error
-	InvalidateRPMRepodata(ctx context.Context, remoteName, hash string) (bool, error)
+	RPMRepodata(ctx context.Context, name string) (*provider.RPMRepodataIndex, error)
+	ClaimRPMRepodataBuild(ctx context.Context, name, owner string, lease time.Duration) (bool, error)
+	PublishRPMRepodata(ctx context.Context, name, owner string, idx provider.RPMRepodataIndex) (bool, error)
+	ReleaseRPMRepodataBuild(ctx context.Context, name, owner string, backoff, maxBackoff time.Duration) error
+	AbandonRPMRepodataBuild(ctx context.Context, name, owner string) error
+	InvalidateRPMRepodata(ctx context.Context, name, hash string) (bool, error)
 }
+
+// metadataSets adapts a RepodataIndex to RepodataSets. Its claim compares
+// rpm_metadata's generation in SQL as it takes the lease, so it runs with no
+// fingerprint func and its build reads the generation itself: reading it ahead
+// of the claim would add a query to every poll and move a read error ahead of
+// the lease, losing its backoff.
+type metadataSets struct{ RepodataIndex }
+
+func (s metadataSets) ClaimRPMRepodataBuild(ctx context.Context, name, _, owner string, lease time.Duration) (bool, error) {
+	return s.RepodataIndex.ClaimRPMRepodataBuild(ctx, name, owner, lease)
+}
+
+// RepodataFiles is one built set's file bodies. Generation is recorded on
+// publish as the rpm_metadata state the set was built from.
+type RepodataFiles struct {
+	Generation                        int64
+	Repomd, Primary, Filelists, Other []byte
+}
+
+// RepodataFingerprintFunc reads name's current fingerprint: the state a build
+// would read, cheaply summarised.
+type RepodataFingerprintFunc func(ctx context.Context, name string) (string, error)
+
+// RepodataBuildFunc builds name's set from the state fingerprint summarises.
+// Its data is read after fingerprint was, so a concurrent change costs at most
+// one extra rebuild.
+type RepodataBuildFunc func(ctx context.Context, name, fingerprint string) (RepodataFiles, error)
 
 // RepodataBlobs stores repodata files by content hash (sha256:<hex>) where every
 // replica can read them.
@@ -93,25 +134,29 @@ func (b *s3RepodataBlobs) Open(ctx context.Context, hash string) (io.ReadCloser,
 	return rc, info.Size, nil
 }
 
-// repodataCache serves and builds a repo's shared repodata: sets of
-// content-addressed blobs named by a per-repo DB row and rebuilt under that
-// row's lease. GitHubProvider uses it for cache_repodata remotes and Provider
-// for every local repo.
-type repodataCache struct {
+// RepodataCache serves and builds shared repodata: sets of content-addressed
+// blobs named by a per-name DB row and rebuilt under that row's lease.
+// GitHubProvider uses it for cache_repodata remotes, Provider for every local
+// repo.
+type RepodataCache struct {
 	blobs RepodataBlobs
 	owner string
 }
 
-func newRepodataCache(blobs RepodataBlobs, owner string) *repodataCache {
-	return &repodataCache{blobs: blobs, owner: owner}
+// NewRepodataCache serves and builds sets in blobs, leasing builds as owner.
+func NewRepodataCache(blobs RepodataBlobs, owner string) *RepodataCache {
+	return &RepodataCache{blobs: blobs, owner: owner}
 }
 
-// repodataHooks lets the caller queue background work: afterRead runs once the
-// published set has been read, and invalidated after a missing blob forced a
-// rebuild.
-type repodataHooks struct {
-	afterRead   func(unpublished bool)
-	invalidated func()
+// LeaseOwner is a per-replica build lease identity for NewRepodataCache.
+func LeaseOwner() string { return leaseOwner() }
+
+// RepodataHooks lets the caller queue background work: AfterRead runs once the
+// published set has been read, and Invalidated after a missing blob forced a
+// rebuild. Either may be nil.
+type RepodataHooks struct {
+	AfterRead   func(unpublished bool)
+	Invalidated func()
 }
 
 // sharedRepodata reports whether remote serves from the shared cache: it asked
@@ -160,17 +205,18 @@ func (f repodataFile) hash(idx *provider.RPMRepodataIndex, tail string) (string,
 	return want, want == cur || want == prev
 }
 
-// serve streams a file of name's published set, however stale. It never
-// builds: a repo with nothing published after coldWait gets a retryable 503
-// while the background builder catches up. r carries the detached context for
-// DB reads; client is the inbound request's, which ends the cold wait.
-func (c *repodataCache) serve(w http.ResponseWriter, r *http.Request, client context.Context, idx RepodataIndex, name, tail string, coldWait time.Duration, hooks repodataHooks) {
+// Serve streams the repodata file tail of name's published set, however stale.
+// It never builds: a name with nothing published after coldWait gets a
+// retryable 503 while the background builder catches up. r carries the
+// detached context for DB reads; client is the inbound request's, which ends
+// the cold wait.
+func (c *RepodataCache) Serve(w http.ResponseWriter, r *http.Request, client context.Context, idx RepodataSets, name, tail string, coldWait time.Duration, hooks RepodataHooks) {
 	file, ok := repodataFileFor(tail)
 	if !ok {
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
-	cur, err := c.await(r.Context(), client, idx, name, coldWait, hooks.afterRead)
+	cur, err := c.await(r.Context(), client, idx, name, coldWait, hooks.AfterRead)
 	if err != nil {
 		writeMetadataError(w, name, err)
 		return
@@ -189,7 +235,7 @@ func (c *repodataCache) serve(w http.ResponseWriter, r *http.Request, client con
 	defer cancel()
 	body, size, err := c.blobs.Open(octx, hash)
 	if err != nil {
-		slog.Warn("rpm repodata: open shared repodata", "remote", name, "error", err)
+		slog.Warn("rpm repodata: open shared repodata", "repo", name, "error", err)
 		if errors.Is(err, errRepodataBlobMissing) {
 			if current, _ := file.pick(cur); hash != current {
 				http.Error(w, "not found", http.StatusNotFound)
@@ -197,10 +243,10 @@ func (c *repodataCache) serve(w http.ResponseWriter, r *http.Request, client con
 			}
 			invalidated, ierr := idx.InvalidateRPMRepodata(r.Context(), name, hash)
 			if ierr != nil {
-				slog.Warn("rpm repodata: invalidate shared repodata", "remote", name, "error", ierr)
+				slog.Warn("rpm repodata: invalidate shared repodata", "repo", name, "error", ierr)
 			}
-			if invalidated {
-				hooks.invalidated()
+			if invalidated && hooks.Invalidated != nil {
+				hooks.Invalidated()
 			}
 		}
 		retryLater(w, "metadata unavailable, retry shortly")
@@ -215,9 +261,11 @@ func (c *repodataCache) serve(w http.ResponseWriter, r *http.Request, client con
 
 // await returns the published repodata, waiting up to coldWait for a first
 // build. It returns nil with no error if none lands in time or the client goes.
-func (c *repodataCache) await(ctx, client context.Context, idx RepodataIndex, name string, coldWait time.Duration, afterRead func(unpublished bool)) (*provider.RPMRepodataIndex, error) {
+func (c *RepodataCache) await(ctx, client context.Context, idx RepodataSets, name string, coldWait time.Duration, afterRead func(unpublished bool)) (*provider.RPMRepodataIndex, error) {
 	cur, err := idx.RPMRepodata(ctx, name)
-	afterRead(err == nil && cur == nil)
+	if afterRead != nil {
+		afterRead(err == nil && cur == nil)
+	}
 	deadline := time.Now().Add(coldWait)
 	for err == nil && cur == nil && time.Now().Before(deadline) {
 		select {
@@ -237,21 +285,31 @@ func retryLater(w http.ResponseWriter, msg string) {
 	http.Error(w, msg, http.StatusServiceUnavailable)
 }
 
-// unpublished reports whether name has no published set yet. A read error
+// Unpublished reports whether name has no published set yet. A read error
 // reports false, leaving the build to its usual turn.
-func (c *repodataCache) unpublished(ctx context.Context, idx RepodataIndex, name string) bool {
+func (c *RepodataCache) Unpublished(ctx context.Context, idx RepodataSets, name string) bool {
 	cur, err := idx.RPMRepodata(ctx, name)
 	return err == nil && cur == nil
 }
 
-// refresh rebuilds name's shared repodata when its rpm_metadata moved since the
-// last build. The DB lease makes this one task per repo across replicas; a
-// replica that loses the claim, or whose repo is still backing off a failed
-// build, does nothing.
-func (c *repodataCache) refresh(ctx context.Context, idx RepodataIndex, rows provider.RPMMetadataReader, name string) {
-	claimed, err := idx.ClaimRPMRepodataBuild(ctx, name, c.owner, repodataBuildLease)
+// Refresh rebuilds name's shared repodata with build when idx's claim finds it
+// stale. fingerprint, when set, is read once before the claim; a read error is
+// logged and the name retried on its next turn, with no lease taken to back
+// off. The DB lease makes this one task per name across replicas; a replica
+// that loses the claim, or whose name is still backing off a failed build,
+// does nothing.
+func (c *RepodataCache) Refresh(ctx context.Context, idx RepodataSets, name string, fingerprint RepodataFingerprintFunc, build RepodataBuildFunc) {
+	var fp string
+	if fingerprint != nil {
+		var err error
+		if fp, err = fingerprint(ctx, name); err != nil {
+			slog.Error("rpm repodata: fingerprint", "repo", name, "error", err)
+			return
+		}
+	}
+	claimed, err := idx.ClaimRPMRepodataBuild(ctx, name, fp, c.owner, repodataBuildLease)
 	if err != nil {
-		slog.Error("rpm repodata: claim build", "remote", name, "error", err)
+		slog.Error("rpm repodata: claim build", "repo", name, "error", err)
 		return
 	}
 	if !claimed {
@@ -263,58 +321,70 @@ func (c *repodataCache) refresh(ctx context.Context, idx RepodataIndex, rows pro
 	defer cancel()
 	var published bool
 	err = provider.Recover(func() (err error) {
-		published, err = c.build(bctx, idx, rows, name)
+		published, err = c.build(bctx, idx, name, fp, build)
 		return err
 	})
 	if err != nil {
 		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
 		defer relCancel()
 		if ctx.Err() != nil {
-			slog.Info("rpm repodata: build cancelled", "remote", name, "error", err)
+			slog.Info("rpm repodata: build cancelled", "repo", name, "error", err)
 			if err := idx.AbandonRPMRepodataBuild(relCtx, name, c.owner); err != nil {
-				slog.Warn("rpm repodata: free lease", "remote", name, "error", err)
+				slog.Warn("rpm repodata: free lease", "repo", name, "error", err)
 			}
 			return
 		}
-		slog.Error("rpm repodata: build", "remote", name, "error", err)
+		slog.Error("rpm repodata: build", "repo", name, "error", err)
 		if err := idx.ReleaseRPMRepodataBuild(relCtx, name, c.owner, repodataRetryBase, repodataRetryMax); err != nil {
-			slog.Warn("rpm repodata: release lease", "remote", name, "error", err)
+			slog.Warn("rpm repodata: release lease", "repo", name, "error", err)
 		}
 		return
 	}
 	if !published {
-		slog.Warn("rpm repodata: lease lost before publish", "remote", name)
+		slog.Warn("rpm repodata: lease lost before publish", "repo", name)
 		return
 	}
-	slog.Info("rpm repodata: built", "remote", name, "duration_ms", time.Since(start).Milliseconds())
+	slog.Info("rpm repodata: built", "repo", name, "duration_ms", time.Since(start).Milliseconds())
 }
 
-func (c *repodataCache) build(ctx context.Context, idx RepodataIndex, rows provider.RPMMetadataReader, name string) (bool, error) {
-	_, gen, err := idx.RPMMetadataFingerprint(ctx, name)
+func (c *RepodataCache) build(ctx context.Context, idx RepodataSets, name, fingerprint string, build RepodataBuildFunc) (bool, error) {
+	files, err := build(ctx, name, fingerprint)
 	if err != nil {
 		return false, err
 	}
-	// Generation and rows commit together, so rows read after it are at least
-	// as new; the worst case is one extra rebuild.
-	metas, err := rows.ListRPMMetadataEntries(ctx, name)
-	if err != nil {
-		return false, err
-	}
-	rd := buildRepodata(metas)
-	rec := provider.RPMRepodataIndex{Generation: gen}
+	rec := provider.RPMRepodataIndex{Generation: files.Generation, Fingerprint: fingerprint}
 	for _, f := range []struct {
 		dst  *string
 		data []byte
 		ct   string
 	}{
-		{&rec.Primary, rd.primary, "application/gzip"},
-		{&rec.Filelists, rd.filelists, "application/gzip"},
-		{&rec.Other, rd.other, "application/gzip"},
-		{&rec.Repomd, rd.repomd, "application/xml"},
+		{&rec.Primary, files.Primary, "application/gzip"},
+		{&rec.Filelists, files.Filelists, "application/gzip"},
+		{&rec.Other, files.Other, "application/gzip"},
+		{&rec.Repomd, files.Repomd, "application/xml"},
 	} {
 		if *f.dst, err = c.blobs.Put(ctx, f.data, f.ct); err != nil {
 			return false, err
 		}
 	}
 	return idx.PublishRPMRepodata(ctx, name, c.owner, rec)
+}
+
+// metadataBuild builds a repo's set from its rpm_metadata rows. It runs under
+// metadataSets, so it reads the generation itself rather than taking one.
+func metadataBuild(fp rpmFingerprinter, rows provider.RPMMetadataReader) RepodataBuildFunc {
+	return func(ctx context.Context, name, _ string) (RepodataFiles, error) {
+		_, gen, err := fp.RPMMetadataFingerprint(ctx, name)
+		if err != nil {
+			return RepodataFiles{}, err
+		}
+		// Generation and rows commit together, so rows read after it are at least
+		// as new; the worst case is one extra rebuild.
+		metas, err := rows.ListRPMMetadataEntries(ctx, name)
+		if err != nil {
+			return RepodataFiles{}, err
+		}
+		rd := buildRepodata(metas)
+		return RepodataFiles{Generation: gen, Repomd: rd.repomd, Primary: rd.primary, Filelists: rd.filelists, Other: rd.other}, nil
+	}
 }

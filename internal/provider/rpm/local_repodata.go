@@ -38,7 +38,7 @@ type LocalRepodataStore interface {
 // after an upload or delete.
 type LocalRepodata struct {
 	store    LocalRepodataStore
-	cache    *repodataCache
+	cache    *RepodataCache
 	every    time.Duration
 	coldWait time.Duration
 	debounce time.Duration
@@ -53,7 +53,7 @@ type LocalRepodata struct {
 func NewLocalRepodata(store LocalRepodataStore, blobs RepodataBlobs) *LocalRepodata {
 	return &LocalRepodata{
 		store:    store,
-		cache:    newRepodataCache(blobs, leaseOwner()),
+		cache:    NewRepodataCache(blobs, leaseOwner()),
 		every:    localRepodataEvery,
 		coldWait: localColdWait,
 		debounce: localWakeDebounce,
@@ -181,7 +181,7 @@ func (b *LocalRepodata) sweep(ctx context.Context) {
 }
 
 func (b *LocalRepodata) refresh(ctx context.Context, name string) {
-	b.cache.refresh(ctx, b.store, b.store, name)
+	b.cache.Refresh(ctx, metadataSets{b.store}, name, nil, metadataBuild(b.store, b.store))
 }
 
 // serve streams a repodata file of repo's published set, never building it.
@@ -189,12 +189,12 @@ func (b *LocalRepodata) serve(w http.ResponseWriter, r *http.Request, repo, tail
 	// Detached so a client disconnect never cancels the DB read into a 500.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), defaultServeTimeout)
 	defer cancel()
-	b.cache.serve(w, r.WithContext(sctx), r.Context(), b.store, repo, tail, b.coldWait, repodataHooks{
-		afterRead: func(unpublished bool) {
+	b.cache.Serve(w, r.WithContext(sctx), r.Context(), metadataSets{b.store}, repo, tail, b.coldWait, RepodataHooks{
+		AfterRead: func(unpublished bool) {
 			if unpublished {
 				b.Wake(repo)
 			}
 		},
-		invalidated: func() { b.Wake(repo) },
+		Invalidated: func() { b.Wake(repo) },
 	})
 }

@@ -34,8 +34,11 @@ as [local rpm](local.md#repodata) and the github_rpm
   seconds for the first build, then answers `503` with `Retry-After`.
 - Each replica checks every rpm virtual at startup and every 30 seconds. It
   reads each member's state: the published set of a local rpm repo or a
-  `cache_repodata` github_rpm remote (a database read), or the `repomd.xml` of
-  any other member (fetched through the member's own route, 20 second limit).
+  `cache_repodata` github_rpm remote, the `rpm_metadata` row count and
+  generation of any other github_rpm remote (both database reads), or the
+  `repomd.xml` of a proxied member (fetched through the member's own route, 20
+  second limit). A shared member whose own set is invalidated, or a github_rpm
+  remote not yet synced, is not ready.
   The member list, its order and each member's state make the virtual's
   fingerprint; when it differs from the published set's, one replica claims the
   build lease, merges and publishes. Up to 4 virtuals refresh at once per
@@ -55,13 +58,15 @@ as [local rpm](local.md#repodata) and the github_rpm
 - A member that is not ready (cold, erroring or slow) never shrinks the
   virtual: while a member that fed the published set is not ready, the set is
   kept as is, even if other members change or a missing blob forced a
-  rebuild. Remove a member that stays broken from `members` to let the
+  rebuild. A file whose blob is missing keeps answering `503` until that
+  member is back. Remove a member that stays broken from `members` to let the
   virtual update again.
 - On a cold start the first set is built from the members that are ready, so
   a virtual serves as soon as any member does. A member that becomes ready
   later changes the fingerprint and is merged in on the next check. A virtual
-  with no ready member publishes nothing.
-- A change to any other member shows within about 30 seconds, plus that
+  with no ready member publishes nothing; one with no members, or whose members
+  were all deleted, publishes an empty repo.
+- A change to a proxied member shows within about 30 seconds, plus that
   member's `mutable_ttl`, since its `repomd.xml` is read through its own route.
 - `repomd.xml` is always the current set's. A data file is served only when the
   checksum in its name belongs to the current set or the one it replaced; any

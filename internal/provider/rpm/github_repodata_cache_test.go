@@ -877,13 +877,20 @@ func TestCacheEmptyUsesFingerprint(t *testing.T) {
 }
 
 func TestSharedRepodataPublishNotifies(t *testing.T) {
+	var mu sync.Mutex
 	var got []string
-	unregister := OnPublish(func(repo string) { got = append(got, repo) })
+	unregister := OnPublish(func(repo string) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, repo)
+	})
 	t.Cleanup(unregister)
 	store, blobs, remote := newSharedFixture(t)
 	r := newReplica(store, blobs)
 	r.s.refreshRepodata(context.Background(), remote)
 	r.s.refreshRepodata(context.Background(), remote)
+	mu.Lock()
+	defer mu.Unlock()
 	if strings.Join(got, ",") != remote.Name {
 		t.Fatalf("notified %v, want %s once for the one publish", got, remote.Name)
 	}

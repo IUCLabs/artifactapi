@@ -33,7 +33,9 @@ const (
 	rpmMemberFetchTimeout = 3 * time.Minute
 	// rpmBuildWorkers bounds concurrent refreshes so one slow virtual never
 	// holds up the rest.
-	rpmBuildWorkers       = 4
+	rpmBuildWorkers = 4
+	rpmDBTimeout    = 10 * time.Second
+	// rpmFingerprintVersion must be bumped whenever MergeRPM's output changes.
 	rpmFingerprintVersion = "v1"
 	rpmMemberNotReady     = "-"
 )
@@ -43,6 +45,7 @@ const (
 type RPMRepodataStore interface {
 	ListVirtuals(ctx context.Context) ([]models.Virtual, error)
 	GetVirtual(ctx context.Context, name string) (*models.Virtual, error)
+	RPMMetadataFingerprint(ctx context.Context, repoName string) (count, generation int64, err error)
 	RPMRepodata(ctx context.Context, remoteName string) (*provider.RPMRepodataIndex, error)
 	VirtualRPMRepodata(ctx context.Context, virtualName string) (*provider.RPMRepodataIndex, error)
 	ClaimVirtualRPMRepodataBuild(ctx context.Context, virtualName, fingerprint, published, owner string, lease time.Duration) (bool, error)
@@ -242,7 +245,9 @@ func (b *RPMRepodata) drainDue(ctx context.Context) {
 		if ctx.Err() != nil {
 			return
 		}
-		v, err := b.store.GetVirtual(ctx, name)
+		gctx, cancel := context.WithTimeout(ctx, rpmDBTimeout)
+		v, err := b.store.GetVirtual(gctx, name)
+		cancel()
 		if errors.Is(err, pgx.ErrNoRows) {
 			continue
 		}
@@ -258,7 +263,9 @@ func (b *RPMRepodata) drainDue(ctx context.Context) {
 
 // sweep starts a refresh of every rpm virtual; it never waits for them.
 func (b *RPMRepodata) sweep(ctx context.Context) {
-	virts, err := b.store.ListVirtuals(ctx)
+	lctx, cancel := context.WithTimeout(ctx, rpmDBTimeout)
+	virts, err := b.store.ListVirtuals(lctx)
+	cancel()
 	if err != nil {
 		slog.Error("rpm virtual repodata: list virtuals", "error", err)
 		return
@@ -308,14 +315,17 @@ func (b *RPMRepodata) wait() { b.wg.Wait() }
 // refresh rebuilds v's merged set when its members' state moved, but never
 // while a member that fed the published set is not ready, so it never shrinks.
 func (b *RPMRepodata) refresh(ctx context.Context, v models.Virtual) {
+	// Read before the snapshot, so a set published during it fails the claim.
+	rctx, cancel := context.WithTimeout(ctx, rpmDBTimeout)
+	cur, err := b.store.VirtualRPMRepodata(rctx, v.Name)
+	cancel()
+	if err != nil {
+		slog.Error("rpm virtual repodata: read published set", "virtual", v.Name, "error", err)
+		return
+	}
 	snap := b.snapshot(ctx, v)
 	if len(snap) > 0 && !slices.ContainsFunc(snap, rpmMemberSnap.ready) {
 		slog.Warn("rpm virtual repodata: no member ready", "virtual", v.Name)
-		return
-	}
-	cur, err := b.store.VirtualRPMRepodata(ctx, v.Name)
-	if err != nil {
-		slog.Error("rpm virtual repodata: read published set", "virtual", v.Name, "error", err)
 		return
 	}
 	fp := snap.fingerprint()
@@ -435,7 +445,9 @@ var errMemberGone = errors.New("member remote no longer exists")
 
 func (b *RPMRepodata) memberSnap(ctx context.Context, name string) (rpmMemberSnap, error) {
 	m := rpmMemberSnap{name: name}
-	remote, err := b.engine.getRemote(ctx, name)
+	dctx, cancel := context.WithTimeout(ctx, rpmDBTimeout)
+	defer cancel()
+	remote, err := b.engine.getRemote(dctx, name)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return m, errMemberGone
 	}
@@ -443,15 +455,29 @@ func (b *RPMRepodata) memberSnap(ctx context.Context, name string) (rpmMemberSna
 		return m, fmt.Errorf("remote: %w", err)
 	}
 	m.remote = remote
-	if sharedMember(remote) {
-		idx, err := b.store.RPMRepodata(ctx, name)
+	switch {
+	case sharedMember(remote):
+		idx, err := b.store.RPMRepodata(dctx, name)
 		if err != nil {
 			return m, err
 		}
 		if idx == nil {
 			return m, fmt.Errorf("no published repodata yet")
 		}
+		if idx.Generation < 0 {
+			return m, fmt.Errorf("published repodata invalidated")
+		}
 		m.shared, m.state = idx, memberState(idx.Repomd, remote.UpstreamPool())
+		return m, nil
+	case remote.PackageType == models.PackageGitHubRPM:
+		count, gen, err := b.store.RPMMetadataFingerprint(dctx, name)
+		if err != nil {
+			return m, err
+		}
+		if count == 0 {
+			return m, fmt.Errorf("no metadata synced yet")
+		}
+		m.state = memberState(fmt.Sprintf("rows:%d:%d", count, gen), remote.UpstreamPool())
 		return m, nil
 	}
 	rctx, cancel := context.WithTimeout(ctx, rpmMemberRepomdTimeout)
@@ -482,9 +508,12 @@ func (b *RPMRepodata) build(ctx context.Context, v models.Virtual, snap rpmSnaps
 			defer cancel()
 			var rm *RPMMember
 			var err error
-			if m.shared != nil {
+			switch {
+			case m.shared != nil:
 				rm, err = b.sharedRPMMember(mctx, m)
-			} else {
+			case m.repomd == nil:
+				rm, err = b.metadataRPMMember(mctx, m, v.ParallelFetch)
+			default:
 				rm, err = b.engine.rpmMemberFromRepomd(mctx, *m.remote, m.repomd, v.ParallelFetch)
 			}
 			if err != nil {
@@ -513,6 +542,16 @@ func (b *RPMRepodata) build(ctx context.Context, v models.Virtual, snap rpmSnaps
 		}
 	}
 	return files, nil
+}
+
+// metadataRPMMember fetches a member whose state is its rpm_metadata rows. Its
+// repomd is read after their generation, so it is at least as new.
+func (b *RPMRepodata) metadataRPMMember(ctx context.Context, m rpmMemberSnap, parallel bool) (*RPMMember, error) {
+	repomd, err := b.engine.memberPath(ctx, *m.remote, "repodata/repomd.xml")
+	if err != nil {
+		return nil, err
+	}
+	return b.engine.rpmMemberFromRepomd(ctx, *m.remote, repomd, parallel)
 }
 
 // sharedRPMMember reads the blobs of exactly the set the fingerprint named.

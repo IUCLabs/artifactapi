@@ -31,6 +31,7 @@ type vrStore struct {
 	virtuals  map[string]models.Virtual
 	members   map[string]*provider.RPMRepodataIndex
 	set       map[string]*provider.RPMRepodataIndex
+	rows      map[string][2]int64
 	lease     map[string]string
 	claims    int
 	publishes int
@@ -38,7 +39,7 @@ type vrStore struct {
 }
 
 func newVRStore(virts ...models.Virtual) *vrStore {
-	s := &vrStore{virtuals: map[string]models.Virtual{}, members: map[string]*provider.RPMRepodataIndex{}, set: map[string]*provider.RPMRepodataIndex{}, lease: map[string]string{}}
+	s := &vrStore{virtuals: map[string]models.Virtual{}, members: map[string]*provider.RPMRepodataIndex{}, set: map[string]*provider.RPMRepodataIndex{}, rows: map[string][2]int64{}, lease: map[string]string{}}
 	for _, v := range virts {
 		s.virtuals[v.Name] = v
 	}
@@ -63,6 +64,13 @@ func (s *vrStore) GetVirtual(_ context.Context, name string) (*models.Virtual, e
 		return nil, pgx.ErrNoRows
 	}
 	return &v, nil
+}
+
+func (s *vrStore) RPMMetadataFingerprint(_ context.Context, name string) (int64, int64, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	r := s.rows[name]
+	return r[0], r[1], nil
 }
 
 func (s *vrStore) RPMRepodata(_ context.Context, name string) (*provider.RPMRepodataIndex, error) {
@@ -259,6 +267,18 @@ func (p *vrPod) proxied(name string, pkgs ...string) {
 		"repodata/repomd.xml":                           repomdFor(gz, 1),
 		"repodata/" + sha256Hex(gz) + "-primary.xml.gz": gz,
 	}
+}
+
+// githubRPM adds a github_rpm member without cache_repodata serving pkgs,
+// whose rpm_metadata holds len(pkgs) rows at generation gen.
+func (p *vrPod) githubRPM(name string, gen int64, pkgs ...string) {
+	p.proxied(name, pkgs...)
+	p.mu.Lock()
+	p.remotes[name].RepoType, p.remotes[name].PackageType = "", models.PackageGitHubRPM
+	p.mu.Unlock()
+	p.store.mu.Lock()
+	p.store.rows[name] = [2]int64{int64(len(pkgs)), gen}
+	p.store.mu.Unlock()
 }
 
 func (p *vrPod) setDown(name string, down bool) {
@@ -785,5 +805,109 @@ func TestVirtualRPMRepodataWakeDuringRefreshRunsAgain(t *testing.T) {
 	p.b.wait()
 	if _, ok := p.b.nextDue(); !ok {
 		t.Fatal("a refresh requested mid-run was dropped instead of woken again")
+	}
+}
+
+// memberReadStore reports each member set read, so a test can act between a
+// refresh's snapshot of one member and the rest of it.
+type memberReadStore struct {
+	*vrStore
+	read chan string
+}
+
+func (s *memberReadStore) RPMRepodata(ctx context.Context, name string) (*provider.RPMRepodataIndex, error) {
+	idx, err := s.vrStore.RPMRepodata(ctx, name)
+	s.read <- name
+	return idx, err
+}
+
+// TestVirtualRPMRepodataStaleSnapshotNeverReplacesNewerSet has replica 1
+// snapshot its members, replica 2 publish a newer set meanwhile, and checks
+// replica 1's older snapshot never replaces it.
+func TestVirtualRPMRepodataStaleSnapshotNeverReplacesNewerSet(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "l", "s"))
+	p1, p2 := newVRPod(t, store), newVRPod(t, store)
+	p2.blobs = p1.blobs
+	p2.b.blobs, p2.b.cache = p1.b.blobs, p1.b.cache
+	for _, p := range []*vrPod{p1, p2} {
+		p.local("l")
+		p.proxied("s", pkgXML("baz", "1"))
+	}
+	p1.publishLocal("l", pkgXML("bar", "1"))
+	p1.sweep()
+
+	reads := &memberReadStore{vrStore: store, read: make(chan string, 1)}
+	p1.b.store = reads
+	release := make(chan struct{})
+	p1.mu.Lock()
+	p1.block["s"] = release
+	p1.mu.Unlock()
+	p1.b.sweep(context.Background())
+	if got := <-reads.read; got != "l" {
+		t.Fatalf("read member %q, want l", got)
+	}
+
+	p1.publishLocal("l", pkgXML("bar", "2"))
+	p2.sweep()
+	_, primary := p2.primary("v")
+	wantLocations(t, primary, "l/Packages/bar-2.rpm", "s/Packages/baz-1.rpm")
+	close(release)
+	p1.b.wait()
+	_, primary = p2.primary("v")
+	wantLocations(t, primary, "l/Packages/bar-2.rpm", "s/Packages/baz-1.rpm")
+}
+
+func TestVirtualRPMRepodataMetadataMemberSnapshotsWithoutFetching(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "g"))
+	p := newVRPod(t, store)
+	p.githubRPM("g", 1, pkgXML("foo", "1"))
+	p.sweep()
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "g/Packages/foo-1.rpm")
+
+	fetches := p.memberFetches()
+	p.sweep()
+	if got := p.memberFetches(); got != fetches {
+		t.Fatalf("member fetches %d -> %d, want an unchanged generation read without fetching", fetches, got)
+	}
+
+	p.githubRPM("g", 2, pkgXML("foo", "2"))
+	p.sweep()
+	_, primary = p.primary("v")
+	wantLocations(t, primary, "g/Packages/foo-2.rpm")
+}
+
+func TestVirtualRPMRepodataUnsyncedMetadataMemberNotReady(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "g"))
+	p := newVRPod(t, store)
+	p.githubRPM("g", 0)
+	p.sweep()
+	if claims, _, _ := store.counts(); claims != 0 || p.memberFetches() != 0 {
+		t.Fatalf("claims=%d fetches=%d, want nothing built before the first sync", claims, p.memberFetches())
+	}
+}
+
+// TestVirtualRPMRepodataInvalidatedMemberNotReady checks a shared member whose
+// own set is invalidated, and whose blob is gone, does not block a cold-start
+// publish from the healthy members.
+func TestVirtualRPMRepodataInvalidatedMemberNotReady(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "l"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.local("l")
+	p.publishLocal("l", pkgXML("bar", "1"))
+	store.mu.Lock()
+	idx := store.members["l"]
+	idx.Generation = -1
+	store.mu.Unlock()
+	p.blobs.mu.Lock()
+	delete(p.blobs.m, idx.Primary)
+	p.blobs.mu.Unlock()
+
+	p.sweep()
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm")
+	if _, _, released := store.counts(); released != 0 {
+		t.Fatalf("released=%d, want no failed build", released)
 	}
 }

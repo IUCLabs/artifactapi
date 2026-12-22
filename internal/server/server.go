@@ -50,6 +50,7 @@ type Server struct {
 	gc           *gc.Collector
 	syncer       *rpm.Syncer
 	rpmLocal     *rpm.LocalRepodata
+	helmIndex    *virtual.HelmIndex
 	rpmVirtual   *virtual.RPMRepodata
 	debSyncer    *deb.Syncer
 	alpineSyncer *alpine.Syncer
@@ -118,6 +119,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		Repodata:     repodataBlobs,
 	})
 	localRepodata := rpm.NewLocalRepodata(db, repodataBlobs)
+	helmIndex := virtEngine.EnableHelmIndex(db, repodataBlobs, rpm.LeaseOwner())
 	virtualRepodata := virtual.NewRPMRepodata(virtEngine, db, repodataBlobs)
 	debSyncer := deb.NewSyncer(db, deb.SyncConfig{
 		RatePerSec:   cfg.GitHubSyncRatePerSec,
@@ -166,6 +168,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		gc:           collector,
 		syncer:       syncer,
 		rpmLocal:     localRepodata,
+		helmIndex:    helmIndex,
 		rpmVirtual:   virtualRepodata,
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
@@ -246,6 +249,9 @@ func (s *Server) routes() chi.Router {
 		models.PackageGitHubAlpine: s.alpineSyncer,
 	})
 	virtualsHandler := v2.NewVirtualsHandler(s.db)
+	if s.helmIndex != nil {
+		virtualsHandler.WakeIndex = s.helmIndex.Wake
+	}
 	healthHandler := v2.NewHealthHandler(s.db, s.cache, s.store)
 	if s.vaultHealth != nil {
 		healthHandler.WithVault(s.vaultHealth)
@@ -373,8 +379,8 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 }
 
 // startBackground starts the metrics listener and background loops; the
-// returned func waits for the metrics server, refresh loop and local rpm
-// repodata builder to stop.
+// returned func waits for the metrics server, refresh loop, local rpm
+// repodata builder and helm virtual index builder to stop.
 func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	if err := metrics.RegisterPool(s.db.Pool.Stat); err != nil {
 		return nil, fmt.Errorf("db pool collector: %w", err)
@@ -401,20 +407,27 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	}()
 	go s.gc.Run(ctx)
 	go s.syncer.Run(ctx)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		s.rpmLocal.Run(ctx)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		s.rpmVirtual.Run(ctx)
-	}()
+	startLoops(ctx, &wg, s.builders()...)
 	go s.debSyncer.Run(ctx)
 	go s.alpineSyncer.Run(ctx)
 	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
 	return wg.Wait, nil
+}
+
+// builders are the repodata and index loops; each blocks until ctx ends.
+func (s *Server) builders() []func(context.Context) {
+	return []func(context.Context){s.rpmLocal.Run, s.helmIndex.Run, s.rpmVirtual.Run}
+}
+
+// startLoops runs each loop in its own goroutine tracked by wg.
+func startLoops(ctx context.Context, wg *sync.WaitGroup, loops ...func(context.Context)) {
+	for _, run := range loops {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			run(ctx)
+		}()
+	}
 }
 
 const metricsRefreshInterval = 15 * time.Minute

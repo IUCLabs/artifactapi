@@ -52,8 +52,8 @@ func (db *DB) CreateVirtual(ctx context.Context, v *models.Virtual) error {
 	return err
 }
 
-// UpdateVirtual saves v. Any type change drops its shared rpm repodata row,
-// whose blobs gc then reaps, so a set from an earlier rpm life never returns.
+// UpdateVirtual saves v. Any type change drops its shared rpm repodata and helm
+// index rows, whose blobs gc then reaps, so a set from an earlier life never returns.
 func (db *DB) UpdateVirtual(ctx context.Context, v *models.Virtual) error {
 	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
 		var oldType models.PackageType
@@ -70,7 +70,10 @@ func (db *DB) UpdateVirtual(ctx context.Context, v *models.Virtual) error {
 		if err != nil {
 			return err
 		}
-		_, err = tx.Exec(ctx, `DELETE FROM virtual_rpm_repodata WHERE virtual_name = $1`, v.Name)
+		if _, err = tx.Exec(ctx, `DELETE FROM virtual_rpm_repodata WHERE virtual_name = $1`, v.Name); err != nil {
+			return err
+		}
+		_, err = tx.Exec(ctx, `DELETE FROM virtual_helm_index WHERE virtual_name = $1`, v.Name)
 		return err
 	})
 }

@@ -56,6 +56,8 @@ type Engine struct {
 
 	mergeTTL time.Duration
 
+	helmIndex *HelmIndex
+
 	sf   singleflight.Group
 	mu   sync.Mutex
 	gens map[string]*repoGen
@@ -117,6 +119,11 @@ func (e *Engine) Fetch(ctx context.Context, virt models.Virtual, path string, pr
 		return e.fetchDeb(ctx, virt, path)
 	case models.PackageAlpine:
 		return e.fetchAlpine(ctx, virt, path)
+	}
+
+	if virt.PackageType == models.PackageHelm && e.helmIndex != nil && isHelmIndexPath(path) {
+		body, err := e.helmIndex.Serve(ctx, virt, proxyBaseURL)
+		return body, "text/yaml", err
 	}
 
 	merger, err := GetMerger(virt.PackageType)

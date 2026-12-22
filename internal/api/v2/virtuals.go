@@ -14,6 +14,9 @@ import (
 
 type VirtualsHandler struct {
 	db *database.DB
+	// WakeIndex, when set, is told of each created or updated virtual so its
+	// shared index rebuilds without waiting for the next sweep.
+	WakeIndex func(name string)
 }
 
 func NewVirtualsHandler(db *database.DB) *VirtualsHandler {
@@ -59,6 +62,7 @@ func (h *VirtualsHandler) create(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	h.wake(virt.Name)
 	writeJSON(w, http.StatusCreated, virt)
 }
 
@@ -74,7 +78,14 @@ func (h *VirtualsHandler) update(w http.ResponseWriter, r *http.Request) {
 		http.Error(w, err.Error(), http.StatusInternalServerError)
 		return
 	}
+	h.wake(virt.Name)
 	writeJSON(w, http.StatusOK, virt)
+}
+
+func (h *VirtualsHandler) wake(name string) {
+	if h.WakeIndex != nil {
+		h.WakeIndex(name)
+	}
 }
 
 func (h *VirtualsHandler) del(w http.ResponseWriter, r *http.Request) {

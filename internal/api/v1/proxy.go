@@ -400,6 +400,11 @@ func (h *ProxyHandler) serveVirtual(w http.ResponseWriter, r *http.Request, virt
 		http.Error(w, "not found", http.StatusNotFound)
 		return
 	}
+	if errors.Is(err, virtual.ErrIndexPending) {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "index is being prepared, retry shortly", http.StatusServiceUnavailable)
+		return
+	}
 	if err != nil {
 		slog.Error("virtual fetch failed", "virtual", virt.Name, "path", path, "error", err)
 		http.Error(w, "bad gateway", http.StatusBadGateway)

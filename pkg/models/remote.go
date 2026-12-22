@@ -90,7 +90,7 @@ type Remote struct {
 	QuarantineDays    int  `json:"quarantine_days,omitempty"`
 
 	StaleOnError bool `json:"stale_on_error"`
-	// ServeStale lets an rpm/deb/alpine virtual merge this member's previous
+	// ServeStale lets a deb/alpine virtual merge this member's previous
 	// index while it refreshes in the background.
 	ServeStale bool `json:"serve_stale"`
 

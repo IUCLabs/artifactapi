@@ -5,11 +5,14 @@ package e2e
 import (
 	"archive/zip"
 	"bytes"
+	"compress/gzip"
 	"crypto/sha256"
 	"encoding/base64"
 	"fmt"
 	"io"
 	"net/http"
+	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +23,7 @@ import (
 )
 
 var (
+	imgFedora    = img("library/fedora:44@sha256:15da97ed9aa94dd3d92c3925eb89520f6c80e07ea7ee24cba848d1f8b6912b3e")
 	imgAlma      = img("library/almalinux:9.7@sha256:2d57aea965da8fbda97736ec5125c1b683ce271438038ea1906b2391e89b77d2")
 	imgDebian    = img("library/debian:trixie-slim@sha256:8aa5a7bf5a1955bddbe7d74fcdd0b91ab30e74362a8b73af672b0481b35b44a0")
 	imgAlpine    = img("library/alpine:3.23@sha256:469c9ea410b9215eaee7976ba6c0639039b444be8e5d638f7abbada189971eb2")
@@ -43,6 +47,7 @@ func TestClients(t *testing.T) {
 		test func(t *testing.T)
 	}{
 		{"dnf", testDNF},
+		{"dnf-virtual", testDNFVirtual},
 		{"apt", testAPT},
 		{"apk", testAPK},
 		{"pip", testPip},
@@ -86,6 +91,85 @@ EOF
 dnf -y --setopt=retries=5 install tree
 tree --version
 `}, cached{r, re(`/Packages/tree-[^/]+\.rpm$`)})
+}
+
+// testDNFVirtual installs from an rpm virtual merging a local member and a
+// small upstream repo, one package from each, with stock dnf on Fedora.
+func testDNFVirtual(t *testing.T) {
+	r := withRemote(t, "cl-vrpm-docker", models.PackageRPM, "https://download.docker.com/linux/fedora/44/x86_64/stable")
+	local := withRepo(t, `{"name":"cl-vrpm-local","package_type":"rpm","repo_type":"local"}`, "cl-vrpm-local")
+	const pkg = "e2e-testpkg-1.0-1.noarch.rpm"
+	body, err := os.ReadFile("../e2e-docker/fixtures/rpmrepo/Packages/" + pkg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req, err := http.NewRequest(http.MethodPut, apiURL("/api/v2/remotes/"+local+"/files/"+pkg), bytes.NewReader(body))
+	if err != nil {
+		t.Fatal(err)
+	}
+	resp, err := http.DefaultClient.Do(req)
+	if err != nil {
+		t.Fatalf("upload %s: %v", pkg, err)
+	}
+	b, _ := io.ReadAll(resp.Body)
+	_ = resp.Body.Close()
+	if resp.StatusCode != http.StatusCreated && resp.StatusCode != http.StatusOK {
+		t.Fatalf("upload %s: status %d: %s", pkg, resp.StatusCode, b)
+	}
+	const virt = "cl-vrpm"
+	withVirtualMembers(t, virt, models.PackageRPM, local, r)
+	waitVirtualPrimary(t, virt, "e2e-testpkg", "docker-compose-plugin")
+
+	missThenHit(t, clientRun{image: imgFedora, timeout: 4 * time.Minute, env: map[string]string{"VIRT": virt}, script: `
+rm -f /etc/yum.repos.d/*.repo
+cat > /etc/yum.repos.d/aa.repo <<EOF
+[aa-virt]
+name=aa-virt
+baseurl=$AA/api/v1/virtual/$VIRT/
+gpgcheck=0
+EOF
+# The upstream key is not imported, so verify package digests only.
+echo '%_pkgverify_level digest' > /etc/rpm/macros.aa-e2e
+dnf -y --setopt=retries=5 install docker-compose-plugin e2e-testpkg
+/usr/libexec/docker/cli-plugins/docker-compose version
+rpm -q e2e-testpkg
+`}, cached{r, re(`^Packages/docker-compose-plugin-[^/]+\.rpm$`)})
+}
+
+// waitVirtualPrimary waits for virt's merged primary to list every name, as
+// the background builder merges members as they become ready.
+func waitVirtualPrimary(t *testing.T, virt string, names ...string) {
+	t.Helper()
+	href := re(`repodata/[0-9a-f]{64}-primary\.xml\.gz`)
+	var last string
+	for deadline := time.Now().Add(3 * time.Minute); time.Now().Before(deadline); time.Sleep(2 * time.Second) {
+		md, status := getBody(t, apiURL("/api/v1/virtual/"+virt+"/repodata/repomd.xml"))
+		if status != http.StatusOK {
+			last = fmt.Sprintf("repomd.xml: status %d", status)
+			continue
+		}
+		gz, status := getBody(t, apiURL("/api/v1/virtual/"+virt+"/"+href.FindString(string(md))))
+		if status != http.StatusOK {
+			last = fmt.Sprintf("primary: status %d", status)
+			continue
+		}
+		zr, err := gzip.NewReader(bytes.NewReader(gz))
+		if err != nil {
+			t.Fatalf("primary: %v", err)
+		}
+		primary, err := io.ReadAll(zr)
+		if err != nil {
+			t.Fatalf("primary: %v", err)
+		}
+		missing := slices.DeleteFunc(slices.Clone(names), func(n string) bool {
+			return bytes.Contains(primary, []byte("<name>"+n+"</name>"))
+		})
+		if len(missing) == 0 {
+			return
+		}
+		last = fmt.Sprintf("primary lacks %v", missing)
+	}
+	t.Fatalf("virtual %s never merged %v: %s", virt, names, last)
 }
 
 func testAPT(t *testing.T) {

@@ -305,7 +305,9 @@ func (s *Syncer) refreshRepodata(ctx context.Context, remote models.Remote) {
 	if !ok || s.prov.repodata == nil {
 		return
 	}
-	s.prov.repodata.Refresh(ctx, metadataSets{idx}, remote.Name, nil, metadataBuild(idx, s.store))
+	if s.prov.repodata.Refresh(ctx, metadataSets{idx}, remote.Name, nil, metadataBuild(idx, s.store)) {
+		notifyPublished(remote.Name)
+	}
 }
 
 // leaseOwner is a per-replica identity for the lease: hostname plus a random

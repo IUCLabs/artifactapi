@@ -4,9 +4,10 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"regexp"
 	"strings"
-	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -14,16 +15,10 @@ import (
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
-func fakeEngine(members map[string]*RPMMember) *Engine {
+func fakeEngine() *Engine {
 	return &Engine{
 		getRemote: func(_ context.Context, name string) (*models.Remote, error) {
 			return &models.Remote{Name: name, RepoType: models.RepoTypeRemote}, nil
-		},
-		rpmMember: func(_ context.Context, name string, _ bool) (*RPMMember, error) {
-			if m := members[name]; m != nil {
-				return m, nil
-			}
-			return nil, errors.New("upstream down")
 		},
 	}
 }
@@ -32,109 +27,35 @@ func rpmVirt(members ...string) models.Virtual {
 	return models.Virtual{Name: "v", PackageType: models.PackageRPM, Members: members}
 }
 
-func TestFetchRPMFailsClosed(t *testing.T) {
-	e := fakeEngine(map[string]*RPMMember{
-		"a": {RemoteName: "a", Data: map[string][]byte{"primary": primaryXML(primaryPkgXML("foo", "1", "aaa", "foo.rpm"))}},
-	})
-	_, _, err := e.Fetch(context.Background(), rpmVirt("a", "b"), "repodata/repomd.xml", "")
-	if err == nil || errors.Is(err, ErrNotFound) {
-		t.Fatalf("want upstream error with a member down, got %v", err)
+func TestFetchRPMNeverMergesInMemory(t *testing.T) {
+	e := fakeEngine()
+	e.memberPath = func(context.Context, models.Remote, string) ([]byte, error) {
+		t.Fatal("an rpm virtual request fetched a member")
+		return nil, nil
 	}
-}
-
-func TestFetchRPMDataSurvivesMemberChange(t *testing.T) {
-	m := &RPMMember{RemoteName: "a", Data: map[string][]byte{"primary": primaryXML(primaryPkgXML("foo", "1", "aaa", "foo.rpm"))}}
-	e := fakeEngine(map[string]*RPMMember{"a": m})
-	virt := rpmVirt("a")
-
-	repomd, _, err := e.Fetch(context.Background(), virt, "repodata/repomd.xml", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	m.Data = map[string][]byte{"primary": primaryXML(primaryPkgXML("foo", "2", "bbb", "foo2.rpm"))}
-
-	href := regexp.MustCompile(`repodata/[0-9a-f]+-primary\.xml\.gz`).Find(repomd)
-	body, _, err := e.Fetch(context.Background(), virt, string(href), "")
-	if err != nil {
-		t.Fatalf("data from previous repomd must stay resolvable: %v", err)
-	}
-	if got := string(gunzip(t, body)); !regexp.MustCompile(`ver="1"`).MatchString(got) {
-		t.Fatalf("served wrong primary:\n%s", got)
-	}
-
-	newMD, _, err := e.Fetch(context.Background(), virt, "repodata/repomd.xml", "")
-	if err != nil || string(newMD) == string(repomd) {
-		t.Fatalf("repomd should reflect the member change (err %v)", err)
-	}
-	if _, _, err := e.Fetch(context.Background(), virt, string(href), ""); err != nil {
-		t.Fatalf("previous generation must survive one re-merge: %v", err)
-	}
-}
-
-func TestFetchRPMLocalMemberWithoutRepodataIsUpstreamError(t *testing.T) {
-	e := fakeEngine(map[string]*RPMMember{
-		"a": {RemoteName: "a", Data: map[string][]byte{"primary": primaryXML(primaryPkgXML("foo", "1", "aaa", "foo.rpm"))}},
-	})
-	e.rpmMember = func(_ context.Context, name string, _ bool) (*RPMMember, error) {
-		if name == "local" {
-			return nil, fmt.Errorf("local/repodata/repomd.xml: %w", ErrNotFound)
+	for _, p := range []string{"repodata/repomd.xml", "repodata/abc-primary.xml.gz", "a/foo.rpm"} {
+		if _, _, err := e.Fetch(context.Background(), rpmVirt("a"), p, ""); !errors.Is(err, ErrNotFound) {
+			t.Errorf("%s: got %v, want not found", p, err)
 		}
-		return &RPMMember{RemoteName: name, Data: map[string][]byte{"primary": primaryXML(primaryPkgXML("foo", "1", "aaa", "foo.rpm"))}}, nil
-	}
-	_, _, err := e.Fetch(context.Background(), rpmVirt("a", "local"), "repodata/repomd.xml", "")
-	if err == nil || errors.Is(err, ErrNotFound) {
-		t.Fatalf("member failure must not surface as not-found, got %v", err)
 	}
 }
 
-func TestFetchRPMMergeIsShared(t *testing.T) {
-	var calls atomic.Int32
-	e := fakeEngine(nil)
-	e.mergeTTL = time.Minute
-	e.rpmMember = func(_ context.Context, name string, _ bool) (*RPMMember, error) {
-		calls.Add(1)
-		time.Sleep(20 * time.Millisecond)
-		return &RPMMember{RemoteName: name, Data: map[string][]byte{"primary": primaryXML(primaryPkgXML("foo", "1", "aaa", "foo.rpm"))}}, nil
+func TestServeRPMUnwiredRetriesLater(t *testing.T) {
+	e := fakeEngine()
+	rec := httptest.NewRecorder()
+	if !e.ServeRPM(rec, httptest.NewRequest(http.MethodGet, "/repodata/repomd.xml", nil), rpmVirt("a"), "repodata/repomd.xml") {
+		t.Fatal("repodata path not served")
 	}
-	var wg sync.WaitGroup
-	for range 10 {
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			if _, _, err := e.Fetch(context.Background(), rpmVirt("a"), "repodata/repomd.xml", ""); err != nil {
-				t.Error(err)
-			}
-		}()
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("got %d Retry-After %q, want a retryable 503", rec.Code, rec.Header().Get("Retry-After"))
 	}
-	wg.Wait()
-	if _, _, err := e.Fetch(context.Background(), rpmVirt("a"), "repodata/repomd.xml", ""); err != nil {
-		t.Fatal(err)
-	}
-	if n := calls.Load(); n != 1 {
-		t.Fatalf("member fetched %d times, want 1", n)
-	}
-}
-
-func TestFetchRPMDataScopedToVirtual(t *testing.T) {
-	e := fakeEngine(map[string]*RPMMember{
-		"a": {RemoteName: "a", Data: map[string][]byte{"primary": primaryXML(primaryPkgXML("foo", "1", "aaa", "foo.rpm"))}},
-		"b": {RemoteName: "b", Data: map[string][]byte{"primary": primaryXML(primaryPkgXML("bar", "1", "bbb", "bar.rpm"))}},
-	})
-	virtA := models.Virtual{Name: "va", PackageType: models.PackageRPM, Members: []string{"a"}}
-	virtB := models.Virtual{Name: "vb", PackageType: models.PackageRPM, Members: []string{"b"}}
-
-	repomd, _, err := e.Fetch(context.Background(), virtA, "repodata/repomd.xml", "")
-	if err != nil {
-		t.Fatal(err)
-	}
-	href := regexp.MustCompile(`repodata/[0-9a-f]+-primary\.xml\.gz`).Find(repomd)
-	if _, _, err := e.Fetch(context.Background(), virtB, string(href), ""); !errors.Is(err, ErrNotFound) {
-		t.Fatalf("virtual vb served va's data file (err %v)", err)
+	if e.ServeRPM(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/a/foo.rpm", nil), rpmVirt("a"), "a/foo.rpm") {
+		t.Fatal("a package path must fall through to the member redirect")
 	}
 }
 
 func TestMemberRedirect(t *testing.T) {
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	virt := rpmVirt("gh", "other")
 	for _, tc := range []struct {
 		path, query, want string
@@ -159,7 +80,7 @@ func TestMemberRedirect(t *testing.T) {
 }
 
 func debEngine(members map[string]*DebMember) *Engine {
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	e.debMember = func(_ context.Context, name, base string, _ bool) (*DebMember, error) {
 		if m := members[name]; m != nil && base == "" {
 			return m, nil
@@ -211,7 +132,7 @@ func TestFetchDebRemergesAfterTTL(t *testing.T) {
 
 func TestFetchDebMergeIsSharedPerSuite(t *testing.T) {
 	var calls atomic.Int32
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	e.mergeTTL = time.Minute
 	e.debMember = func(_ context.Context, name, base string, _ bool) (*DebMember, error) {
 		calls.Add(1)
@@ -229,7 +150,7 @@ func TestFetchDebMergeIsSharedPerSuite(t *testing.T) {
 }
 
 func TestMemberRedirectDeb(t *testing.T) {
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	virt := debVirt("gh", "loc")
 	for _, tc := range []struct {
 		path, want string
@@ -264,7 +185,7 @@ func genRepo(gen string) func(context.Context) (mergedRepo, error) {
 }
 
 func TestMergedRetainsPreviousGeneration(t *testing.T) {
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	for _, gen := range []string{"g1", "g2", "g3"} {
 		if _, err := e.merged(context.Background(), "k", genRepo(gen)); err != nil {
 			t.Fatal(err)
@@ -281,7 +202,7 @@ func TestMergedRetainsPreviousGeneration(t *testing.T) {
 }
 
 func TestMergedReusesWithinTTLAndIsolatesKeys(t *testing.T) {
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	e.mergeTTL = time.Minute
 	for _, step := range []struct{ key, gen, want string }{
 		{"a", "a1", "a1"}, {"b", "b1", "b1"}, {"a", "a2", "a1"},
@@ -306,7 +227,7 @@ func suiteDebMember(name, version string) *DebMember {
 
 func TestFetchDebByHashSurvivesRemerge(t *testing.T) {
 	version := "1"
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	e.debMember = func(_ context.Context, name, _ string, _ bool) (*DebMember, error) {
 		return suiteDebMember(name, version), nil
 	}
@@ -340,7 +261,7 @@ func TestFetchDebByHashSurvivesRemerge(t *testing.T) {
 }
 
 func TestFetchDebBoundsSuitesPerVirtual(t *testing.T) {
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	e.mergeTTL = time.Minute
 	e.debMember = func(_ context.Context, name, _ string, _ bool) (*DebMember, error) {
 		return suiteDebMember(name, "1"), nil
@@ -444,32 +365,6 @@ func TestFetchFilesErrorFailsMember(t *testing.T) {
 	}
 }
 
-func TestMergeRPMPassesParallelFetchAndKeepsMemberOrder(t *testing.T) {
-	e := fakeEngine(nil)
-	var sawParallel atomic.Bool
-	e.rpmMember = func(_ context.Context, name string, parallel bool) (*RPMMember, error) {
-		sawParallel.Store(parallel)
-		if name == "a" {
-			time.Sleep(20 * time.Millisecond)
-		}
-		return &RPMMember{RemoteName: name, Data: map[string][]byte{"primary": primaryXML(primaryPkgXML("foo-"+name, "1", name+"sum", name+".rpm"))}}, nil
-	}
-	virt := rpmVirt("a", "b")
-	virt.ParallelFetch = true
-	repo, err := e.mergeRPM(context.Background(), virt)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if !sawParallel.Load() {
-		t.Fatal("parallel_fetch not passed to member fetch")
-	}
-	primary := regexp.MustCompile(`repodata/[0-9a-f]+-primary\.xml\.gz`).FindString(string(repo.Repomd))
-	body := string(gunzip(t, repo.Files[primary]))
-	if a, b := strings.Index(body, "a.rpm"), strings.Index(body, "b.rpm"); a < 0 || b < a {
-		t.Fatalf("member priority order lost:\n%s", body)
-	}
-}
-
 func TestFetchFilesErrorCancelsRest(t *testing.T) {
 	boom := errors.New("boom")
 	var calls atomic.Int32
@@ -496,7 +391,7 @@ func TestFetchFilesErrorCancelsRest(t *testing.T) {
 // index file fetches in flight. Each fetch blocks until want are in flight (or
 // fails after 5s); with want 1 it also holds briefly so a stray overlap shows.
 func overlapEngine(index map[string][]byte, want int32, peak *atomic.Int32) *Engine {
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	var inFlight atomic.Int32
 	e.memberPath = func(_ context.Context, _ models.Remote, path string) ([]byte, error) {
 		body, ok := index[path]
@@ -534,7 +429,7 @@ func TestFetchRPMMemberHonoursParallelFetch(t *testing.T) {
 	}
 	for parallel, want := range map[bool]int32{false: 1, true: 3} {
 		var peak atomic.Int32
-		m, err := overlapEngine(index, want, &peak).fetchRPMMember(context.Background(), "a", parallel)
+		m, err := overlapEngine(index, want, &peak).rpmMemberFromRepomd(context.Background(), models.Remote{Name: "a"}, index["repodata/repomd.xml"], parallel)
 		if err != nil {
 			t.Fatal(err)
 		}

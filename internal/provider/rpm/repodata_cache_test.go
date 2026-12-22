@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/IUCLabs/artifactapi/internal/provider"
+	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
 // fakeSets is a name-keyed RepodataSets whose claim, like a virtual's, is due
@@ -340,5 +342,94 @@ func TestRepodataCacheMissingBlobNilHooksInvalidates(t *testing.T) {
 	c.Refresh(context.Background(), sets, "v", sets.fingerprint, b.build)
 	if b.calls != 2 {
 		t.Fatalf("builds after invalidation = %d, want 2", b.calls)
+	}
+}
+
+// genRaceStore commits a new package, bumping the generation, between
+// metadataBuild's generation read and its row read.
+type genRaceStore struct {
+	gen  int64
+	rows []provider.RPMMetadata
+}
+
+func (s *genRaceStore) RPMMetadataFingerprint(context.Context, string) (int64, int64, error) {
+	return int64(len(s.rows)), s.gen, nil
+}
+
+func (s *genRaceStore) ListRPMMetadataEntries(context.Context, string) ([]provider.RPMMetadata, error) {
+	s.gen++
+	s.rows = append(s.rows, provider.RPMMetadata{Name: "late", Version: "1", Release: "1", Arch: "noarch", FilePath: "Packages/late.rpm", ContentHash: "sha256:late"})
+	return s.rows, nil
+}
+
+// TestMetadataBuildReadsGenerationBeforeRows pins the ordering that makes a
+// concurrent upload cost a rebuild rather than a lost package: the recorded
+// generation is the one read before the rows, so the newer generation still
+// differs from it and the next claim rebuilds.
+func TestMetadataBuildReadsGenerationBeforeRows(t *testing.T) {
+	s := &genRaceStore{gen: 1}
+	files, err := metadataBuild(s, s)(context.Background(), "repo", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files.Generation != 1 || s.gen != 2 {
+		t.Fatalf("recorded generation %d with store at %d, want 1 so the claim sees 2 as newer", files.Generation, s.gen)
+	}
+	if !strings.Contains(gunzip(t, files.Primary), "<name>late</name>") {
+		t.Fatal("rows read before the generation: the late package is missing")
+	}
+}
+
+func TestOnPublishUnregisterClearsOnlyItsOwn(t *testing.T) {
+	var got []string
+	unregisterOld := OnPublish(func(repo string) { got = append(got, "old:"+repo) })
+	unregisterNew := OnPublish(func(repo string) { got = append(got, "new:"+repo) })
+	t.Cleanup(unregisterNew)
+
+	unregisterOld()
+	notifyPublished("a")
+	unregisterNew()
+	notifyPublished("b")
+	if strings.Join(got, ",") != "new:a" {
+		t.Fatalf("notified %v, want only the live registration before it unregistered", got)
+	}
+}
+
+func TestWakeRepodataReachesTheMembersBuilder(t *testing.T) {
+	p, err := provider.Get(models.PackageRPM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := p.(*Provider)
+	b := NewLocalRepodata(nil, nil)
+	b.debounce = time.Hour
+	rp.local.Store(b)
+	t.Cleanup(func() { rp.local.Store(nil) })
+
+	s := &Syncer{jobs: make(chan syncJob, 1), active: map[string]bool{}, primes: map[string]bool{}}
+	orig := gitHubProvider.syncer
+	gitHubProvider.syncer = s
+	t.Cleanup(func() { gitHubProvider.syncer = orig })
+
+	WakeRepodata(models.Remote{Name: "l", RepoType: models.RepoTypeLocal, PackageType: models.PackageRPM})
+	WakeRepodata(models.Remote{Name: "u", PackageType: models.PackageGitHubRPM})
+	WakeRepodata(models.Remote{Name: "g", PackageType: models.PackageGitHubRPM, CacheRepodata: true})
+	WakeRepodata(models.Remote{Name: "r", RepoType: models.RepoTypeRemote, PackageType: models.PackageRPM, CacheRepodata: true})
+
+	if got := b.pendingRepos(); !slices.Equal(got, []string{"l"}) {
+		t.Fatalf("local builder woken for %v, want [l]", got)
+	}
+	select {
+	case job := <-s.jobs:
+		if job.remote.Name != "g" || job.prime {
+			t.Fatalf("syncer job %+v, want a plain sync of g", job)
+		}
+	default:
+		t.Fatal("github_rpm syncer not woken")
+	}
+	select {
+	case job := <-s.jobs:
+		t.Fatalf("unexpected syncer job for %q", job.remote.Name)
+	default:
 	}
 }

@@ -251,7 +251,7 @@ func (b *memBlobs) Open(ctx context.Context, hash string) (io.ReadCloser, int64,
 	b.opened = append(b.opened, hash)
 	d, ok := b.data[hash]
 	if !ok {
-		return nil, 0, errRepodataBlobMissing
+		return nil, 0, ErrRepodataBlobMissing
 	}
 	return io.NopCloser(bytes.NewReader(d)), int64(len(d)), nil
 }
@@ -873,5 +873,25 @@ func TestCacheEmptyUsesFingerprint(t *testing.T) {
 	}
 	if store.lists != 0 {
 		t.Fatalf("cacheEmpty did full reads: %d", store.lists)
+	}
+}
+
+func TestSharedRepodataPublishNotifies(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	unregister := OnPublish(func(repo string) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, repo)
+	})
+	t.Cleanup(unregister)
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.s.refreshRepodata(context.Background(), remote)
+	r.s.refreshRepodata(context.Background(), remote)
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(got, ",") != remote.Name {
+		t.Fatalf("notified %v, want %s once for the one publish", got, remote.Name)
 	}
 }

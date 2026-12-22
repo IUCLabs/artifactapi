@@ -181,7 +181,9 @@ func (b *LocalRepodata) sweep(ctx context.Context) {
 }
 
 func (b *LocalRepodata) refresh(ctx context.Context, name string) {
-	b.cache.Refresh(ctx, metadataSets{b.store}, name, nil, metadataBuild(b.store, b.store))
+	if b.cache.Refresh(ctx, metadataSets{b.store}, name, nil, metadataBuild(b.store, b.store)) {
+		notifyPublished(name)
+	}
 }
 
 // serve streams a repodata file of repo's published set, never building it.

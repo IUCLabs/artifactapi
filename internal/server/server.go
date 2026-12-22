@@ -50,6 +50,7 @@ type Server struct {
 	gc           *gc.Collector
 	syncer       *rpm.Syncer
 	rpmLocal     *rpm.LocalRepodata
+	rpmVirtual   *virtual.RPMRepodata
 	debSyncer    *deb.Syncer
 	alpineSyncer *alpine.Syncer
 	vaultHealth  *keycrypt.Health
@@ -117,6 +118,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		Repodata:     repodataBlobs,
 	})
 	localRepodata := rpm.NewLocalRepodata(db, repodataBlobs)
+	virtualRepodata := virtual.NewRPMRepodata(virtEngine, db, repodataBlobs)
 	debSyncer := deb.NewSyncer(db, deb.SyncConfig{
 		RatePerSec:   cfg.GitHubSyncRatePerSec,
 		Burst:        cfg.GitHubSyncBurst,
@@ -164,6 +166,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		gc:           collector,
 		syncer:       syncer,
 		rpmLocal:     localRepodata,
+		rpmVirtual:   virtualRepodata,
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
 		storage:      db.NewStorageLeader(),
@@ -402,6 +405,11 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	go func() {
 		defer wg.Done()
 		s.rpmLocal.Run(ctx)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.rpmVirtual.Run(ctx)
 	}()
 	go s.debSyncer.Run(ctx)
 	go s.alpineSyncer.Run(ctx)

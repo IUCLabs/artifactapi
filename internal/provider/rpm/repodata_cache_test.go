@@ -342,3 +342,38 @@ func TestRepodataCacheMissingBlobNilHooksInvalidates(t *testing.T) {
 		t.Fatalf("builds after invalidation = %d, want 2", b.calls)
 	}
 }
+
+// genRaceStore commits a new package, bumping the generation, between
+// metadataBuild's generation read and its row read.
+type genRaceStore struct {
+	gen  int64
+	rows []provider.RPMMetadata
+}
+
+func (s *genRaceStore) RPMMetadataFingerprint(context.Context, string) (int64, int64, error) {
+	return int64(len(s.rows)), s.gen, nil
+}
+
+func (s *genRaceStore) ListRPMMetadataEntries(context.Context, string) ([]provider.RPMMetadata, error) {
+	s.gen++
+	s.rows = append(s.rows, provider.RPMMetadata{Name: "late", Version: "1", Release: "1", Arch: "noarch", FilePath: "Packages/late.rpm", ContentHash: "sha256:late"})
+	return s.rows, nil
+}
+
+// TestMetadataBuildReadsGenerationBeforeRows pins the ordering that makes a
+// concurrent upload cost a rebuild rather than a lost package: the recorded
+// generation is the one read before the rows, so the newer generation still
+// differs from it and the next claim rebuilds.
+func TestMetadataBuildReadsGenerationBeforeRows(t *testing.T) {
+	s := &genRaceStore{gen: 1}
+	files, err := metadataBuild(s, s)(context.Background(), "repo", "")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if files.Generation != 1 || s.gen != 2 {
+		t.Fatalf("recorded generation %d with store at %d, want 1 so the claim sees 2 as newer", files.Generation, s.gen)
+	}
+	if !strings.Contains(gunzip(t, files.Primary), "<name>late</name>") {
+		t.Fatal("rows read before the generation: the late package is missing")
+	}
+}

@@ -72,7 +72,7 @@ func TestApkIndexTextSkipsSignature(t *testing.T) {
 }
 
 func alpineEngine(members map[string]string) *Engine {
-	e := fakeEngine(nil)
+	e := fakeEngine()
 	e.apkMember = func(_ context.Context, name, dir string) (*AlpineMember, error) {
 		idx, ok := members[name]
 		if !ok {

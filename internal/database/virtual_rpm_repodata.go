@@ -39,25 +39,33 @@ func (db *DB) VirtualRPMRepodata(ctx context.Context, virtualName string) (*prov
 // ClaimVirtualRPMRepodataBuild claims the per-virtual build lease. It succeeds
 // only for an rpm virtual whose stored fingerprint differs from fingerprint (a
 // NULL one never matches), whose lease is free or expired and whose failure
-// backoff has passed. The virtual's row is locked FOR SHARE so a claim racing
+// backoff has passed. Backoff only gates a retry of the fingerprint that failed;
+// a changed one claims at once with its failure count reset. The virtual's row is locked FOR SHARE so a claim racing
 // UpdateVirtual waits and re-reads package_type instead of re-inserting the row
-// UpdateVirtual just dropped.
+// UpdateVirtual just dropped. An empty fingerprint is an error: its set could
+// never be published.
 func (db *DB) ClaimVirtualRPMRepodataBuild(ctx context.Context, virtualName, fingerprint, owner string, lease time.Duration) (bool, error) {
 	return claimVirtualRPMRepodataBuild(ctx, db.Pool, virtualName, fingerprint, owner, lease)
 }
 
 func claimVirtualRPMRepodataBuild(ctx context.Context, q querier, virtualName, fingerprint, owner string, lease time.Duration) (bool, error) {
+	if fingerprint == "" {
+		return false, errEmptyRepodataFingerprint
+	}
 	row := q.QueryRow(ctx, `
-		INSERT INTO virtual_rpm_repodata AS g (virtual_name, build_lease_owner, build_lease_expires)
-		SELECT v.name, $3, now() + make_interval(secs => $4)
+		INSERT INTO virtual_rpm_repodata AS g (virtual_name, build_lease_owner, build_lease_expires, build_fingerprint)
+		SELECT v.name, $3, now() + make_interval(secs => $4), $2
 		  FROM virtuals v
 		 WHERE v.name = $1 AND `+rpmVirtual+`
 		   FOR SHARE OF v
 		ON CONFLICT (virtual_name) DO UPDATE
 			SET build_lease_owner   = $3,
-			    build_lease_expires = now() + make_interval(secs => $4)
+			    build_lease_expires = now() + make_interval(secs => $4),
+			    build_fingerprint   = $2,
+			    build_failures      = CASE WHEN g.build_fingerprint IS DISTINCT FROM $2 THEN 0 ELSE g.build_failures END,
+			    build_retry_at      = CASE WHEN g.build_fingerprint IS DISTINCT FROM $2 THEN NULL ELSE g.build_retry_at END
 			WHERE (g.build_lease_expires IS NULL OR g.build_lease_expires < now())
-			  AND (g.build_retry_at IS NULL OR g.build_retry_at <= now())
+			  AND (g.build_retry_at IS NULL OR g.build_retry_at <= now() OR g.build_fingerprint IS DISTINCT FROM $2)
 			  AND g.fingerprint IS DISTINCT FROM $2
 		RETURNING 1
 	`, virtualName, fingerprint, owner, lease.Seconds())

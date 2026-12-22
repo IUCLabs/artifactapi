@@ -875,3 +875,16 @@ func TestCacheEmptyUsesFingerprint(t *testing.T) {
 		t.Fatalf("cacheEmpty did full reads: %d", store.lists)
 	}
 }
+
+func TestSharedRepodataPublishNotifies(t *testing.T) {
+	var got []string
+	OnPublish(func(repo string) { got = append(got, repo) })
+	t.Cleanup(func() { OnPublish(nil) })
+	store, blobs, remote := newSharedFixture(t)
+	r := newReplica(store, blobs)
+	r.s.refreshRepodata(context.Background(), remote)
+	r.s.refreshRepodata(context.Background(), remote)
+	if strings.Join(got, ",") != remote.Name {
+		t.Fatalf("notified %v, want %s once for the one publish", got, remote.Name)
+	}
+}

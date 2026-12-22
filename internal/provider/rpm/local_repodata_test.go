@@ -627,3 +627,27 @@ func TestLocalRepodataColdWaitEndsWithClient(t *testing.T) {
 		t.Fatalf("code %d, want 503", rec.Code)
 	}
 }
+
+// TestLocalRepodataPublishNotifies checks only a build that published reports
+// its repo, so rpm virtuals over it rebuild without waiting for their sweep.
+func TestLocalRepodataPublishNotifies(t *testing.T) {
+	var mu sync.Mutex
+	var got []string
+	OnPublish(func(repo string) {
+		mu.Lock()
+		defer mu.Unlock()
+		got = append(got, repo)
+	})
+	t.Cleanup(func() { OnPublish(nil) })
+	store := newLocalStore(localRepo)
+	addLocalPkg(t, store, localRepo, "alpha")
+	builder, _ := localPod(store, newMemBlobs())
+
+	builder.refresh(context.Background(), localRepo)
+	builder.refresh(context.Background(), localRepo)
+	mu.Lock()
+	defer mu.Unlock()
+	if strings.Join(got, ",") != localRepo {
+		t.Fatalf("notified %v, want %s once for the one publish", got, localRepo)
+	}
+}

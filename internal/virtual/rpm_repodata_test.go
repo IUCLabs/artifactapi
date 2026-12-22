@@ -1,0 +1,618 @@
+package virtual
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"errors"
+	"fmt"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"regexp"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+
+	"github.com/IUCLabs/artifactapi/internal/provider"
+	"github.com/IUCLabs/artifactapi/pkg/models"
+)
+
+// vrStore is an in-memory RPMRepodataStore whose claim, like the SQL, is due
+// only when the fingerprint moved and no lease is held.
+type vrStore struct {
+	mu        sync.Mutex
+	virtuals  map[string]models.Virtual
+	members   map[string]*provider.RPMRepodataIndex
+	set       map[string]*provider.RPMRepodataIndex
+	lease     map[string]string
+	claims    int
+	publishes int
+	released  int
+}
+
+func newVRStore(virts ...models.Virtual) *vrStore {
+	s := &vrStore{virtuals: map[string]models.Virtual{}, members: map[string]*provider.RPMRepodataIndex{}, set: map[string]*provider.RPMRepodataIndex{}, lease: map[string]string{}}
+	for _, v := range virts {
+		s.virtuals[v.Name] = v
+	}
+	return s
+}
+
+func (s *vrStore) ListVirtuals(context.Context) ([]models.Virtual, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var out []models.Virtual
+	for _, v := range s.virtuals {
+		out = append(out, v)
+	}
+	return out, nil
+}
+
+func (s *vrStore) GetVirtual(_ context.Context, name string) (*models.Virtual, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	v, ok := s.virtuals[name]
+	if !ok {
+		return nil, errors.New("no such virtual")
+	}
+	return &v, nil
+}
+
+func (s *vrStore) RPMRepodata(_ context.Context, name string) (*provider.RPMRepodataIndex, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if m := s.members[name]; m != nil {
+		cp := *m
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (s *vrStore) VirtualRPMRepodata(_ context.Context, name string) (*provider.RPMRepodataIndex, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.set[name]; p != nil {
+		cp := *p
+		return &cp, nil
+	}
+	return nil, nil
+}
+
+func (s *vrStore) ClaimVirtualRPMRepodataBuild(_ context.Context, name, fp, owner string, _ time.Duration) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lease[name] != "" || (s.set[name] != nil && s.set[name].Fingerprint == fp) {
+		return false, nil
+	}
+	s.claims++
+	s.lease[name] = owner
+	return true, nil
+}
+
+func (s *vrStore) PublishVirtualRPMRepodata(_ context.Context, name, owner string, idx provider.RPMRepodataIndex) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lease[name] != owner {
+		return false, nil
+	}
+	if old := s.set[name]; old != nil {
+		idx.PrevPrimary, idx.PrevFilelists, idx.PrevOther = old.Primary, old.Filelists, old.Other
+	}
+	s.set[name] = &idx
+	s.publishes++
+	delete(s.lease, name)
+	return true, nil
+}
+
+func (s *vrStore) ReleaseVirtualRPMRepodataBuild(_ context.Context, name, owner string, _, _ time.Duration) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lease[name] == owner {
+		delete(s.lease, name)
+		s.released++
+	}
+	return nil
+}
+
+func (s *vrStore) AbandonVirtualRPMRepodataBuild(_ context.Context, name, owner string) error {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if s.lease[name] == owner {
+		delete(s.lease, name)
+	}
+	return nil
+}
+
+func (s *vrStore) InvalidateVirtualRPMRepodata(_ context.Context, name, hash string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if p := s.set[name]; p != nil && (hash == p.Repomd || hash == p.Primary || hash == p.Filelists || hash == p.Other) {
+		p.Fingerprint = ""
+		return true, nil
+	}
+	return false, nil
+}
+
+func (s *vrStore) counts() (claims, publishes, released int) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.claims, s.publishes, s.released
+}
+
+func (s *vrStore) setVirtual(v models.Virtual) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	s.virtuals[v.Name] = v
+}
+
+type memBlobs struct {
+	mu sync.Mutex
+	m  map[string][]byte
+}
+
+func (b *memBlobs) Put(_ context.Context, data []byte, _ string) (string, error) {
+	sum := sha256.Sum256(data)
+	hash := "sha256:" + hex.EncodeToString(sum[:])
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.m[hash] = bytes.Clone(data)
+	return hash, nil
+}
+
+func (b *memBlobs) Open(_ context.Context, hash string) (io.ReadCloser, int64, error) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	data, ok := b.m[hash]
+	if !ok {
+		return nil, 0, fmt.Errorf("%s: missing", hash)
+	}
+	return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
+}
+
+// vrPod is one replica: an engine whose proxied members are served from
+// files, bound to a builder over the shared store and blobs.
+type vrPod struct {
+	t       *testing.T
+	store   *vrStore
+	blobs   *memBlobs
+	e       *Engine
+	b       *RPMRepodata
+	mu      sync.Mutex
+	remotes map[string]*models.Remote
+	files   map[string]map[string][]byte
+	down    map[string]bool
+	gone    map[string]bool
+	block   map[string]chan struct{}
+	fetches int
+}
+
+// sweep runs one sweep and waits for the refreshes it started.
+func (p *vrPod) sweep() {
+	p.b.sweep(context.Background())
+	p.b.wait()
+}
+
+func newVRPod(t *testing.T, store *vrStore) *vrPod {
+	p := &vrPod{t: t, store: store, blobs: &memBlobs{m: map[string][]byte{}}, remotes: map[string]*models.Remote{}, files: map[string]map[string][]byte{}, down: map[string]bool{}, gone: map[string]bool{}, block: map[string]chan struct{}{}}
+	p.e = fakeEngine()
+	p.e.getRemote = func(_ context.Context, name string) (*models.Remote, error) {
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		if p.gone[name] {
+			return nil, pgx.ErrNoRows
+		}
+		if r := p.remotes[name]; r != nil {
+			return r, nil
+		}
+		return nil, errors.New("no such remote")
+	}
+	p.e.memberPath = func(_ context.Context, r models.Remote, path string) ([]byte, error) {
+		p.mu.Lock()
+		block := p.block[r.Name]
+		p.mu.Unlock()
+		if block != nil {
+			<-block
+		}
+		p.mu.Lock()
+		defer p.mu.Unlock()
+		p.fetches++
+		if p.down[r.Name] {
+			return nil, errors.New("upstream down")
+		}
+		if body, ok := p.files[r.Name][path]; ok {
+			return body, nil
+		}
+		return nil, fmt.Errorf("%s/%s: %w", r.Name, path, ErrNotFound)
+	}
+	p.b = NewRPMRepodata(p.e, store, p.blobs)
+	p.b.coldWait = 0
+	return p
+}
+
+func pkgXML(name, ver string) string {
+	return primaryPkgXML(name, ver, name+"-"+ver+"-sum", "Packages/"+name+"-"+ver+".rpm")
+}
+
+func repomdFor(primaryGZ []byte, ts int) []byte {
+	return []byte(fmt.Sprintf(`<repomd><data type="primary"><location href="repodata/%s-primary.xml.gz"/><timestamp>%d</timestamp></data></repomd>`, sha256Hex(primaryGZ), ts))
+}
+
+// proxied adds a remote rpm member serving pkgs from its own route.
+func (p *vrPod) proxied(name string, pkgs ...string) {
+	gz := gzipDeterministic(primaryXML(pkgs...))
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.remotes[name] = &models.Remote{Name: name, RepoType: models.RepoTypeRemote, PackageType: models.PackageRPM, BaseURL: "https://up.example/" + name}
+	p.files[name] = map[string][]byte{
+		"repodata/repomd.xml":                           repomdFor(gz, 1),
+		"repodata/" + sha256Hex(gz) + "-primary.xml.gz": gz,
+	}
+}
+
+func (p *vrPod) setDown(name string, down bool) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.down[name] = down
+}
+
+func (p *vrPod) memberFetches() int {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	return p.fetches
+}
+
+// local adds a local rpm member with no published repodata yet.
+func (p *vrPod) local(name string) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	p.remotes[name] = &models.Remote{Name: name, RepoType: models.RepoTypeLocal, PackageType: models.PackageRPM}
+}
+
+// publishLocal publishes pkgs as local member name's shared set.
+func (p *vrPod) publishLocal(name string, pkgs ...string) {
+	p.t.Helper()
+	put := func(data []byte) string {
+		h, _ := p.blobs.Put(context.Background(), data, "")
+		return h
+	}
+	gz := gzipDeterministic(primaryXML(pkgs...))
+	idx := &provider.RPMRepodataIndex{
+		Repomd:    put(repomdFor(gz, 2)),
+		Primary:   put(gz),
+		Filelists: put(gzipDeterministic([]byte(`<filelists packages="0"></filelists>`))),
+		Other:     put(gzipDeterministic([]byte(`<otherdata packages="0"></otherdata>`))),
+	}
+	p.store.mu.Lock()
+	p.store.members[name] = idx
+	p.store.mu.Unlock()
+}
+
+func (p *vrPod) get(virt, path string) *httptest.ResponseRecorder {
+	p.t.Helper()
+	p.store.mu.Lock()
+	v := p.store.virtuals[virt]
+	p.store.mu.Unlock()
+	rec := httptest.NewRecorder()
+	if !p.e.ServeRPM(rec, httptest.NewRequest(http.MethodGet, "/"+path, nil), v, path) {
+		p.t.Fatalf("%s: not served", path)
+	}
+	return rec
+}
+
+var primaryHref = regexp.MustCompile(`repodata/[0-9a-f]{64}-primary\.xml\.gz`)
+
+// primary returns the primary href of virt's published repomd and its body.
+func (p *vrPod) primary(virt string) (string, string) {
+	p.t.Helper()
+	md := p.get(virt, "repodata/repomd.xml")
+	if md.Code != http.StatusOK {
+		p.t.Fatalf("repomd.xml: %d %s", md.Code, md.Body)
+	}
+	href := primaryHref.FindString(md.Body.String())
+	rec := p.get(virt, href)
+	if rec.Code != http.StatusOK {
+		p.t.Fatalf("%s: %d %s", href, rec.Code, rec.Body)
+	}
+	return href, string(gunzip(p.t, rec.Body.Bytes()))
+}
+
+func rpmVirtual(name string, members ...string) models.Virtual {
+	return models.Virtual{Name: name, PackageType: models.PackageRPM, Members: members}
+}
+
+func wantLocations(t *testing.T, primary string, want ...string) {
+	t.Helper()
+	got := regexp.MustCompile(`<location href="([^"]+)"`).FindAllStringSubmatch(primary, -1)
+	var hrefs []string
+	for _, m := range got {
+		hrefs = append(hrefs, m[1])
+	}
+	if strings.Join(hrefs, " ") != strings.Join(want, " ") {
+		t.Fatalf("locations = %v, want %v", hrefs, want)
+	}
+}
+
+func TestVirtualRPMRepodataColdRequestNeverBuilds(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+
+	rec := p.get("v", "repodata/repomd.xml")
+	if rec.Code != http.StatusServiceUnavailable || rec.Header().Get("Retry-After") == "" {
+		t.Fatalf("cold repomd = %d Retry-After %q, want a retryable 503", rec.Code, rec.Header().Get("Retry-After"))
+	}
+	if claims, _, _ := store.counts(); claims != 0 || p.memberFetches() != 0 {
+		t.Fatalf("a request built: claims=%d member fetches=%d", claims, p.memberFetches())
+	}
+	if _, ok := p.b.nextDue(); !ok {
+		t.Fatal("a cold request should wake the builder")
+	}
+}
+
+func TestVirtualRPMRepodataMergesProxiedAndLocalMembers(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "l"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.local("l")
+	p.publishLocal("l", pkgXML("bar", "1"))
+
+	p.sweep()
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm", "l/Packages/bar-1.rpm")
+
+	p.sweep()
+	if claims, publishes, _ := store.counts(); claims != 1 || publishes != 1 {
+		t.Fatalf("unchanged members rebuilt: claims=%d publishes=%d", claims, publishes)
+	}
+}
+
+func TestVirtualRPMRepodataColdStartPublishesReadyMembers(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "l"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.local("l")
+
+	p.sweep()
+	oldHref, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm")
+
+	p.publishLocal("l", pkgXML("bar", "1"))
+	p.sweep()
+	_, primary = p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm", "l/Packages/bar-1.rpm")
+
+	if rec := p.get("v", oldHref); rec.Code != http.StatusOK {
+		t.Fatalf("previous set's primary = %d, want it served to clients holding the old repomd", rec.Code)
+	}
+}
+
+func TestVirtualRPMRepodataNoReadyMemberPublishesNothing(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "l"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.setDown("a", true)
+	p.local("l")
+
+	p.sweep()
+	if claims, _, _ := store.counts(); claims != 0 {
+		t.Fatalf("claims=%d, want none with every member cold", claims)
+	}
+}
+
+func TestVirtualRPMRepodataFailingMemberKeepsLastSet(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "l"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.local("l")
+	p.publishLocal("l", pkgXML("bar", "1"))
+	p.sweep()
+
+	p.setDown("a", true)
+	p.publishLocal("l", pkgXML("bar", "2"))
+	p.sweep()
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm", "l/Packages/bar-1.rpm")
+	if claims, _, _ := store.counts(); claims != 1 {
+		t.Fatalf("claims=%d, want no rebuild while a member that fed the set is down", claims)
+	}
+
+	p.setDown("a", false)
+	p.sweep()
+	_, primary = p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm", "l/Packages/bar-2.rpm")
+}
+
+func TestVirtualRPMRepodataMemberFailingMidBuildKeepsLastSet(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.sweep()
+
+	p.proxied("a", pkgXML("foo", "2"))
+	p.mu.Lock()
+	for path := range p.files["a"] {
+		if path != "repodata/repomd.xml" {
+			delete(p.files["a"], path)
+		}
+	}
+	p.mu.Unlock()
+	p.sweep()
+	if _, publishes, released := store.counts(); publishes != 1 || released != 1 {
+		t.Fatalf("publishes=%d released=%d, want the failed build released with the set kept", publishes, released)
+	}
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm")
+}
+
+func TestVirtualRPMRepodataMemberOrderIsPriority(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "b"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.proxied("b", pkgXML("foo", "1"))
+	p.sweep()
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm")
+
+	store.setVirtual(rpmVirtual("v", "b", "a"))
+	p.sweep()
+	_, primary = p.primary("v")
+	wantLocations(t, primary, "b/Packages/foo-1.rpm")
+}
+
+func TestVirtualRPMRepodataReplicasShareOneBuild(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a"))
+	p1, p2 := newVRPod(t, store), newVRPod(t, store)
+	p2.blobs = p1.blobs
+	p2.b.blobs, p2.b.cache = p1.b.blobs, p1.b.cache
+	for _, p := range []*vrPod{p1, p2} {
+		p.proxied("a", pkgXML("foo", "1"))
+	}
+	p1.sweep()
+	p2.sweep()
+	if claims, _, _ := store.counts(); claims != 1 {
+		t.Fatalf("claims=%d, want one build across replicas", claims)
+	}
+	_, primary := p2.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm")
+}
+
+func TestVirtualRPMRepodataWakeBuildsInBackground(t *testing.T) {
+	store := newVRStore()
+	p := newVRPod(t, store)
+	p.b.every, p.b.debounce = time.Hour, time.Millisecond
+	p.proxied("a", pkgXML("foo", "1"))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); p.b.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	store.setVirtual(rpmVirtual("v", "a"))
+	if rec := p.get("v", "repodata/repomd.xml"); rec.Code != http.StatusServiceUnavailable {
+		t.Fatalf("cold repomd = %d, want 503", rec.Code)
+	}
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(5 * time.Millisecond) {
+		if rec := p.get("v", "repodata/repomd.xml"); rec.Code == http.StatusOK {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("the woken builder never published")
+		}
+	}
+}
+
+func TestVirtualRPMRepodataLostSince(t *testing.T) {
+	snap := rpmSnapshot{{name: "a", state: "s1"}, {name: "b"}, {name: "c"}}
+	fed := rpmSnapshot{{name: "a", state: "s0"}, {name: "b", state: "s0"}, {name: "d", state: "s0"}}.fingerprint()
+	for _, tc := range []struct {
+		name string
+		pub  *provider.RPMRepodataIndex
+		want []string
+	}{
+		{"unbuilt", nil, nil},
+		{"fed", &provider.RPMRepodataIndex{Fingerprint: fed}, []string{"b"}},
+		{"invalidated", &provider.RPMRepodataIndex{}, nil},
+		{"cold start", &provider.RPMRepodataIndex{Fingerprint: rpmSnapshot{{name: "a", state: "s0"}, {name: "b"}}.fingerprint()}, nil},
+	} {
+		if got := snap.lostSince(tc.pub); strings.Join(got, ",") != strings.Join(tc.want, ",") {
+			t.Errorf("%s: lost %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestVirtualRPMRepodataMemberPublishWakesWithoutSweep(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "l"))
+	p := newVRPod(t, store)
+	p.b.every, p.b.debounce = time.Hour, time.Millisecond
+	p.proxied("a", pkgXML("foo", "1"))
+	p.local("l")
+	p.publishLocal("l", pkgXML("bar", "1"))
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); p.b.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+
+	awaitVirtualPrimary(t, p, "l/Packages/bar-1.rpm")
+	p.publishLocal("l", pkgXML("bar", "2"))
+	p.b.MemberPublished(ctx, "l")
+	awaitVirtualPrimary(t, p, "l/Packages/bar-2.rpm")
+}
+
+func awaitVirtualPrimary(t *testing.T, p *vrPod, href string) {
+	t.Helper()
+	for deadline := time.Now().Add(5 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+		if p.get("v", "repodata/repomd.xml").Code != http.StatusOK {
+			continue
+		}
+		if _, primary := p.primary("v"); strings.Contains(primary, `"`+href+`"`) {
+			return
+		}
+	}
+	t.Fatalf("virtual never served %s", href)
+}
+
+func TestVirtualRPMRepodataGoneMemberDropsOut(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "l"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.local("l")
+	p.publishLocal("l", pkgXML("bar", "1"))
+	p.sweep()
+
+	p.mu.Lock()
+	p.gone["l"] = true
+	p.mu.Unlock()
+	p.proxied("a", pkgXML("foo", "2"))
+	p.sweep()
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-2.rpm")
+}
+
+func TestVirtualRPMRepodataSlowVirtualDoesNotBlockOthers(t *testing.T) {
+	store := newVRStore(rpmVirtual("slow", "s"), rpmVirtual("v", "a"))
+	p := newVRPod(t, store)
+	p.proxied("s", pkgXML("baz", "1"))
+	p.proxied("a", pkgXML("foo", "1"))
+	release := make(chan struct{})
+	p.mu.Lock()
+	p.block["s"] = release
+	p.mu.Unlock()
+
+	p.b.sweep(context.Background())
+	awaitVirtualPrimary(t, p, "a/Packages/foo-1.rpm")
+	close(release)
+	p.b.wait()
+}
+
+func TestVirtualRPMRepodataWakeDuringRefreshRunsAgain(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	release := make(chan struct{})
+	p.mu.Lock()
+	p.block["a"] = release
+	p.mu.Unlock()
+
+	p.b.sweep(context.Background())
+	for deadline := time.Now().Add(5 * time.Second); ; time.Sleep(time.Millisecond) {
+		p.b.mu.Lock()
+		running := p.b.running["v"]
+		p.b.mu.Unlock()
+		if running {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("refresh never started")
+		}
+	}
+	p.b.sweep(context.Background())
+	close(release)
+	p.b.wait()
+	if _, ok := p.b.nextDue(); !ok {
+		t.Fatal("a refresh requested mid-run was dropped instead of woken again")
+	}
+}

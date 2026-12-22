@@ -91,7 +91,8 @@ type RepodataBlobs interface {
 	Open(ctx context.Context, hash string) (io.ReadCloser, int64, error)
 }
 
-var errRepodataBlobMissing = errors.New("repodata blob missing")
+// ErrRepodataBlobMissing means a shared blob is not in storage.
+var ErrRepodataBlobMissing = errors.New("repodata blob missing")
 
 type blobRecorder interface {
 	UpsertRecentBlob(ctx context.Context, contentHash, s3Key string, sizeBytes int64, contentType string) error
@@ -127,7 +128,7 @@ func (b *s3RepodataBlobs) Open(ctx context.Context, hash string) (io.ReadCloser,
 	rc, info, err := b.s3.RequestPath().Download(ctx, storage.BlobKey(strings.TrimPrefix(hash, "sha256:")))
 	if err != nil {
 		if storage.IsNoSuchKey(err) {
-			return nil, 0, fmt.Errorf("%s: %w", hash, errRepodataBlobMissing)
+			return nil, 0, fmt.Errorf("%s: %w", hash, ErrRepodataBlobMissing)
 		}
 		return nil, 0, err
 	}
@@ -236,7 +237,7 @@ func (c *RepodataCache) Serve(w http.ResponseWriter, r *http.Request, client con
 	body, size, err := c.blobs.Open(octx, hash)
 	if err != nil {
 		slog.Warn("rpm repodata: open shared repodata", "repo", name, "error", err)
-		if errors.Is(err, errRepodataBlobMissing) {
+		if errors.Is(err, ErrRepodataBlobMissing) {
 			if current, _ := file.pick(cur); hash != current {
 				http.Error(w, "not found", http.StatusNotFound)
 				return

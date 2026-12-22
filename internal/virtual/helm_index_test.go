@@ -6,6 +6,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"errors"
+	"fmt"
 	"io"
 	"strings"
 	"sync"
@@ -18,6 +19,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/helm"
+	"github.com/IUCLabs/artifactapi/internal/provider/rpm"
 	"github.com/IUCLabs/artifactapi/internal/testsupport"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
@@ -104,7 +106,7 @@ func (s *fakeHelmStore) ClaimVirtualHelmIndexBuild(_ context.Context, name, fp, 
 	if r == nil {
 		r = &fakeHelmRow{}
 		s.row[name] = r
-	} else if r.owner != "" || (time.Now().Before(r.retryAt) && (fp == r.fp || fp == r.attemptFP)) || (r.fp == fp && r.hash != "" && time.Since(r.builtAt) < maxAge) {
+	} else if r.owner != "" || (time.Now().Before(r.retryAt) && fp == r.attemptFP) || (r.fp == fp && r.hash != "" && time.Since(r.builtAt) < maxAge) {
 		if s.lostHook != nil {
 			s.lostHook(r)
 		}
@@ -165,7 +167,7 @@ func (s *fakeHelmStore) AbandonVirtualHelmIndexBuild(_ context.Context, name, ow
 func (s *fakeHelmStore) InvalidateVirtualHelmIndex(_ context.Context, name, hash string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if r := s.row[name]; r != nil && r.hash == hash {
+	if r := s.row[name]; r != nil && r.hash == hash && r.fp != "" {
 		r.fp = ""
 		return true, nil
 	}
@@ -173,11 +175,12 @@ func (s *fakeHelmStore) InvalidateVirtualHelmIndex(_ context.Context, name, hash
 }
 
 type fakeIndexBlobs struct {
-	mu    sync.Mutex
-	data  map[string][]byte
-	opens atomic.Int32
-	fail  atomic.Bool
-	hook  func(hash string)
+	mu        sync.Mutex
+	data      map[string][]byte
+	opens     atomic.Int32
+	fail      atomic.Bool
+	transient atomic.Bool
+	hook      func(hash string)
 }
 
 func (b *fakeIndexBlobs) Put(_ context.Context, data []byte, _ string) (string, error) {
@@ -197,14 +200,17 @@ func (b *fakeIndexBlobs) Open(_ context.Context, hash string) (io.ReadCloser, in
 	if b.hook != nil {
 		b.hook(hash)
 	}
+	if b.transient.Load() {
+		return nil, 0, errors.New("503 SlowDown")
+	}
 	if b.fail.Load() {
-		return nil, 0, errors.New("blob missing")
+		return nil, 0, fmt.Errorf("%s: %w", hash, rpm.ErrRepodataBlobMissing)
 	}
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	d, ok := b.data[hash]
 	if !ok {
-		return nil, 0, errors.New("blob missing")
+		return nil, 0, fmt.Errorf("%s: %w", hash, rpm.ErrRepodataBlobMissing)
 	}
 	return io.NopCloser(bytes.NewReader(d)), int64(len(d)), nil
 }
@@ -498,6 +504,30 @@ func TestHelmIndexDeletedMemberSkipped(t *testing.T) {
 	}
 }
 
+// A virtual whose members were all deleted publishes an empty index rather
+// than failing every build.
+func TestHelmIndexAllMembersDeletedPublishesEmpty(t *testing.T) {
+	f := newHelmFixture()
+	ctx := context.Background()
+	f.h.Refresh(ctx, f.virt)
+	first := f.store.row["hv"].hash
+	f.store.mu.Lock()
+	delete(f.store.remotes, "rem")
+	delete(f.store.remotes, "loc")
+	f.store.mu.Unlock()
+	none := []MemberIndex{}
+	f.members.Store(&none)
+	f.h.Refresh(ctx, f.virt)
+	r := f.store.row["hv"]
+	if r.hash == first || len(r.included) != 0 || f.store.releases != 0 || f.store.holds != 0 {
+		t.Fatalf("all members deleted: changed=%v included=%v releases=%d holds=%d", r.hash != first, r.included, f.store.releases, f.store.holds)
+	}
+	body, err := f.h.Serve(ctx, f.virt, "https://aa.example")
+	if err != nil || bytes.Contains(body, []byte("nginx")) || bytes.Contains(body, []byte("internal")) {
+		t.Fatalf("empty index not served: err=%v body=%s", err, body)
+	}
+}
+
 func TestHelmIndexColdServe(t *testing.T) {
 	f := newHelmFixture()
 	if _, err := f.h.Serve(context.Background(), f.virt, "https://aa.example"); !errors.Is(err, ErrIndexPending) {
@@ -542,6 +572,32 @@ func TestHelmIndexColdServeAfterFailedBuild(t *testing.T) {
 	}
 }
 
+// A failed first build whose member state could not be read on the first
+// poll is still recognised once it can, so the request fails fast.
+func TestHelmIndexColdServeRechecksAfterStateError(t *testing.T) {
+	f := newHelmFixture()
+	none := []MemberIndex{}
+	f.members.Store(&none)
+	f.h.Refresh(context.Background(), f.virt)
+	f.h.coldWait = 10 * time.Second
+	f.store.mu.Lock()
+	f.store.stateErr = errors.New("connection reset")
+	f.store.mu.Unlock()
+	time.AfterFunc(50*time.Millisecond, func() {
+		f.store.mu.Lock()
+		f.store.stateErr = nil
+		f.store.mu.Unlock()
+	})
+	start := time.Now()
+	_, err := f.h.Serve(context.Background(), f.virt, "https://aa.example")
+	if err == nil || errors.Is(err, ErrIndexPending) {
+		t.Fatalf("err = %v, want a build failure", err)
+	}
+	if time.Since(start) > 5*time.Second {
+		t.Fatalf("failed virtual held the request %v", time.Since(start))
+	}
+}
+
 func TestHelmIndexServeBlobFailure(t *testing.T) {
 	f := newHelmFixture()
 	ctx := context.Background()
@@ -570,6 +626,50 @@ func TestHelmIndexServeBlobFailure(t *testing.T) {
 	cold.blobs.fail.Store(true)
 	if _, err := cold.h.Serve(ctx, cold.virt, "https://aa.example"); !errors.Is(err, ErrIndexPending) {
 		t.Fatalf("unreadable index with nothing cached: err = %v, want ErrIndexPending", err)
+	}
+}
+
+// A transient blob read error leaves the index valid, so a later build
+// with an included member down still holds it.
+func TestHelmIndexServeTransientBlobErrorKeepsHold(t *testing.T) {
+	f := newHelmFixture()
+	ctx := context.Background()
+	f.h.Refresh(ctx, f.virt)
+	good := f.store.row["hv"].hash
+	f.blobs.transient.Store(true)
+	if _, err := f.h.Serve(ctx, f.virt, "https://aa.example"); !errors.Is(err, ErrIndexPending) {
+		t.Fatalf("transient read error with nothing cached: err = %v, want ErrIndexPending", err)
+	}
+	if fp := f.store.row["hv"].fp; fp == "" {
+		t.Fatal("transient read error invalidated the index")
+	}
+
+	f.blobs.transient.Store(false)
+	first, err := f.h.Serve(ctx, f.virt, "https://aa.example")
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.store.mu.Lock()
+	f.store.row["hv"].hash = "sha256:other"
+	f.store.mu.Unlock()
+	f.blobs.transient.Store(true)
+	got, err := f.h.Serve(ctx, f.virt, "https://aa.example")
+	if err != nil || !bytes.Equal(got, first) {
+		t.Fatalf("transient read error did not serve the cached index: err=%v", err)
+	}
+	f.store.mu.Lock()
+	f.store.row["hv"].hash = good
+	f.store.mu.Unlock()
+	if fp := f.store.row["hv"].fp; fp == "" {
+		t.Fatal("transient read error invalidated the index")
+	}
+
+	only := helmTestMembers()[1:]
+	f.members.Store(&only)
+	f.store.localFP["loc"] = "v2"
+	f.h.Refresh(ctx, f.virt)
+	if r := f.store.row["hv"]; r.hash != good || f.store.holds != 1 {
+		t.Fatalf("member down after a transient read error not held: changed=%v holds=%d", r.hash != good, f.store.holds)
 	}
 }
 

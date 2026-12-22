@@ -251,7 +251,7 @@ func (b *memBlobs) Open(ctx context.Context, hash string) (io.ReadCloser, int64,
 	b.opened = append(b.opened, hash)
 	d, ok := b.data[hash]
 	if !ok {
-		return nil, 0, errRepodataBlobMissing
+		return nil, 0, ErrRepodataBlobMissing
 	}
 	return io.NopCloser(bytes.NewReader(d)), int64(len(d)), nil
 }

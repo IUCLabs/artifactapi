@@ -64,7 +64,8 @@ func (db *DB) VirtualHelmIndex(ctx context.Context, virtualName string) (*Virtua
 // only for a helm virtual whose index was built from another fingerprint (a
 // NULL one never matches) or longer than maxAge ago, whose lease is free or
 // expired and whose backoff has passed or was set for another fingerprint
-// than this one, so a failing upstream never delays a member or chart change.
+// than this one, so a failing upstream never delays a member or chart change
+// nor the refresh of the published state.
 // The virtual's row is locked
 // FOR SHARE so a claim racing UpdateVirtual re-reads package_type.
 func (db *DB) ClaimVirtualHelmIndexBuild(ctx context.Context, virtualName, fingerprint, owner string, lease, maxAge time.Duration) (bool, error) {
@@ -79,7 +80,7 @@ func (db *DB) ClaimVirtualHelmIndexBuild(ctx context.Context, virtualName, finge
 			    build_lease_expires = now() + make_interval(secs => $4)
 			WHERE (g.build_lease_expires IS NULL OR g.build_lease_expires < now())
 			  AND (g.build_retry_at IS NULL OR g.build_retry_at <= now()
-			       OR ($2 IS DISTINCT FROM g.fingerprint AND $2 IS DISTINCT FROM g.attempt_fingerprint))
+			       OR $2 IS DISTINCT FROM g.attempt_fingerprint)
 			  AND (g.fingerprint IS DISTINCT FROM $2 OR g.built_at IS NULL
 			       OR g.built_at < now() - make_interval(secs => $5))
 		RETURNING 1
@@ -163,10 +164,11 @@ func (db *DB) AbandonVirtualHelmIndexBuild(ctx context.Context, virtualName, own
 
 // InvalidateVirtualHelmIndex forces the next claim to rebuild while the
 // current index keeps serving, but only while hash is still the current one.
+// It reports true only for the call that invalidated it.
 func (db *DB) InvalidateVirtualHelmIndex(ctx context.Context, virtualName, hash string) (bool, error) {
 	tag, err := db.Pool.Exec(ctx, `
 		UPDATE virtual_helm_index SET fingerprint = NULL
-		 WHERE virtual_name = $1 AND index_hash = $2
+		 WHERE virtual_name = $1 AND index_hash = $2 AND fingerprint IS NOT NULL
 	`, virtualName, hash)
 	if err != nil {
 		return false, err

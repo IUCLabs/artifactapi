@@ -102,6 +102,9 @@ func TestVirtualHelmIndexBuildLease(t *testing.T) {
 	if ok, err := testDB.InvalidateVirtualHelmIndex(ctx(), name, h2); err != nil || !ok {
 		t.Fatalf("invalidate by current hash: ok=%v err=%v", ok, err)
 	}
+	if ok, err := testDB.InvalidateVirtualHelmIndex(ctx(), name, h2); err != nil || ok {
+		t.Fatalf("second invalidate reported invalidated: ok=%v err=%v", ok, err)
+	}
 	if got := helmIndexHash(t, name); got != h2 {
 		t.Fatalf("invalidated index stopped serving: %q", got)
 	}
@@ -336,6 +339,26 @@ func TestVirtualHelmIndexFailuresPerAttempt(t *testing.T) {
 	if got := helmRetryIn(t, name); got > base || got < base-5*time.Second {
 		t.Fatalf("retry in %v, want about %v", got, base)
 	}
+}
+
+// TestVirtualHelmIndexOtherAttemptBackoff checks a failed build of another
+// state does not delay refreshing the published one once it ages out.
+func TestVirtualHelmIndexOtherAttemptBackoff(t *testing.T) {
+	requireDB(t)
+	name := "vhi-other-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageHelm)
+	mustClaimHelm(t, name, "fpA", "a", time.Minute, time.Hour, true)
+	mustPublishHelm(t, name, "a", "fpA", seedBlob(t, name))
+	mustClaimHelm(t, name, "fpB", "a", time.Minute, time.Hour, true)
+	if err := testDB.ReleaseVirtualHelmIndexBuild(ctx(), name, "a", "fpB", time.Hour, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimHelm(t, name, "fpB", "a", time.Minute, time.Hour, false)
+	mustClaimHelm(t, name, "fpA", "a", time.Minute, time.Hour, false)
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtual_helm_index SET built_at = now() - interval '2 hours' WHERE virtual_name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimHelm(t, name, "fpA", "a", time.Minute, time.Hour, true)
 }
 
 // TestVirtualHelmIndexRecordState checks the record reports the database's

@@ -686,11 +686,19 @@ func TestRun(t *testing.T) {
 
 func TestServerVirtualUnreachableMembers(t *testing.T) {
 	requireStack(t)
-	// A virtual whose only member does not exist -> no members reachable.
-	req(t, "POST", "/api/v2/virtuals", `{"name":"srv-vbad","package_type":"helm","members":["nonexistent-member"]}`)
+	req(t, "POST", "/api/v2/remotes", `{"name":"srv-vdead","package_type":"helm","repo_type":"remote","base_url":"http://127.0.0.1:1"}`)
+	defer req(t, "DELETE", "/api/v2/remotes/srv-vdead", "")
+	req(t, "POST", "/api/v2/virtuals", `{"name":"srv-vbad","package_type":"helm","members":["srv-vdead"]}`)
 	defer req(t, "DELETE", "/api/v2/virtuals/srv-vbad", "")
 	if resp, _ := req(t, "GET", "/api/v1/virtual/srv-vbad/index.yaml", ""); resp.StatusCode != 502 {
 		t.Errorf("virtual with dead members = %d, want 502", resp.StatusCode)
+	}
+
+	// A virtual whose only member does not exist serves an empty index.
+	req(t, "POST", "/api/v2/virtuals", `{"name":"srv-vgone","package_type":"helm","members":["nonexistent-member"]}`)
+	defer req(t, "DELETE", "/api/v2/virtuals/srv-vgone", "")
+	if resp, b := req(t, "GET", "/api/v1/virtual/srv-vgone/index.yaml", ""); resp.StatusCode != 200 || !strings.Contains(string(b), "entries: {}") {
+		t.Errorf("virtual with only missing members = %d %s, want 200 and an empty index", resp.StatusCode, b)
 	}
 }
 

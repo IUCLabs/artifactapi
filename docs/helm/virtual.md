@@ -31,14 +31,18 @@ resource "artifactapi_virtual" "helm" {
   virtual's first build. One replica builds per virtual at a time; a crashed
   builder's lease expires after 5 minutes, and a failed build keeps the
   current index and backs off from 30 seconds up to 10 minutes. The backoff
-  only delays retrying the same state: a member or chart change builds at
-  once, and its first failure starts the backoff afresh. A change made while
+  only delays retrying the same state: a member or chart change, or the
+  5-minute refresh of the index being served, builds at once, and a new
+  state's first failure starts the backoff afresh. A change made while
   another replica is building is retried every 5 seconds until that build
   ends, so it is never left for the next check.
 - A build missing a member the current index was built from keeps the
   current index while it is under an hour old, retrying every minute without
   counting a failure; past that, with nothing built yet, or once the current
-  index's stored copy proves unreadable, the reachable members are published. A member the current index does not include, one
+  index's stored copy is found missing from S3, the reachable members are
+  published. A transient S3 error serves the replica's in-memory copy, or
+  `503` without one, and does not end the hold. A member the current index does not include, one
   already missing or one just added while unreachable, never holds a build,
   so the rest of that edit publishes at once; a member whose remote was
-  deleted is skipped.
+  deleted is skipped, and a virtual whose members were all deleted publishes
+  an empty index.

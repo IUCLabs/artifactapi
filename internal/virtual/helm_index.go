@@ -22,6 +22,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/helm"
+	"github.com/IUCLabs/artifactapi/internal/provider/rpm"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -426,12 +427,12 @@ func (h *HelmIndex) build(ctx context.Context, virt models.Virtual, fp string) (
 	if err != nil {
 		return 0, err
 	}
-	if len(members) == 0 {
-		return 0, fmt.Errorf("no members reachable for virtual %q", virt.Name)
-	}
 	missing, err := h.missingMembers(ctx, virt, members)
 	if err != nil {
 		return 0, err
+	}
+	if len(members) == 0 && len(missing) > 0 {
+		return 0, fmt.Errorf("no members reachable for virtual %q", virt.Name)
 	}
 	if len(missing) > 0 {
 		cur, err := h.store.VirtualHelmIndex(ctx, virt.Name)
@@ -502,10 +503,12 @@ func (h *HelmIndex) Serve(ctx context.Context, virt models.Virtual, proxyBaseURL
 	s, err := h.load(ctx, name, cur.Hash)
 	if err != nil {
 		slog.Warn("helm virtual index: open shared index", "virtual", name, "hash", cur.Hash, "error", err)
-		if invalidated, ierr := h.store.InvalidateVirtualHelmIndex(context.WithoutCancel(ctx), name, cur.Hash); ierr != nil {
-			slog.Warn("helm virtual index: invalidate", "virtual", name, "error", ierr)
-		} else if invalidated {
-			h.Wake(name)
+		if errors.Is(err, rpm.ErrRepodataBlobMissing) {
+			if invalidated, ierr := h.store.InvalidateVirtualHelmIndex(context.WithoutCancel(ctx), name, cur.Hash); ierr != nil {
+				slog.Warn("helm virtual index: invalidate", "virtual", name, "error", ierr)
+			} else if invalidated {
+				h.Wake(name)
+			}
 		}
 		if s = h.cached(name); s == nil {
 			return nil, ErrIndexPending
@@ -529,9 +532,11 @@ func (h *HelmIndex) await(ctx context.Context, virt models.Virtual) (*database.V
 	var checked string
 	for {
 		if cur != nil && cur.BuildFailures > 0 && cur.AttemptFingerprint != "" && cur.AttemptFingerprint != checked {
-			checked = cur.AttemptFingerprint
-			if fp, err := h.fingerprint(ctx, virt); err == nil && fp == cur.AttemptFingerprint {
-				return nil, fmt.Errorf("virtual %q: index build failing", name)
+			if fp, err := h.fingerprint(ctx, virt); err == nil {
+				checked = cur.AttemptFingerprint
+				if fp == cur.AttemptFingerprint {
+					return nil, fmt.Errorf("virtual %q: index build failing", name)
+				}
 			}
 		}
 		if !time.Now().Before(deadline) {

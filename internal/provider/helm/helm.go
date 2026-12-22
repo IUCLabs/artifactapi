@@ -12,6 +12,7 @@ import (
 	"net/url"
 	"path"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"gopkg.in/yaml.v3"
@@ -26,7 +27,28 @@ func init() {
 	provider.Register(&Provider{})
 }
 
-type Provider struct{}
+type Provider struct {
+	waker atomic.Pointer[indexWaker]
+}
+
+// IndexWaker is told when a local repo's charts change so the virtuals built
+// from it refresh at once.
+type IndexWaker interface{ WakeRepo(repo string) }
+
+type indexWaker struct{ IndexWaker }
+
+// BindIndexWaker routes chart changes to w until the returned func unbinds it.
+func (p *Provider) BindIndexWaker(w IndexWaker) func() {
+	b := &indexWaker{w}
+	p.waker.Store(b)
+	return func() { p.waker.CompareAndSwap(b, nil) }
+}
+
+func (p *Provider) wakeIndex(repo string) {
+	if b := p.waker.Load(); b != nil {
+		b.WakeRepo(repo)
+	}
+}
 
 func (p *Provider) Type() models.PackageType { return models.PackageHelm }
 
@@ -119,6 +141,7 @@ func (p *Provider) AfterUpload(ctx context.Context, repoName, storagePath, conte
 		return
 	}
 	slog.Info("helm metadata: parsed", "repo", repoName, "name", meta.Name, "version", meta.Version)
+	p.wakeIndex(repoName)
 }
 
 func (p *Provider) AfterDelete(ctx context.Context, repoName, storagePath string, db provider.MetadataDeleter) error {
@@ -126,7 +149,11 @@ func (p *Provider) AfterDelete(ctx context.Context, repoName, storagePath string
 	if !ok {
 		return nil
 	}
-	return deleter.DeleteHelmMetadata(ctx, repoName, storagePath)
+	if err := deleter.DeleteHelmMetadata(ctx, repoName, storagePath); err != nil {
+		return err
+	}
+	p.wakeIndex(repoName)
+	return nil
 }
 
 func isIndexPath(p string) bool {

@@ -10,13 +10,17 @@ import (
 	"io"
 	"log/slog"
 	"path"
+	"slices"
+	"strings"
 	"sync"
 	"time"
 
+	"github.com/jackc/pgx/v5"
 	"golang.org/x/sync/singleflight"
 
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider"
+	"github.com/IUCLabs/artifactapi/internal/provider/helm"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -28,6 +32,8 @@ const (
 	// helmIndexBase stands in for the request's scheme://host in stored chart
 	// urls; .invalid is reserved, so no real upstream url carries it.
 	helmIndexBase = "http://artifactapi-virtual-base.invalid"
+	// helmIndexURLPrefix is all render rewrites, so upstream text carrying the base is left alone.
+	helmIndexURLPrefix = helmIndexBase + "/api/v1/"
 
 	helmIndexMaxAge     = 5 * time.Minute
 	helmIndexSweepEvery = 30 * time.Second
@@ -38,6 +44,13 @@ const (
 	helmIndexPollEvery    = 400 * time.Millisecond
 	helmIndexRetryBase    = 30 * time.Second
 	helmIndexRetryMax     = 10 * time.Minute
+	// helmIndexPartialHold is how long a build that lost a member keeps the fuller index serving.
+	helmIndexPartialHold     = time.Hour
+	helmIndexHoldRetry       = time.Minute
+	helmIndexBlobReadTimeout = time.Minute
+	// Woken builds get their own workers so a cold request never queues behind the sweep.
+	helmIndexSweepWorkers = 3
+	helmIndexWakeWorkers  = 3
 	// maxHelmIndexBases bounds the per-host renderings kept per virtual.
 	maxHelmIndexBases = 4
 )
@@ -50,8 +63,9 @@ type HelmIndexStore interface {
 	HelmMetadataFingerprint(ctx context.Context, repo string) (string, error)
 	VirtualHelmIndex(ctx context.Context, name string) (*database.VirtualHelmIndex, error)
 	ClaimVirtualHelmIndexBuild(ctx context.Context, name, fingerprint, owner string, lease, maxAge time.Duration) (bool, error)
-	PublishVirtualHelmIndex(ctx context.Context, name, owner, fingerprint, hash string) (bool, error)
-	ReleaseVirtualHelmIndexBuild(ctx context.Context, name, owner string, backoff, maxBackoff time.Duration) error
+	PublishVirtualHelmIndex(ctx context.Context, name, owner, fingerprint, hash string, missing []string) (bool, error)
+	ReleaseVirtualHelmIndexBuild(ctx context.Context, name, owner, fingerprint string, backoff, maxBackoff time.Duration) error
+	HoldVirtualHelmIndexBuild(ctx context.Context, name, owner, fingerprint string, retry time.Duration) error
 	AbandonVirtualHelmIndexBuild(ctx context.Context, name, owner string) error
 	InvalidateVirtualHelmIndex(ctx context.Context, name, hash string) (bool, error)
 }
@@ -72,11 +86,30 @@ type HelmIndex struct {
 
 	maxAge, every, coldWait, pollEvery time.Duration
 
-	sf     singleflight.Group
-	mu     sync.Mutex
-	served map[string]*servedHelmIndex
-	woken  map[string]bool
-	signal chan struct{}
+	sf         singleflight.Group
+	mu         sync.Mutex
+	served     map[string]*servedHelmIndex
+	woken      map[string]bool
+	wokenRepos map[string]bool
+	signal     chan struct{}
+	queued     map[string]helmIndexJob
+	running    map[string]bool
+	busy       [2]int
+	workers    [2]int
+	wg         sync.WaitGroup
+}
+
+// helmIndexJob is a queued refresh; urgent ones were woken and use the wake workers.
+type helmIndexJob struct {
+	virt   models.Virtual
+	urgent bool
+}
+
+func (j helmIndexJob) pool() int {
+	if j.urgent {
+		return 1
+	}
+	return 0
 }
 
 // servedHelmIndex is one virtual's index as last read from blobs, plus its
@@ -100,17 +133,21 @@ func (e *Engine) EnableHelmIndex(store HelmIndexStore, blobs IndexBlobs, owner s
 
 func newHelmIndex(store HelmIndexStore, blobs IndexBlobs, owner string, members func(context.Context, models.Virtual) ([]MemberIndex, error)) *HelmIndex {
 	return &HelmIndex{
-		store:     store,
-		blobs:     blobs,
-		owner:     owner,
-		members:   members,
-		maxAge:    helmIndexMaxAge,
-		every:     helmIndexSweepEvery,
-		coldWait:  helmIndexColdWait,
-		pollEvery: helmIndexPollEvery,
-		served:    map[string]*servedHelmIndex{},
-		woken:     map[string]bool{},
-		signal:    make(chan struct{}, 1),
+		store:      store,
+		blobs:      blobs,
+		owner:      owner,
+		members:    members,
+		maxAge:     helmIndexMaxAge,
+		every:      helmIndexSweepEvery,
+		coldWait:   helmIndexColdWait,
+		pollEvery:  helmIndexPollEvery,
+		served:     map[string]*servedHelmIndex{},
+		woken:      map[string]bool{},
+		wokenRepos: map[string]bool{},
+		signal:     make(chan struct{}, 1),
+		queued:     map[string]helmIndexJob{},
+		running:    map[string]bool{},
+		workers:    [2]int{helmIndexSweepWorkers, helmIndexWakeWorkers},
 	}
 }
 
@@ -118,10 +155,17 @@ func isHelmIndexPath(p string) bool {
 	return path.Clean("/"+p) == "/index.yaml"
 }
 
-// Run sweeps every helm virtual at boot and then every interval, and builds
-// woken virtuals at once, until ctx is canceled.
+// Run binds the builder to the registered helm provider, sweeps every helm
+// virtual at boot and then every interval, and builds woken virtuals at once,
+// until ctx is canceled and its builds have stopped.
 func (h *HelmIndex) Run(ctx context.Context) {
+	if p, err := provider.Get(models.PackageHelm); err == nil {
+		if hp, ok := p.(*helm.Provider); ok {
+			defer hp.BindIndexWaker(h)()
+		}
+	}
 	slog.Info("helm virtual index builder started", "every", h.every, "owner", h.owner)
+	defer h.wg.Wait()
 	h.sweep(ctx)
 	ticker := time.NewTicker(h.every)
 	defer ticker.Stop()
@@ -138,11 +182,24 @@ func (h *HelmIndex) Run(ctx context.Context) {
 	}
 }
 
-// Wake asks for name to be refreshed soon; it never blocks.
+// Wake asks for virtual name to be refreshed soon; it never blocks.
 func (h *HelmIndex) Wake(name string) {
 	h.mu.Lock()
 	h.woken[name] = true
 	h.mu.Unlock()
+	h.notify()
+}
+
+// WakeRepo asks for every helm virtual with repo as a member to be refreshed
+// soon, after its charts changed; it never blocks.
+func (h *HelmIndex) WakeRepo(repo string) {
+	h.mu.Lock()
+	h.wokenRepos[repo] = true
+	h.mu.Unlock()
+	h.notify()
+}
+
+func (h *HelmIndex) notify() {
 	select {
 	case h.signal <- struct{}{}:
 	default:
@@ -151,10 +208,10 @@ func (h *HelmIndex) Wake(name string) {
 
 func (h *HelmIndex) drainWoken(ctx context.Context) {
 	h.mu.Lock()
-	woken := h.woken
-	h.woken = map[string]bool{}
+	woken, repos := h.woken, h.wokenRepos
+	h.woken, h.wokenRepos = map[string]bool{}, map[string]bool{}
 	h.mu.Unlock()
-	if len(woken) == 0 {
+	if len(woken) == 0 && len(repos) == 0 {
 		return
 	}
 	virts, err := h.store.ListVirtuals(ctx)
@@ -163,9 +220,51 @@ func (h *HelmIndex) drainWoken(ctx context.Context) {
 		return
 	}
 	for _, v := range virts {
-		if woken[v.Name] && v.PackageType == models.PackageHelm && ctx.Err() == nil {
-			h.Refresh(ctx, v)
+		if v.PackageType != models.PackageHelm {
+			continue
 		}
+		if woken[v.Name] || slices.ContainsFunc(v.Members, func(m string) bool { return repos[m] }) {
+			h.enqueue(ctx, helmIndexJob{virt: v, urgent: true})
+		}
+	}
+}
+
+// enqueue queues a refresh of job's virtual, replacing one already queued and
+// keeping it urgent if either was, then starts what the workers allow.
+func (h *HelmIndex) enqueue(ctx context.Context, job helmIndexJob) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if old, ok := h.queued[job.virt.Name]; ok && old.urgent {
+		job.urgent = true
+	}
+	h.queued[job.virt.Name] = job
+	h.dispatchLocked(ctx)
+}
+
+// dispatchLocked starts queued refreshes while their pool has a free worker,
+// never two of one virtual at once. h.mu must be held.
+func (h *HelmIndex) dispatchLocked(ctx context.Context) {
+	if ctx.Err() != nil {
+		return
+	}
+	for name, job := range h.queued {
+		pool := job.pool()
+		if h.running[name] || h.busy[pool] >= h.workers[pool] {
+			continue
+		}
+		delete(h.queued, name)
+		h.running[name] = true
+		h.busy[pool]++
+		h.wg.Add(1)
+		go func() {
+			defer h.wg.Done()
+			h.Refresh(ctx, job.virt)
+			h.mu.Lock()
+			defer h.mu.Unlock()
+			delete(h.running, name)
+			h.busy[pool]--
+			h.dispatchLocked(ctx)
+		}()
 	}
 }
 
@@ -181,10 +280,7 @@ func (h *HelmIndex) sweep(ctx context.Context) {
 			continue
 		}
 		live[v.Name] = true
-		if ctx.Err() != nil {
-			return
-		}
-		h.Refresh(ctx, v)
+		h.enqueue(ctx, helmIndexJob{virt: v})
 	}
 	h.mu.Lock()
 	for name := range h.served {
@@ -207,8 +303,7 @@ func (h *HelmIndex) fingerprint(ctx context.Context, virt models.Virtual) string
 }
 
 // memberState is a member's part of the fingerprint. A member that cannot be
-// read, like a deleted remote, is marked so the build skips it rather than
-// blocking the whole virtual.
+// read, like a deleted remote, is marked so its return is noticed.
 func (h *HelmIndex) memberState(ctx context.Context, name string) string {
 	remote, err := h.store.GetRemote(ctx, name)
 	if err != nil {
@@ -239,14 +334,14 @@ func (h *HelmIndex) Refresh(ctx context.Context, virt models.Virtual) {
 	start := time.Now()
 	bctx, cancel := context.WithTimeout(ctx, helmIndexBuildTimeout)
 	defer cancel()
-	var published bool
+	var outcome helmBuildOutcome
 	err = provider.Recover(func() (err error) {
-		published, err = h.build(bctx, virt, fp)
+		outcome, err = h.build(bctx, virt, fp)
 		return err
 	})
+	relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
+	defer relCancel()
 	if err != nil {
-		relCtx, relCancel := context.WithTimeout(context.WithoutCancel(ctx), 10*time.Second)
-		defer relCancel()
 		if ctx.Err() != nil {
 			slog.Info("helm virtual index: build cancelled", "virtual", virt.Name, "error", err)
 			if err := h.store.AbandonVirtualHelmIndexBuild(relCtx, virt.Name, h.owner); err != nil {
@@ -255,45 +350,88 @@ func (h *HelmIndex) Refresh(ctx context.Context, virt models.Virtual) {
 			return
 		}
 		slog.Error("helm virtual index: build", "virtual", virt.Name, "error", err)
-		if err := h.store.ReleaseVirtualHelmIndexBuild(relCtx, virt.Name, h.owner, helmIndexRetryBase, helmIndexRetryMax); err != nil {
+		if err := h.store.ReleaseVirtualHelmIndexBuild(relCtx, virt.Name, h.owner, fp, helmIndexRetryBase, helmIndexRetryMax); err != nil {
 			slog.Warn("helm virtual index: release lease", "virtual", virt.Name, "error", err)
 		}
 		return
 	}
-	if !published {
+	switch outcome {
+	case helmBuildHeld:
+		if err := h.store.HoldVirtualHelmIndexBuild(relCtx, virt.Name, h.owner, fp, helmIndexHoldRetry); err != nil {
+			slog.Warn("helm virtual index: release held lease", "virtual", virt.Name, "error", err)
+		}
+		return
+	case helmBuildLeaseLost:
 		slog.Warn("helm virtual index: lease lost before publish", "virtual", virt.Name)
 		return
 	}
 	slog.Info("helm virtual index: built", "virtual", virt.Name, "duration_ms", time.Since(start).Milliseconds())
 }
 
-func (h *HelmIndex) build(ctx context.Context, virt models.Virtual, fp string) (bool, error) {
+type helmBuildOutcome int
+
+const (
+	helmBuildPublished helmBuildOutcome = iota
+	helmBuildLeaseLost
+	helmBuildHeld
+)
+
+func (h *HelmIndex) build(ctx context.Context, virt models.Virtual, fp string) (helmBuildOutcome, error) {
 	members, err := h.members(ctx, virt)
 	if err != nil {
-		return false, err
+		return 0, err
 	}
 	if len(members) == 0 {
-		return false, fmt.Errorf("no members reachable for virtual %q", virt.Name)
+		return 0, fmt.Errorf("no members reachable for virtual %q", virt.Name)
 	}
-	if len(members) < len(virt.Members) {
-		// A recent index with every member beats a fresh one missing some.
+	missing, err := h.missingMembers(ctx, virt, members)
+	if err != nil {
+		return 0, err
+	}
+	if len(missing) > 0 {
 		cur, err := h.store.VirtualHelmIndex(ctx, virt.Name)
 		if err != nil {
-			return false, err
+			return 0, err
 		}
-		if cur.Published() && time.Since(cur.BuiltAt) < maxStaleAge {
-			return false, fmt.Errorf("%d of %d members unreachable for virtual %q", len(virt.Members)-len(members), len(virt.Members), virt.Name)
+		// A recent index with a member this build lost beats publishing without it.
+		if cur.Published() && time.Since(cur.BuiltAt) < helmIndexPartialHold &&
+			slices.ContainsFunc(missing, func(m string) bool { return !slices.Contains(cur.Missing, m) }) {
+			slog.Warn("helm virtual index: members unreachable, keeping current index", "virtual", virt.Name, "missing", missing)
+			return helmBuildHeld, nil
 		}
 	}
 	body, err := (&HelmMerger{}).MergeIndexes(members, helmIndexBase)
 	if err != nil {
-		return false, fmt.Errorf("merge indexes: %w", err)
+		return 0, fmt.Errorf("merge indexes: %w", err)
 	}
 	hash, err := h.blobs.Put(ctx, body, "text/yaml")
 	if err != nil {
-		return false, err
+		return 0, err
 	}
-	return h.store.PublishVirtualHelmIndex(ctx, virt.Name, h.owner, fp, hash)
+	ok, err := h.store.PublishVirtualHelmIndex(ctx, virt.Name, h.owner, fp, hash, missing)
+	if err != nil || !ok {
+		return helmBuildLeaseLost, err
+	}
+	return helmBuildPublished, nil
+}
+
+// missingMembers lists, sorted, virt's members the build could not read.
+// Members whose remote no longer exists are skipped rather than missing.
+func (h *HelmIndex) missingMembers(ctx context.Context, virt models.Virtual, got []MemberIndex) ([]string, error) {
+	var missing []string
+	for _, name := range virt.Members {
+		if slices.ContainsFunc(got, func(m MemberIndex) bool { return m.RemoteName == name }) {
+			continue
+		}
+		if _, err := h.store.GetRemote(ctx, name); errors.Is(err, pgx.ErrNoRows) {
+			continue
+		} else if err != nil {
+			return nil, err
+		}
+		missing = append(missing, name)
+	}
+	slices.Sort(missing)
+	return slices.Compact(missing), nil
 }
 
 // Serve returns name's published index rendered for proxyBaseURL. It never
@@ -358,11 +496,21 @@ func (h *HelmIndex) cached(name string) *servedHelmIndex {
 // load returns name's index for hash, reading the blob once per replica and
 // collapsing concurrent reads of it into one.
 func (h *HelmIndex) load(ctx context.Context, name, hash string) (*servedHelmIndex, error) {
-	if s := h.cached(name); s != nil && s.hash == hash {
-		return s, nil
+	var prev string
+	if s := h.cached(name); s != nil {
+		if s.hash == hash {
+			return s, nil
+		}
+		prev = s.hash
 	}
 	v, err, _ := h.sf.Do(name+"\x00"+hash, func() (any, error) {
-		rc, _, err := h.blobs.Open(context.WithoutCancel(ctx), hash)
+		if s := h.cached(name); s != nil && s.hash == hash {
+			return s, nil
+		}
+		// Shared by every waiter, so no one request's cancel may end it.
+		octx, cancel := context.WithTimeout(context.WithoutCancel(ctx), helmIndexBlobReadTimeout)
+		defer cancel()
+		rc, _, err := h.blobs.Open(octx, hash)
 		if err != nil {
 			return nil, err
 		}
@@ -373,7 +521,9 @@ func (h *HelmIndex) load(ctx context.Context, name, hash string) (*servedHelmInd
 		}
 		s := &servedHelmIndex{hash: hash, raw: raw, bases: map[string][]byte{}}
 		h.mu.Lock()
-		h.served[name] = s
+		if old := h.served[name]; old == nil || old.hash == prev {
+			h.served[name] = s
+		}
 		h.mu.Unlock()
 		return s, nil
 	})
@@ -392,7 +542,7 @@ func (h *HelmIndex) render(s *servedHelmIndex, proxyBaseURL string) []byte {
 	if ok {
 		return body
 	}
-	body = bytes.ReplaceAll(s.raw, []byte(helmIndexBase), bytes.TrimRight([]byte(proxyBaseURL), "/"))
+	body = bytes.ReplaceAll(s.raw, []byte(helmIndexURLPrefix), []byte(strings.TrimRight(proxyBaseURL, "/")+"/api/v1/"))
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	if _, ok := s.bases[proxyBaseURL]; !ok {

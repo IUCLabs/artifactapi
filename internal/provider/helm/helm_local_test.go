@@ -234,3 +234,48 @@ func TestIndexExpandsAliasesBeforeOverride(t *testing.T) {
 		t.Errorf("entries %v", idx.Entries)
 	}
 }
+
+type recordingWaker struct{ repos []string }
+
+func (w *recordingWaker) WakeRepo(repo string) { w.repos = append(w.repos, repo) }
+
+type fakeDeleter struct{ err error }
+
+func (fakeDeleter) DeleteRPMMetadata(context.Context, string, string) error { return nil }
+func (fakeDeleter) DeleteDebMetadata(context.Context, string, string) error { return nil }
+func (f fakeDeleter) DeleteHelmMetadata(context.Context, string, string) error {
+	return f.err
+}
+
+// Recorded uploads and deletes wake the bound index builder; rejected ones
+// and those after unbinding do not.
+func TestChartChangesWakeIndex(t *testing.T) {
+	p := &Provider{}
+	w := &recordingWaker{}
+	unbind := p.BindIndexWaker(w)
+	good := chartTgz(t, map[string]string{"mychart/Chart.yaml": "apiVersion: v2\nname: mychart\nversion: 1.0\n"})
+	p.AfterUpload(context.Background(), "loc", "mychart-1.0.tgz", "sha256:ab", fakeBlobs{good}, &fakeStore{})
+	p.AfterUpload(context.Background(), "loc", "other-1.0.tgz", "sha256:ab", fakeBlobs{good}, &fakeStore{})
+	if err := p.AfterDelete(context.Background(), "loc2", "mychart-1.0.tgz", fakeDeleter{}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.AfterDelete(context.Background(), "loc3", "mychart-1.0.tgz", fakeDeleter{err: io.ErrUnexpectedEOF}); err == nil {
+		t.Fatal("failed delete reported success")
+	}
+	if got := strings.Join(w.repos, ","); got != "loc,loc2" {
+		t.Fatalf("woken repos = %q, want loc,loc2", got)
+	}
+
+	other := &recordingWaker{}
+	unbindOther := p.BindIndexWaker(other)
+	unbind()
+	_ = p.AfterDelete(context.Background(), "loc4", "x.tgz", fakeDeleter{})
+	if len(other.repos) != 1 {
+		t.Fatalf("stale unbind dropped the current waker: %v", other.repos)
+	}
+	unbindOther()
+	_ = p.AfterDelete(context.Background(), "loc5", "x.tgz", fakeDeleter{})
+	if len(other.repos) != 1 || len(w.repos) != 2 {
+		t.Fatal("unbound waker still woken")
+	}
+}

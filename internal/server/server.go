@@ -246,6 +246,9 @@ func (s *Server) routes() chi.Router {
 		models.PackageGitHubAlpine: s.alpineSyncer,
 	})
 	virtualsHandler := v2.NewVirtualsHandler(s.db)
+	if s.helmIndex != nil {
+		virtualsHandler.WakeIndex = s.helmIndex.Wake
+	}
 	healthHandler := v2.NewHealthHandler(s.db, s.cache, s.store)
 	if s.vaultHealth != nil {
 		healthHandler.WithVault(s.vaultHealth)

@@ -1,6 +1,7 @@
 package database
 
 import (
+	"strings"
 	"testing"
 	"time"
 
@@ -21,7 +22,7 @@ func mustClaimHelm(t *testing.T, name, fp, owner string, lease, maxAge time.Dura
 
 func mustPublishHelm(t *testing.T, name, owner, fp, hash string) {
 	t.Helper()
-	if ok, err := testDB.PublishVirtualHelmIndex(ctx(), name, owner, fp, hash); err != nil || !ok {
+	if ok, err := testDB.PublishVirtualHelmIndex(ctx(), name, owner, fp, hash, nil); err != nil || !ok {
 		t.Fatalf("publish by %s: ok=%v err=%v", owner, ok, err)
 	}
 }
@@ -55,10 +56,10 @@ func TestVirtualHelmIndexBuildLease(t *testing.T) {
 	if got := helmIndexHash(t, name); got != "" {
 		t.Fatalf("claimed but unbuilt virtual has index %q", got)
 	}
-	if ok, err := testDB.PublishVirtualHelmIndex(ctx(), name, "b", "fp1", "sha256:x"); err != nil || ok {
+	if ok, err := testDB.PublishVirtualHelmIndex(ctx(), name, "b", "fp1", "sha256:x", nil); err != nil || ok {
 		t.Fatalf("non-owner publish: ok=%v err=%v", ok, err)
 	}
-	if _, err := testDB.PublishVirtualHelmIndex(ctx(), name, "a", "", "sha256:x"); err == nil {
+	if _, err := testDB.PublishVirtualHelmIndex(ctx(), name, "a", "", "sha256:x", nil); err == nil {
 		t.Fatal("publish with empty fingerprint succeeded")
 	}
 	h1 := seedBlob(t, name+"-1")
@@ -72,17 +73,13 @@ func TestVirtualHelmIndexBuildLease(t *testing.T) {
 		t.Fatal(err)
 	}
 	mustClaimHelm(t, name, "fp1", "b", lease, age, true)
-	if err := testDB.ReleaseVirtualHelmIndexBuild(ctx(), name, "b", time.Minute, 90*time.Second); err != nil {
+	if err := testDB.ReleaseVirtualHelmIndexBuild(ctx(), name, "b", "fp1", time.Minute, 90*time.Second); err != nil {
 		t.Fatal(err)
 	}
 	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || cur.Hash != h1 || cur.BuildFailures != 1 {
 		t.Fatalf("after failed build: %+v err %v, want index %q with one failure", cur, err, h1)
 	}
-	mustClaimHelm(t, name, "fp2", "c", lease, age, false)
-	if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtual_helm_index SET build_retry_at = NULL WHERE virtual_name = $1`, name); err != nil {
-		t.Fatal(err)
-	}
-
+	mustClaimHelm(t, name, "fp1", "c", lease, age, false)
 	mustClaimHelm(t, name, "fp2", "c", lease, age, true)
 	if err := testDB.AbandonVirtualHelmIndexBuild(ctx(), name, "c"); err != nil {
 		t.Fatal(err)
@@ -207,5 +204,106 @@ func TestHelmMetadataFingerprint(t *testing.T) {
 	}
 	if got := fp(); got != one {
 		t.Fatalf("delete fingerprint = %q, want %q", got, one)
+	}
+}
+
+func helmRetryIn(t *testing.T, name string) time.Duration {
+	t.Helper()
+	var secs float64
+	if err := testDB.Pool.QueryRow(ctx(), `SELECT COALESCE(EXTRACT(EPOCH FROM build_retry_at - now()), 0) FROM virtual_helm_index WHERE virtual_name = $1`, name).Scan(&secs); err != nil {
+		t.Fatal(err)
+	}
+	return time.Duration(secs * float64(time.Second))
+}
+
+// TestVirtualHelmIndexLeaseTakeover checks an expired lease is taken over and
+// the old owner can then neither publish, release, hold nor abandon it.
+func TestVirtualHelmIndexLeaseTakeover(t *testing.T) {
+	requireDB(t)
+	name := "vhi-takeover-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageHelm)
+	mustClaimHelm(t, name, "fp1", "a", time.Minute, time.Hour, true)
+	mustClaimHelm(t, name, "fp1", "b", time.Minute, time.Hour, false)
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtual_helm_index SET build_lease_expires = now() - interval '1 second' WHERE virtual_name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimHelm(t, name, "fp1", "b", time.Minute, time.Hour, true)
+
+	if ok, err := testDB.PublishVirtualHelmIndex(ctx(), name, "a", "fp1", seedBlob(t, name+"-a"), nil); err != nil || ok {
+		t.Fatalf("old owner publish after takeover: ok=%v err=%v", ok, err)
+	}
+	if err := testDB.ReleaseVirtualHelmIndexBuild(ctx(), name, "a", "fp1", time.Minute, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.HoldVirtualHelmIndexBuild(ctx(), name, "a", "fp1", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if err := testDB.AbandonVirtualHelmIndexBuild(ctx(), name, "a"); err != nil {
+		t.Fatal(err)
+	}
+	mustClaimHelm(t, name, "fp2", "c", time.Minute, time.Hour, false)
+	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || cur.BuildFailures != 0 || helmRetryIn(t, name) != 0 {
+		t.Fatalf("old owner changed the row: %+v err %v", cur, err)
+	}
+	h := seedBlob(t, name+"-b")
+	mustPublishHelm(t, name, "b", "fp1", h)
+	if got := helmIndexHash(t, name); got != h {
+		t.Fatalf("index = %q, want the new owner's %q", got, h)
+	}
+}
+
+// TestVirtualHelmIndexBackoff checks failures back off exponentially up to
+// the cap, gate only the failed fingerprint, and a hold delays without
+// counting a failure; publish records the missing members and clears both.
+func TestVirtualHelmIndexBackoff(t *testing.T) {
+	requireDB(t)
+	name := "vhi-backoff-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageHelm)
+	const base, maxBackoff = 10 * time.Second, 35 * time.Second
+	fail := func(fp string) {
+		t.Helper()
+		if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtual_helm_index SET build_retry_at = NULL WHERE virtual_name = $1`, name); err != nil {
+			t.Fatal(err)
+		}
+		mustClaimHelm(t, name, fp, "a", time.Minute, time.Hour, true)
+		if err := testDB.ReleaseVirtualHelmIndexBuild(ctx(), name, "a", fp, base, maxBackoff); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, want := range []time.Duration{10 * time.Second, 20 * time.Second, 35 * time.Second, 35 * time.Second} {
+		fail("fp1")
+		if got := helmRetryIn(t, name); got > want || got < want-5*time.Second {
+			t.Fatalf("failure %d: retry in %v, want about %v", i+1, got, want)
+		}
+	}
+	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || cur.BuildFailures != 4 {
+		t.Fatalf("failures = %+v err %v, want 4", cur, err)
+	}
+	mustClaimHelm(t, name, "fp1", "a", time.Minute, time.Hour, false)
+	mustClaimHelm(t, name, "fp2", "a", time.Minute, time.Hour, true)
+	if err := testDB.HoldVirtualHelmIndexBuild(ctx(), name, "a", "fp2", time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || cur.BuildFailures != 4 {
+		t.Fatalf("hold counted a failure: %+v err %v", cur, err)
+	}
+	if got := helmRetryIn(t, name); got < 55*time.Second {
+		t.Fatalf("hold retry in %v, want about a minute", got)
+	}
+	mustClaimHelm(t, name, "fp2", "a", time.Minute, time.Hour, false)
+	mustClaimHelm(t, name, "fp1", "a", time.Minute, time.Hour, true)
+
+	h := seedBlob(t, name)
+	if ok, err := testDB.PublishVirtualHelmIndex(ctx(), name, "a", "fp1", h, []string{"m1", "m2"}); err != nil || !ok {
+		t.Fatalf("publish: ok=%v err=%v", ok, err)
+	}
+	cur, err := testDB.VirtualHelmIndex(ctx(), name)
+	if err != nil || cur.BuildFailures != 0 || strings.Join(cur.Missing, ",") != "m1,m2" || helmRetryIn(t, name) != 0 {
+		t.Fatalf("after publish: %+v err %v", cur, err)
+	}
+	mustClaimHelm(t, name, "fp3", "a", time.Minute, time.Hour, true)
+	mustPublishHelm(t, name, "a", "fp3", h)
+	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || len(cur.Missing) != 0 || cur.Missing == nil {
+		t.Fatalf("full publish kept missing: %+v err %v", cur, err)
 	}
 }

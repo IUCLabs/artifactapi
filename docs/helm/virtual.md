@@ -20,12 +20,20 @@ resource "artifactapi_virtual" "helm" {
 - Requests never merge. A virtual with no index yet waits up to 20 seconds for
   the first build, then answers `503` with `Retry-After`; one whose first
   build failed (no member reachable) answers `502` at once.
-- Each replica checks every helm virtual at startup and every 30 seconds, and
-  claims the virtual's build lease when its members, a remote member's
-  `base_url` or a local member's charts changed, or the index is over 5 minutes
-  old (remote upstream changes). One replica builds per virtual at a time; a
-  crashed builder's lease expires after 5 minutes, and a failed build keeps the
-  current index and backs off from 30 seconds up to 10 minutes.
-- A build with some members unreachable keeps the current index while it is
-  under an hour old; past that, or with nothing built yet, the reachable
-  members are published.
+- Uploading or deleting a chart in a local member, and creating or updating a
+  virtual, rebuilds the affected virtuals' indexes at once. Each replica also
+  checks every helm virtual at startup and every 30 seconds, and claims the
+  virtual's build lease when its members, a remote member's `base_url` or a
+  local member's charts changed, or the index is over 5 minutes old (remote
+  upstream changes). Each replica runs up to 3 sweep builds and, separately,
+  up to 3 woken builds at once, so a slow upstream never holds up another
+  virtual's first build. One replica builds per virtual at a time; a crashed
+  builder's lease expires after 5 minutes, and a failed build keeps the
+  current index and backs off from 30 seconds up to 10 minutes. The backoff
+  only delays retrying the same state: a member or chart change builds at
+  once.
+- A build missing a member the current index has keeps the current index
+  while it is under an hour old, retrying every minute without counting a
+  failure; past that, or with nothing built yet, the reachable members are
+  published. A member already missing from the current index never holds a
+  build, and a member whose remote was deleted is skipped.

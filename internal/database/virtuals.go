@@ -52,7 +52,8 @@ func (db *DB) CreateVirtual(ctx context.Context, v *models.Virtual) error {
 }
 
 // UpdateVirtual saves v. A virtual that is no longer rpm drops its shared
-// repodata row, whose blobs gc then reaps.
+// repodata row, and one no longer helm its shared index row; gc then reaps
+// their blobs.
 func (db *DB) UpdateVirtual(ctx context.Context, v *models.Virtual) error {
 	return pgx.BeginFunc(ctx, db.Pool, func(tx pgx.Tx) error {
 		if _, err := tx.Exec(ctx, `
@@ -62,11 +63,17 @@ func (db *DB) UpdateVirtual(ctx context.Context, v *models.Virtual) error {
 		`, v.Name, v.PackageType, v.Description, v.Members, v.ManagedBy, v.ParallelFetch); err != nil {
 			return err
 		}
-		if v.PackageType == models.PackageRPM {
-			return nil
+		if v.PackageType != models.PackageRPM {
+			if _, err := tx.Exec(ctx, `DELETE FROM virtual_rpm_repodata WHERE virtual_name = $1`, v.Name); err != nil {
+				return err
+			}
 		}
-		_, err := tx.Exec(ctx, `DELETE FROM virtual_rpm_repodata WHERE virtual_name = $1`, v.Name)
-		return err
+		if v.PackageType != models.PackageHelm {
+			if _, err := tx.Exec(ctx, `DELETE FROM virtual_helm_index WHERE virtual_name = $1`, v.Name); err != nil {
+				return err
+			}
+		}
+		return nil
 	})
 }
 

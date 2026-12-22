@@ -85,9 +85,14 @@ func TestMain(m *testing.M) {
 	testSrv = srv
 	bgCtx, bgCancel := context.WithCancel(ctx)
 	bgDone := make(chan struct{})
+	helmDone := make(chan struct{})
 	go func() {
 		srv.rpmLocal.Run(bgCtx)
 		close(bgDone)
+	}()
+	go func() {
+		srv.helmIndex.Run(bgCtx)
+		close(helmDone)
 	}()
 	testTS = httptest.NewServer(srv.router)
 	upstream = httptest.NewServer(http.HandlerFunc(mockUpstream))
@@ -96,6 +101,7 @@ func TestMain(m *testing.M) {
 
 	bgCancel()
 	<-bgDone
+	<-helmDone
 	testTS.Close()
 	upstream.Close()
 	termMinio()

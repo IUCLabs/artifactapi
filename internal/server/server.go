@@ -50,6 +50,7 @@ type Server struct {
 	gc           *gc.Collector
 	syncer       *rpm.Syncer
 	rpmLocal     *rpm.LocalRepodata
+	helmIndex    *virtual.HelmIndex
 	debSyncer    *deb.Syncer
 	alpineSyncer *alpine.Syncer
 	vaultHealth  *keycrypt.Health
@@ -117,6 +118,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		Repodata:     repodataBlobs,
 	})
 	localRepodata := rpm.NewLocalRepodata(db, repodataBlobs)
+	helmIndex := virtEngine.EnableHelmIndex(db, repodataBlobs, rpm.LeaseOwner())
 	debSyncer := deb.NewSyncer(db, deb.SyncConfig{
 		RatePerSec:   cfg.GitHubSyncRatePerSec,
 		Burst:        cfg.GitHubSyncBurst,
@@ -164,6 +166,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		gc:           collector,
 		syncer:       syncer,
 		rpmLocal:     localRepodata,
+		helmIndex:    helmIndex,
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
 		storage:      db.NewStorageLeader(),
@@ -370,8 +373,8 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 }
 
 // startBackground starts the metrics listener and background loops; the
-// returned func waits for the metrics server, refresh loop and local rpm
-// repodata builder to stop.
+// returned func waits for the metrics server, refresh loop, local rpm
+// repodata builder and helm virtual index builder to stop.
 func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	if err := metrics.RegisterPool(s.db.Pool.Stat); err != nil {
 		return nil, fmt.Errorf("db pool collector: %w", err)
@@ -402,6 +405,11 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	go func() {
 		defer wg.Done()
 		s.rpmLocal.Run(ctx)
+	}()
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		s.helmIndex.Run(ctx)
 	}()
 	go s.debSyncer.Run(ctx)
 	go s.alpineSyncer.Run(ctx)

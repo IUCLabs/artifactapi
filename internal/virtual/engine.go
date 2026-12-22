@@ -27,7 +27,6 @@ type Engine struct {
 	db          *database.DB
 	proxyEngine *proxy.Engine
 	getRemote   func(context.Context, string) (*models.Remote, error)
-	rpmMember   func(ctx context.Context, name string, parallel bool) (*RPMMember, error)
 	debMember   func(ctx context.Context, name, base string, parallel bool) (*DebMember, error)
 	apkMember   func(ctx context.Context, name, dir string) (*AlpineMember, error)
 	npmMember   func(ctx context.Context, name, pkg string) (*NPMMember, error)
@@ -51,6 +50,9 @@ type Engine struct {
 	goMember func(ctx context.Context, name, path string) (*GoMember, error)
 
 	puppetDoc func(ctx context.Context, remote models.Remote, path string) ([]byte, error)
+
+	// rpmRepodata serves rpm virtuals' repodata from the shared cache.
+	rpmRepodata *RPMRepodata
 
 	mergeTTL time.Duration
 
@@ -79,8 +81,6 @@ type mergedRepo interface {
 	files() map[string][]byte
 }
 
-func (r *RPMRepo) index() []byte            { return r.Repomd }
-func (r *RPMRepo) files() map[string][]byte { return r.Files }
 func (r *DebRepo) index() []byte            { return r.Release }
 func (r *DebRepo) files() map[string][]byte { return r.Files }
 
@@ -91,15 +91,14 @@ type repoGen struct {
 	at, used  time.Time
 }
 
-const rpmMergeTTL = 60 * time.Second
+const defaultMergeTTL = 60 * time.Second
 
 // maxDebSuites bounds the client-chosen deb suites or alpine directories
 // cached per virtual.
 const maxDebSuites = 32
 
 func NewEngine(db *database.DB, proxyEngine *proxy.Engine) *Engine {
-	e := &Engine{db: db, proxyEngine: proxyEngine, getRemote: db.GetRemote, mergeTTL: rpmMergeTTL}
-	e.rpmMember = e.fetchRPMMember
+	e := &Engine{db: db, proxyEngine: proxyEngine, getRemote: db.GetRemote, mergeTTL: defaultMergeTTL}
 	e.debMember = e.fetchDebMember
 	e.apkMember = e.fetchAlpineMember
 	e.npmMember = e.fetchNPMMember
@@ -114,7 +113,8 @@ func NewEngine(db *database.DB, proxyEngine *proxy.Engine) *Engine {
 func (e *Engine) Fetch(ctx context.Context, virt models.Virtual, path string, proxyBaseURL string) ([]byte, string, error) {
 	switch virt.PackageType {
 	case models.PackageRPM:
-		return e.fetchRPM(ctx, virt, path)
+		// Repodata is served by ServeRPM and packages by MemberRedirect.
+		return nil, "", ErrNotFound
 	case models.PackageDeb:
 		return e.fetchDeb(ctx, virt, path)
 	case models.PackageAlpine:
@@ -305,30 +305,21 @@ func memberSegments(rest string) ([]string, error) {
 	return segs, nil
 }
 
-func (e *Engine) fetchRPM(ctx context.Context, virt models.Virtual, path string) ([]byte, string, error) {
-	if !strings.HasPrefix(path, "repodata/") {
-		return nil, "", ErrNotFound
+// ServeRPM serves an rpm virtual's repodata file from the shared cache,
+// reporting false for any other path.
+func (e *Engine) ServeRPM(w http.ResponseWriter, r *http.Request, virt models.Virtual, path string) bool {
+	tail, ok := strings.CutPrefix(path, "repodata/")
+	if !ok {
+		return false
 	}
-	key := "rpm\x00" + virt.Name
-	if path != "repodata/repomd.xml" {
-		if body, ok := e.cachedFile(key, path); ok {
-			return body, "application/gzip", nil
-		}
+	w.Header().Set("X-Artifact-Source", "virtual")
+	if e.rpmRepodata == nil {
+		w.Header().Set("Retry-After", "5")
+		http.Error(w, "metadata is being prepared, retry shortly", http.StatusServiceUnavailable)
+		return true
 	}
-
-	repo, err := e.merged(ctx, key, func(ctx context.Context) (mergedRepo, error) {
-		return e.mergeRPM(ctx, virt)
-	})
-	if err != nil {
-		return nil, "", err
-	}
-	if path == "repodata/repomd.xml" {
-		return repo.index(), "application/xml", nil
-	}
-	if body, ok := repo.files()[path]; ok {
-		return body, "application/gzip", nil
-	}
-	return nil, "", ErrNotFound
+	e.rpmRepodata.serve(w, r, virt.Name, tail)
+	return true
 }
 
 // merged returns the merge cached under key, reusing it for mergeTTL and
@@ -373,20 +364,6 @@ func (e *Engine) merged(ctx context.Context, key string, merge func(context.Cont
 		return nil, err
 	}
 	return v.(mergedRepo), nil
-}
-
-func (e *Engine) mergeRPM(ctx context.Context, virt models.Virtual) (*RPMRepo, error) {
-	members, err := fetchMembers(virt, func(name string) (*RPMMember, error) {
-		return staleMember(ctx, e, "rpm\x00"+virt.Name, name, func(ctx context.Context) (*RPMMember, error) { return e.rpmMember(ctx, name, virt.ParallelFetch) })
-	})
-	if err != nil {
-		return nil, err
-	}
-	repo, err := MergeRPM(members)
-	if err != nil {
-		return nil, fmt.Errorf("merge rpm repodata: %w", err)
-	}
-	return repo, nil
 }
 
 // fetchMembers reads every member in parallel, failing if any member fails.
@@ -658,26 +635,20 @@ func (e *Engine) cachedFile(key, path string) ([]byte, bool) {
 	return nil, false
 }
 
-func (e *Engine) fetchRPMMember(ctx context.Context, name string, parallel bool) (*RPMMember, error) {
-	remote, err := e.getRemote(ctx, name)
-	if err != nil {
-		return nil, fmt.Errorf("remote %q: %w", name, err)
-	}
-	repomd, err := e.memberPath(ctx, *remote, "repodata/repomd.xml")
-	if err != nil {
-		return nil, err
-	}
+// rpmMemberFromRepomd reads the primary, filelists and other files repomd
+// lists from a member's own route.
+func (e *Engine) rpmMemberFromRepomd(ctx context.Context, remote models.Remote, repomd []byte, parallel bool) (*RPMMember, error) {
 	locs, ts, err := parseRepomd(repomd)
 	if err != nil {
 		return nil, err
 	}
 	data, err := fetchFiles(ctx, parallel, locs, func(ctx context.Context, href string) ([]byte, error) {
-		return e.fetchDecompressed(ctx, *remote, "", href)
+		return e.fetchDecompressed(ctx, remote, "", href)
 	})
 	if err != nil {
 		return nil, err
 	}
-	return &RPMMember{RemoteName: name, Bases: remote.UpstreamPool(), Timestamp: ts, Data: data}, nil
+	return &RPMMember{RemoteName: remote.Name, Bases: remote.UpstreamPool(), Timestamp: ts, Data: data}, nil
 }
 
 func (e *Engine) fetchDecompressed(ctx context.Context, remote models.Remote, base, file string) ([]byte, error) {

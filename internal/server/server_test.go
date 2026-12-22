@@ -94,6 +94,11 @@ func TestMain(m *testing.M) {
 		srv.helmIndex.Run(bgCtx)
 		close(helmDone)
 	}()
+	virtDone := make(chan struct{})
+	go func() {
+		srv.rpmVirtual.Run(bgCtx)
+		close(virtDone)
+	}()
 	testTS = httptest.NewServer(srv.router)
 	upstream = httptest.NewServer(http.HandlerFunc(mockUpstream))
 
@@ -102,6 +107,7 @@ func TestMain(m *testing.M) {
 	bgCancel()
 	<-bgDone
 	<-helmDone
+	<-virtDone
 	testTS.Close()
 	upstream.Close()
 	termMinio()
@@ -456,8 +462,8 @@ func TestServerVirtualServesLocalRPMFromCache(t *testing.T) {
 }
 
 // TestServerVirtualWaitsForColdLocalRPMMember asks a virtual for its index
-// while its local member has never been built: the member's request wakes the
-// builder and waits for it, so the first answer already lists the upload.
+// while its local member has never been built: the virtual never builds the
+// member itself, and serves the upload once the member's own build lands.
 func TestServerVirtualWaitsForColdLocalRPMMember(t *testing.T) {
 	requireStack(t)
 	if resp, b := req(t, "POST", "/api/v2/remotes", `{"name":"srv-rpm-cold","package_type":"rpm","repo_type":"local"}`); resp.StatusCode != 201 {
@@ -480,10 +486,7 @@ func TestServerVirtualWaitsForColdLocalRPMMember(t *testing.T) {
 	if built {
 		t.Skip("a periodic sweep built the member before the virtual asked")
 	}
-	primary := rpmPrimary(t, "/api/v1/virtual/srv-vrpm-cold")
-	if !strings.Contains(primary, "<name>coldpkg</name>") {
-		t.Fatalf("virtual over a cold local member did not wait for its build: %q", primary)
-	}
+	awaitPrimary(t, "/api/v1/virtual/srv-vrpm-cold", "cold member's upload", func(p string) bool { return strings.Contains(p, "<name>coldpkg</name>") })
 }
 
 func TestServerObjectEviction(t *testing.T) {

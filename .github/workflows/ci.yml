@@ -33,8 +33,8 @@ jobs:
       golangci_lint_version: v2.15.0
       # existing findings predate this job; gate new code only
       golangci_lint_only_new_issues: true
-      # no docker on the runner, so testcontainers tests skip
-      test_args: -count=1 ./pkg/... ./internal/...
+      # requirecontainers fails the job if Postgres/Redis/MinIO cannot start instead of skipping
+      test_args: -tags=requirecontainers -count=1 -v ./pkg/... ./internal/...
       strip: false
 
   image:

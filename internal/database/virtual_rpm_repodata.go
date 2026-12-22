@@ -17,15 +17,15 @@ var errEmptyRepodataFingerprint = errors.New("virtual rpm repodata: empty finger
 const rpmVirtual = `(v.package_type = '` + string(models.PackageRPM) + `')`
 
 // VirtualRPMRepodata returns the merged repodata built for an rpm virtual, or
-// nil when none has been built yet. Fingerprint is empty once invalidated.
+// nil when none has been built yet. Fingerprint survives invalidation.
 func (db *DB) VirtualRPMRepodata(ctx context.Context, virtualName string) (*provider.RPMRepodataIndex, error) {
 	var idx provider.RPMRepodataIndex
 	err := db.Pool.QueryRow(ctx, `
-		SELECT COALESCE(fingerprint, ''), repomd_hash, primary_hash, filelists_hash, other_hash,
+		SELECT COALESCE(fingerprint, ''), invalidated, repomd_hash, primary_hash, filelists_hash, other_hash,
 		       COALESCE(prev_primary_hash, ''), COALESCE(prev_filelists_hash, ''), COALESCE(prev_other_hash, '')
 		  FROM virtual_rpm_repodata
 		 WHERE virtual_name = $1 AND repomd_hash IS NOT NULL
-	`, virtualName).Scan(&idx.Fingerprint, &idx.Repomd, &idx.Primary, &idx.Filelists, &idx.Other,
+	`, virtualName).Scan(&idx.Fingerprint, &idx.Invalidated, &idx.Repomd, &idx.Primary, &idx.Filelists, &idx.Other,
 		&idx.PrevPrimary, &idx.PrevFilelists, &idx.PrevOther)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
@@ -37,30 +37,41 @@ func (db *DB) VirtualRPMRepodata(ctx context.Context, virtualName string) (*prov
 }
 
 // ClaimVirtualRPMRepodataBuild claims the per-virtual build lease. It succeeds
-// only for an rpm virtual whose stored fingerprint differs from fingerprint (a
-// NULL one never matches), whose lease is free or expired and whose failure
-// backoff has passed. The virtual's row is locked FOR SHARE so a claim racing
+// only for an rpm virtual whose stored set is still the one published names
+// ("" for none), whose stored fingerprint differs from fingerprint or was
+// invalidated, whose lease is free or expired and whose failure backoff has
+// passed. Backoff only gates a retry of the fingerprint that failed;
+// a changed one claims at once with its failure count reset. The virtual's row is locked FOR SHARE so a claim racing
 // UpdateVirtual waits and re-reads package_type instead of re-inserting the row
-// UpdateVirtual just dropped.
-func (db *DB) ClaimVirtualRPMRepodataBuild(ctx context.Context, virtualName, fingerprint, owner string, lease time.Duration) (bool, error) {
-	return claimVirtualRPMRepodataBuild(ctx, db.Pool, virtualName, fingerprint, owner, lease)
+// UpdateVirtual just dropped. An empty fingerprint is an error: its set could
+// never be published.
+func (db *DB) ClaimVirtualRPMRepodataBuild(ctx context.Context, virtualName, fingerprint, published, owner string, lease time.Duration) (bool, error) {
+	return claimVirtualRPMRepodataBuild(ctx, db.Pool, virtualName, fingerprint, published, owner, lease)
 }
 
-func claimVirtualRPMRepodataBuild(ctx context.Context, q querier, virtualName, fingerprint, owner string, lease time.Duration) (bool, error) {
+func claimVirtualRPMRepodataBuild(ctx context.Context, q querier, virtualName, fingerprint, published, owner string, lease time.Duration) (bool, error) {
+	if fingerprint == "" {
+		return false, errEmptyRepodataFingerprint
+	}
 	row := q.QueryRow(ctx, `
-		INSERT INTO virtual_rpm_repodata AS g (virtual_name, build_lease_owner, build_lease_expires)
-		SELECT v.name, $3, now() + make_interval(secs => $4)
+		INSERT INTO virtual_rpm_repodata AS g (virtual_name, build_lease_owner, build_lease_expires, build_fingerprint)
+		SELECT v.name, $3, now() + make_interval(secs => $4), $2
 		  FROM virtuals v
 		 WHERE v.name = $1 AND `+rpmVirtual+`
+		   AND ($5 = '' OR EXISTS (SELECT 1 FROM virtual_rpm_repodata WHERE virtual_name = $1))
 		   FOR SHARE OF v
 		ON CONFLICT (virtual_name) DO UPDATE
 			SET build_lease_owner   = $3,
-			    build_lease_expires = now() + make_interval(secs => $4)
+			    build_lease_expires = now() + make_interval(secs => $4),
+			    build_fingerprint   = $2,
+			    build_failures      = CASE WHEN g.build_fingerprint IS DISTINCT FROM $2 THEN 0 ELSE g.build_failures END,
+			    build_retry_at      = CASE WHEN g.build_fingerprint IS DISTINCT FROM $2 THEN NULL ELSE g.build_retry_at END
 			WHERE (g.build_lease_expires IS NULL OR g.build_lease_expires < now())
-			  AND (g.build_retry_at IS NULL OR g.build_retry_at <= now())
-			  AND g.fingerprint IS DISTINCT FROM $2
+			  AND (g.build_retry_at IS NULL OR g.build_retry_at <= now() OR g.build_fingerprint IS DISTINCT FROM $2)
+			  AND (g.invalidated OR g.fingerprint IS DISTINCT FROM $2)
+			  AND COALESCE(g.fingerprint, '') = $5
 		RETURNING 1
-	`, virtualName, fingerprint, owner, lease.Seconds())
+	`, virtualName, fingerprint, owner, lease.Seconds(), published)
 	var one int
 	if err := row.Scan(&one); err != nil {
 		if errors.Is(err, pgx.ErrNoRows) {
@@ -82,7 +93,7 @@ func (db *DB) PublishVirtualRPMRepodata(ctx context.Context, virtualName, owner 
 	}
 	tag, err := db.Pool.Exec(ctx, `
 		UPDATE virtual_rpm_repodata
-		   SET fingerprint = $3,
+		   SET fingerprint = $3, invalidated = false,
 		       prev_primary_hash   = CASE WHEN primary_hash   IS DISTINCT FROM $5 THEN primary_hash   ELSE prev_primary_hash   END,
 		       prev_filelists_hash = CASE WHEN filelists_hash IS DISTINCT FROM $6 THEN filelists_hash ELSE prev_filelists_hash END,
 		       prev_other_hash     = CASE WHEN other_hash     IS DISTINCT FROM $7 THEN other_hash     ELSE prev_other_hash     END,
@@ -124,10 +135,11 @@ func (db *DB) AbandonVirtualRPMRepodataBuild(ctx context.Context, virtualName, o
 
 // InvalidateVirtualRPMRepodata forces the next claim to rebuild while the
 // current set keeps serving, but only while hash is one of the current set's
-// files. It reports whether the set was invalidated.
+// files. Its fingerprint is kept, so the rebuild still knows which members fed
+// it. It reports whether the set was invalidated.
 func (db *DB) InvalidateVirtualRPMRepodata(ctx context.Context, virtualName, hash string) (bool, error) {
 	tag, err := db.Pool.Exec(ctx, `
-		UPDATE virtual_rpm_repodata SET fingerprint = NULL
+		UPDATE virtual_rpm_repodata SET invalidated = true
 		 WHERE virtual_name = $1 AND $2 IN (repomd_hash, primary_hash, filelists_hash, other_hash)
 	`, virtualName, hash)
 	if err != nil {

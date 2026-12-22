@@ -12,6 +12,7 @@ import (
 	"net/http"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	"github.com/IUCLabs/artifactapi/internal/provider"
@@ -91,7 +92,7 @@ type RepodataBlobs interface {
 	Open(ctx context.Context, hash string) (io.ReadCloser, int64, error)
 }
 
-// ErrRepodataBlobMissing means a shared blob is not in storage.
+// ErrRepodataBlobMissing is wrapped by Open when a blob is gone from the store.
 var ErrRepodataBlobMissing = errors.New("repodata blob missing")
 
 type blobRecorder interface {
@@ -147,6 +148,40 @@ type RepodataCache struct {
 // NewRepodataCache serves and builds sets in blobs, leasing builds as owner.
 func NewRepodataCache(blobs RepodataBlobs, owner string) *RepodataCache {
 	return &RepodataCache{blobs: blobs, owner: owner}
+}
+
+var onPublish atomic.Pointer[func(repo string)]
+
+// OnPublish registers f to learn of each local or github_rpm repo whose shared
+// repodata this process published, replacing any earlier f. Its unregister
+// clears f only while f is still the one registered.
+func OnPublish(f func(repo string)) (unregister func()) {
+	p := &f
+	onPublish.Store(p)
+	return func() { onPublish.CompareAndSwap(p, nil) }
+}
+
+func notifyPublished(repo string) {
+	if f := onPublish.Load(); f != nil {
+		(*f)(repo)
+	}
+}
+
+// WakeRepodata asks this process's builder of remote's shared repodata to
+// rebuild it soon. It does nothing when no builder runs here.
+func WakeRepodata(remote models.Remote) {
+	switch {
+	case remote.RepoType == models.RepoTypeLocal && remote.PackageType == models.PackageRPM:
+		if p, err := provider.Get(models.PackageRPM); err == nil {
+			if rp, ok := p.(*Provider); ok {
+				rp.local.Load().Wake(remote.Name)
+			}
+		}
+	case remote.PackageType == models.PackageGitHubRPM && remote.CacheRepodata:
+		if s := gitHubProvider.syncer; s != nil {
+			s.enqueue(remote, false)
+		}
+	}
 }
 
 // LeaseOwner is a per-replica build lease identity for NewRepodataCache.
@@ -298,23 +333,23 @@ func (c *RepodataCache) Unpublished(ctx context.Context, idx RepodataSets, name 
 // logged and the name retried on its next turn, with no lease taken to back
 // off. The DB lease makes this one task per name across replicas; a replica
 // that loses the claim, or whose name is still backing off a failed build,
-// does nothing.
-func (c *RepodataCache) Refresh(ctx context.Context, idx RepodataSets, name string, fingerprint RepodataFingerprintFunc, build RepodataBuildFunc) {
+// does nothing. It reports whether it published a new set.
+func (c *RepodataCache) Refresh(ctx context.Context, idx RepodataSets, name string, fingerprint RepodataFingerprintFunc, build RepodataBuildFunc) bool {
 	var fp string
 	if fingerprint != nil {
 		var err error
 		if fp, err = fingerprint(ctx, name); err != nil {
 			slog.Error("rpm repodata: fingerprint", "repo", name, "error", err)
-			return
+			return false
 		}
 	}
 	claimed, err := idx.ClaimRPMRepodataBuild(ctx, name, fp, c.owner, repodataBuildLease)
 	if err != nil {
 		slog.Error("rpm repodata: claim build", "repo", name, "error", err)
-		return
+		return false
 	}
 	if !claimed {
-		return
+		return false
 	}
 
 	start := time.Now()
@@ -333,19 +368,20 @@ func (c *RepodataCache) Refresh(ctx context.Context, idx RepodataSets, name stri
 			if err := idx.AbandonRPMRepodataBuild(relCtx, name, c.owner); err != nil {
 				slog.Warn("rpm repodata: free lease", "repo", name, "error", err)
 			}
-			return
+			return false
 		}
 		slog.Error("rpm repodata: build", "repo", name, "error", err)
 		if err := idx.ReleaseRPMRepodataBuild(relCtx, name, c.owner, repodataRetryBase, repodataRetryMax); err != nil {
 			slog.Warn("rpm repodata: release lease", "repo", name, "error", err)
 		}
-		return
+		return false
 	}
 	if !published {
 		slog.Warn("rpm repodata: lease lost before publish", "repo", name)
-		return
+		return false
 	}
 	slog.Info("rpm repodata: built", "repo", name, "duration_ms", time.Since(start).Milliseconds())
+	return true
 }
 
 func (c *RepodataCache) build(ctx context.Context, idx RepodataSets, name, fingerprint string, build RepodataBuildFunc) (bool, error) {

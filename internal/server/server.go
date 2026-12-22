@@ -51,6 +51,7 @@ type Server struct {
 	syncer       *rpm.Syncer
 	rpmLocal     *rpm.LocalRepodata
 	helmIndex    *virtual.HelmIndex
+	rpmVirtual   *virtual.RPMRepodata
 	debSyncer    *deb.Syncer
 	alpineSyncer *alpine.Syncer
 	vaultHealth  *keycrypt.Health
@@ -119,6 +120,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 	})
 	localRepodata := rpm.NewLocalRepodata(db, repodataBlobs)
 	helmIndex := virtEngine.EnableHelmIndex(db, repodataBlobs, rpm.LeaseOwner())
+	virtualRepodata := virtual.NewRPMRepodata(virtEngine, db, repodataBlobs)
 	debSyncer := deb.NewSyncer(db, deb.SyncConfig{
 		RatePerSec:   cfg.GitHubSyncRatePerSec,
 		Burst:        cfg.GitHubSyncBurst,
@@ -167,6 +169,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		syncer:       syncer,
 		rpmLocal:     localRepodata,
 		helmIndex:    helmIndex,
+		rpmVirtual:   virtualRepodata,
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
 		storage:      db.NewStorageLeader(),
@@ -413,6 +416,7 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	go func() {
 		defer wg.Done()
 		s.helmIndex.Run(ctx)
+		s.rpmVirtual.Run(ctx)
 	}()
 	go s.debSyncer.Run(ctx)
 	go s.alpineSyncer.Run(ctx)

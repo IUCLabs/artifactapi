@@ -40,7 +40,7 @@ Each type's paths, Terraform examples and local/virtual behaviour are in `docs/<
 - `nuget`: [remote](docs/nuget/remote.md)
 - `puppet`: [remote](docs/puppet/remote.md), [local](docs/puppet/local.md), [virtual](docs/puppet/virtual.md)
 - `pypi`: [remote](docs/pypi/remote.md)
-- `rpm`: [remote](docs/rpm/remote.md), [remote-github](docs/rpm/remote-github.md), [local](docs/rpm/local.md)
+- `rpm`: [remote](docs/rpm/remote.md), [remote-github](docs/rpm/remote-github.md), [local](docs/rpm/local.md), [virtual](docs/rpm/virtual.md)
 - `terraform`: [remote](docs/terraform/remote.md), [local](docs/terraform/local.md)
 - `vcs`: [remote](docs/vcs/remote.md)
 
@@ -427,7 +427,7 @@ additive and idempotent for the same reason; a test enforces it.
 
 ```bash
 make build       # Build binary
-make test        # Unit tests
+make test        # Unit tests (CI adds -tags=requirecontainers: fail, not skip, when Docker is absent)
 make e2e         # E2E tests (needs Docker; E2E_IMAGE_REGISTRY overrides the docker.io prefix for Docker Hub images)
 make lint        # golangci-lint + go vet
 make fmt         # gofmt + goimports

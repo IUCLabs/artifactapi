@@ -21,9 +21,16 @@ func seedVirtual(t *testing.T, name string, pt models.PackageType) *models.Virtu
 	return v
 }
 
+// mustClaimVirtual claims as a refresh does, against the set it just read.
 func mustClaimVirtual(t *testing.T, name, fp, owner string, lease time.Duration, want bool) {
 	t.Helper()
-	got, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, fp, owner, lease)
+	var published string
+	if cur, err := testDB.VirtualRPMRepodata(ctx(), name); err != nil {
+		t.Fatal(err)
+	} else if cur != nil {
+		published = cur.Fingerprint
+	}
+	got, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, fp, published, owner, lease)
 	if err != nil {
 		t.Fatalf("claim by %s: %v", owner, err)
 	}
@@ -149,11 +156,75 @@ func TestVirtualRPMRepodataBuildLease(t *testing.T) {
 		t.Fatalf("invalidate by a current hash: ok=%v err=%v", ok, err)
 	}
 	invalidated := want
-	invalidated.Fingerprint = ""
+	invalidated.Invalidated = true
 	mustVirtualSet(t, name, &invalidated)
 	mustClaimVirtual(t, name, "fp2", "g", lease, true)
 	mustPublishVirtual(t, name, "g", set2)
 	mustVirtualSet(t, name, &want)
+}
+
+// TestVirtualRPMRepodataClaimRequiresPublishedRead checks a claim judged
+// against a set that has since been replaced, or against no set, never wins.
+func TestVirtualRPMRepodataClaimRequiresPublishedRead(t *testing.T) {
+	requireDB(t)
+	name := "vrd-cas-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageRPM)
+	claim := func(fp, published string) bool {
+		t.Helper()
+		ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, fp, published, "a", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			if err := testDB.AbandonVirtualRPMRepodataBuild(ctx(), name, "a"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return ok
+	}
+	if claim("fp1", "fp0") {
+		t.Fatal("claimed an unbuilt virtual judged against a published set")
+	}
+	mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
+	mustPublishVirtual(t, name, "a", virtualSet(t, name+"-1", "fp1"))
+	mustClaimVirtual(t, name, "fp2", "a", time.Minute, true)
+	mustPublishVirtual(t, name, "a", virtualSet(t, name+"-2", "fp2"))
+	if claim("fp3", "fp1") {
+		t.Fatal("claimed over a set published after the one it judged")
+	}
+	if claim("fp3", "") {
+		t.Fatal("claimed a published virtual judged as unbuilt")
+	}
+	if !claim("fp3", "fp2") {
+		t.Fatal("claim against the current set failed")
+	}
+}
+
+// TestVirtualRPMRepodataBackoffOnlyGatesFailedFingerprint checks a failed
+// build delays a retry of its own fingerprint, while a changed one claims at
+// once and starts its failure count afresh.
+func TestVirtualRPMRepodataBackoffOnlyGatesFailedFingerprint(t *testing.T) {
+	requireDB(t)
+	name := "vrd-backoff-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageRPM)
+	for range 2 {
+		if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtual_rpm_repodata SET build_retry_at = NULL WHERE virtual_name = $1`, name); err != nil {
+			t.Fatal(err)
+		}
+		mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
+		if err := testDB.ReleaseVirtualRPMRepodataBuild(ctx(), name, "a", time.Minute, time.Hour); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if n, _ := virtualBackoff(t, name); n != 2 {
+		t.Fatalf("failures=%d, want 2", n)
+	}
+	mustClaimVirtual(t, name, "fp1", "b", time.Minute, false)
+	mustClaimVirtual(t, name, "fp2", "b", time.Minute, true)
+	if n, wait := virtualBackoff(t, name); n != 0 || wait != 0 {
+		t.Fatalf("a changed fingerprint kept failures=%d retry in %v", n, wait)
+	}
+	mustPublishVirtual(t, name, "b", virtualSet(t, name+"-2", "fp2"))
 }
 
 func TestVirtualRPMRepodataClaimRequiresRPMVirtual(t *testing.T) {
@@ -234,62 +305,64 @@ func TestVirtualRPMRepodataPublishRejectsEmptyFingerprint(t *testing.T) {
 	mustPublishVirtual(t, name, "a", virtualSet(t, name+"-1", "fp1"))
 }
 
-// TestVirtualRPMRepodataClaimRacesTypeChange leaves rpm, or deletes the
-// virtual, in an open transaction shaped like UpdateVirtual or DeleteVirtual
-// while a claim runs concurrently: the claim must wait for the virtual's row
-// and then see it gone from rpm, leaving no row naming blobs gc reaps.
+// TestVirtualRPMRepodataClaimRacesTypeChange runs UpdateVirtual leaving rpm, or
+// DeleteVirtual, held mid-transaction after it has locked the virtual's row,
+// while a claim runs: the claim must wait for that row and then see the
+// virtual gone from rpm, leaving no row naming blobs gc reaps.
 func TestVirtualRPMRepodataClaimRacesTypeChange(t *testing.T) {
 	requireDB(t)
-	typeChange := []string{
-		`UPDATE virtuals SET package_type = 'helm' WHERE name = $1`,
-		`DELETE FROM virtual_rpm_repodata WHERE virtual_name = $1`,
+	leaveRPM := func(v *models.Virtual) error {
+		v.PackageType = models.PackageHelm
+		return testDB.UpdateVirtual(ctx(), v)
 	}
+	deleteVirtual := func(v *models.Virtual) error { return testDB.DeleteVirtual(ctx(), v.Name) }
 	for _, tc := range []struct {
 		name      string
 		published bool
-		stmts     []string
+		change    func(*models.Virtual) error
 	}{
-		{"unbuilt", false, typeChange},
-		{"published", true, typeChange},
-		{"deleted", true, []string{`DELETE FROM virtuals WHERE name = $1`}},
+		{"unbuilt", false, leaveRPM},
+		{"published", true, leaveRPM},
+		{"deleted", true, deleteVirtual},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			name := "vrd-race-" + tc.name + "-" + time.Now().Format("150405.000000")
-			seedVirtual(t, name, models.PackageRPM)
+			v := seedVirtual(t, name, models.PackageRPM)
 			if tc.published {
 				mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
 				mustPublishVirtual(t, name, "a", virtualSet(t, name+"-1", "fp1"))
 			}
 
-			tx, err := testDB.Pool.Begin(ctx())
+			// Holding the table stops the change at its repodata delete, after it locked the virtual's row.
+			blocker, err := testDB.Pool.Begin(ctx())
 			if err != nil {
 				t.Fatal(err)
 			}
-			defer func() { _ = tx.Rollback(ctx()) }()
-			for _, q := range tc.stmts {
-				if _, err := tx.Exec(ctx(), q, name); err != nil {
-					t.Fatal(err)
-				}
+			defer func() { _ = blocker.Rollback(ctx()) }()
+			if _, err := blocker.Exec(ctx(), `LOCK TABLE virtual_rpm_repodata IN SHARE ROW EXCLUSIVE MODE`); err != nil {
+				t.Fatal(err)
 			}
 
+			changed := make(chan error, 1)
+			go func() { changed <- tc.change(v) }()
+			waitLockWaiters(t, 1)
 			type result struct {
 				ok  bool
 				err error
 			}
-			done := make(chan result, 1)
+			claimed := make(chan result, 1)
 			go func() {
-				ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, "fp2", "b", time.Minute)
-				done <- result{ok, err}
+				ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, "fp2", "", "b", time.Minute)
+				claimed <- result{ok, err}
 			}()
-			select {
-			case r := <-done:
-				t.Fatalf("claim returned %v, %v before the type change committed, want it to wait", r.ok, r.err)
-			case <-time.After(500 * time.Millisecond):
-			}
-			if err := tx.Commit(ctx()); err != nil {
+			waitLockWaiters(t, 2)
+			if err := blocker.Rollback(ctx()); err != nil {
 				t.Fatal(err)
 			}
-			got := <-done
+			if err := <-changed; err != nil {
+				t.Fatal(err)
+			}
+			got := <-claimed
 			if got.err != nil || got.ok {
 				t.Fatalf("claim = %v, err %v; want false once the virtual left rpm", got.ok, got.err)
 			}
@@ -298,6 +371,61 @@ func TestVirtualRPMRepodataClaimRacesTypeChange(t *testing.T) {
 				t.Fatalf("rows after the race = %d, err %v; want none", rows, err)
 			}
 		})
+	}
+}
+
+// waitLockWaiters waits until n sessions are queued on virtual_rpm_repodata.
+func waitLockWaiters(t *testing.T, n int) {
+	t.Helper()
+	for deadline := time.Now().Add(10 * time.Second); ; time.Sleep(10 * time.Millisecond) {
+		var waiting int
+		if err := testDB.Pool.QueryRow(ctx(), `
+			SELECT count(*) FROM pg_locks WHERE relation = 'virtual_rpm_repodata'::regclass AND NOT granted`).Scan(&waiting); err != nil {
+			t.Fatal(err)
+		}
+		if waiting >= n {
+			return
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("%d sessions waiting on virtual_rpm_repodata, want %d", waiting, n)
+		}
+	}
+}
+
+func TestVirtualRPMRepodataClaimRejectsEmptyFingerprint(t *testing.T) {
+	requireDB(t)
+	name := "vrd-claimnofp-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageRPM)
+	if ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, "", "", "a", time.Minute); err == nil || ok {
+		t.Fatalf("claim with an empty fingerprint: ok=%v err=%v, want an error", ok, err)
+	}
+	mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
+}
+
+// TestVirtualRPMRepodataTypeChangeFromNonRPM checks a row left on a non-rpm
+// virtual is dropped when it changes type, even into rpm, so an old set is
+// never served again.
+func TestVirtualRPMRepodataTypeChangeFromNonRPM(t *testing.T) {
+	requireDB(t)
+	name := "vrd-fromhelm-" + time.Now().Format("150405.000000")
+	v := seedVirtual(t, name, models.PackageRPM)
+	mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
+	mustPublishVirtual(t, name, "a", virtualSet(t, name+"-1", "fp1"))
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtuals SET package_type = 'helm' WHERE name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
+	v.PackageType = models.PackageRPM
+	if err := testDB.UpdateVirtual(ctx(), v); err != nil {
+		t.Fatal(err)
+	}
+	mustVirtualSet(t, name, nil)
+	mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
+}
+
+func TestUpdateVirtualMissingIsNoop(t *testing.T) {
+	requireDB(t)
+	if err := testDB.UpdateVirtual(ctx(), &models.Virtual{Name: "vrd-missing", PackageType: models.PackageRPM}); err != nil {
+		t.Fatalf("update of a missing virtual: %v", err)
 	}
 }
 
@@ -373,12 +501,16 @@ func TestFindOrphanedBlobsKeepsVirtualRepodata(t *testing.T) {
 	}
 }
 
-// 0022 is re-runnable: drop the table inside a rolled-back transaction, apply
-// it twice, and the claim works against the recreated table.
+// 0022 and 0024 are re-runnable: drop the table inside a rolled-back
+// transaction, apply each twice, and the claim works against the recreated table.
 func TestVirtualRPMRepodataMigration(t *testing.T) {
 	requireDB(t)
 	c := context.Background()
 	body, err := migrations.FS.ReadFile("0022_virtual_rpm_repodata.sql")
+	if err != nil {
+		t.Fatal(err)
+	}
+	col, err := migrations.FS.ReadFile("0024_virtual_rpm_repodata_build_fingerprint.sql")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -390,7 +522,7 @@ func TestVirtualRPMRepodataMigration(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer func() { _ = tx.Rollback(c) }()
-	for _, stmt := range []string{`DROP TABLE virtual_rpm_repodata`, string(body), string(body)} {
+	for _, stmt := range []string{`DROP TABLE virtual_rpm_repodata`, string(body), string(body), string(col), string(col)} {
 		if _, err := tx.Exec(c, stmt); err != nil {
 			t.Fatalf("%s: %v", strings.SplitN(stmt, "\n", 2)[0], err)
 		}
@@ -404,7 +536,7 @@ func TestVirtualRPMRepodataMigration(t *testing.T) {
 	if !strings.Contains(fk, "REFERENCES virtuals(name) ON DELETE CASCADE") {
 		t.Fatalf("foreign key = %q", fk)
 	}
-	if ok, err := claimVirtualRPMRepodataBuild(c, tx, name, "fp", "a", time.Minute); err != nil || !ok {
+	if ok, err := claimVirtualRPMRepodataBuild(c, tx, name, "fp", "", "a", time.Minute); err != nil || !ok {
 		t.Fatalf("claim after 0022 = %v, err %v; want true", ok, err)
 	}
 }

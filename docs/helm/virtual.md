@@ -37,8 +37,8 @@ resource "artifactapi_virtual" "helm" {
   ends, so it is never left for the next check.
 - A build missing a member the current index was built from keeps the
   current index while it is under an hour old, retrying every minute without
-  counting a failure; past that, or with nothing built yet, the reachable
-  members are published. A member the current index does not include, one
+  counting a failure; past that, with nothing built yet, or once the current
+  index's stored copy proves unreadable, the reachable members are published. A member the current index does not include, one
   already missing or one just added while unreachable, never holds a build,
   so the rest of that edit publishes at once; a member whose remote was
   deleted is skipped.

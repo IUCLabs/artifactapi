@@ -355,7 +355,8 @@ func (h *HelmIndex) Refresh(ctx context.Context, virt models.Virtual) {
 }
 
 // refresh is Refresh; for an urgent job it reports whether the claim lost to
-// another replica's live build, which may predate the change that woke it.
+// another replica's build, live or just ended, which may predate the change
+// that woke it.
 func (h *HelmIndex) refresh(ctx context.Context, virt models.Virtual, urgent bool) (busy bool) {
 	fp, err := h.fingerprint(ctx, virt)
 	if err != nil {
@@ -372,7 +373,7 @@ func (h *HelmIndex) refresh(ctx context.Context, virt models.Virtual, urgent boo
 			return false
 		}
 		cur, err := h.store.VirtualHelmIndex(ctx, virt.Name)
-		return err == nil && cur != nil && cur.Building
+		return err == nil && cur != nil && (cur.Building || (cur.Fingerprint != fp && cur.AttemptFingerprint != fp))
 	}
 	start := time.Now()
 	bctx, cancel := context.WithTimeout(ctx, helmIndexBuildTimeout)
@@ -437,8 +438,8 @@ func (h *HelmIndex) build(ctx context.Context, virt models.Virtual, fp string) (
 		if err != nil {
 			return 0, err
 		}
-		// A recent index with a member this build lost beats publishing without it.
-		if cur.Published() && cur.Age < helmIndexPartialHold &&
+		// A recent, readable index with a member this build lost beats publishing without it.
+		if cur.Published() && cur.Fingerprint != "" && cur.Age < helmIndexPartialHold &&
 			slices.ContainsFunc(missing, func(m string) bool { return slices.Contains(cur.Included, m) }) {
 			slog.Warn("helm virtual index: members unreachable, keeping current index", "virtual", virt.Name, "missing", missing)
 			return helmBuildHeld, nil
@@ -525,8 +526,10 @@ func (h *HelmIndex) await(ctx context.Context, virt models.Virtual) (*database.V
 	}
 	h.Wake(name)
 	deadline := time.Now().Add(h.coldWait)
+	var checked string
 	for {
-		if cur != nil && cur.BuildFailures > 0 && cur.AttemptFingerprint != "" {
+		if cur != nil && cur.BuildFailures > 0 && cur.AttemptFingerprint != "" && cur.AttemptFingerprint != checked {
+			checked = cur.AttemptFingerprint
 			if fp, err := h.fingerprint(ctx, virt); err == nil && fp == cur.AttemptFingerprint {
 				return nil, fmt.Errorf("virtual %q: index build failing", name)
 			}

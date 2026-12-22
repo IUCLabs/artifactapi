@@ -35,6 +35,7 @@ type fakeHelmStore struct {
 	holds    int
 	listErr  error
 	stateErr error
+	lostHook func(*fakeHelmRow)
 }
 
 type fakeHelmRow struct {
@@ -104,6 +105,9 @@ func (s *fakeHelmStore) ClaimVirtualHelmIndexBuild(_ context.Context, name, fp, 
 		r = &fakeHelmRow{}
 		s.row[name] = r
 	} else if r.owner != "" || (time.Now().Before(r.retryAt) && (fp == r.fp || fp == r.attemptFP)) || (r.fp == fp && r.hash != "" && time.Since(r.builtAt) < maxAge) {
+		if s.lostHook != nil {
+			s.lostHook(r)
+		}
 		return false, nil
 	}
 	r.owner = owner
@@ -917,4 +921,59 @@ func TestHelmIndexAddedUnreachableMemberPublishesDB(t *testing.T) {
 	if err != nil || bytes.Contains(body, []byte("nginx")) {
 		t.Fatalf("removed member still served: err=%v", err)
 	}
+}
+
+// An index invalidated because its blob is unreadable is not held over a
+// missing member: the next build publishes without it.
+func TestHelmIndexInvalidatedIndexNotHeld(t *testing.T) {
+	f := newHelmFixture()
+	ctx := context.Background()
+	f.h.Refresh(ctx, f.virt)
+	first := f.store.row["hv"].hash
+	f.blobs.fail.Store(true)
+	if _, err := f.h.Serve(ctx, f.virt, "https://aa.example"); !errors.Is(err, ErrIndexPending) {
+		t.Fatalf("unreadable index with nothing cached: err = %v, want ErrIndexPending", err)
+	}
+	f.blobs.fail.Store(false)
+	only := helmTestMembers()[1:]
+	f.members.Store(&only)
+	f.h.Refresh(ctx, f.virt)
+	r := f.store.row["hv"]
+	if f.store.holds != 0 || r.hash == first || strings.Join(r.included, ",") != "loc" {
+		t.Fatalf("invalidated index held: holds=%d changed=%v included=%v", f.store.holds, r.hash != first, r.included)
+	}
+	if _, err := f.h.Serve(ctx, f.virt, "https://aa.example"); err != nil {
+		t.Fatalf("rebuilt index not served: %v", err)
+	}
+}
+
+// A woken refresh whose claim loses to a build that then publishes the old
+// state before the refresh reads the row still retries.
+func TestHelmIndexWakeRetriesAfterOldBuildPublishes(t *testing.T) {
+	f := newHelmFixture()
+	f.h.every, f.h.busyRetry = time.Hour, 10*time.Millisecond
+	f.h.Refresh(context.Background(), f.virt)
+	f.store.mu.Lock()
+	old := f.store.row["hv"].fp
+	f.store.row["hv"].owner = "other"
+	f.store.localFP["loc"] = "v2"
+	f.store.mu.Unlock()
+	runHelmIndex(t, f.h)
+	waitFor(t, "startup sweep", func() bool {
+		f.store.mu.Lock()
+		defer f.store.mu.Unlock()
+		return f.store.attempts >= 2
+	})
+	f.store.mu.Lock()
+	f.store.lostHook = func(r *fakeHelmRow) {
+		r.owner, r.builtAt = "", time.Now()
+		f.store.lostHook = nil
+	}
+	f.store.mu.Unlock()
+	f.h.Wake("hv")
+	waitFor(t, "woken build after the old build published", func() bool {
+		f.store.mu.Lock()
+		defer f.store.mu.Unlock()
+		return f.store.row["hv"].fp != old
+	})
 }

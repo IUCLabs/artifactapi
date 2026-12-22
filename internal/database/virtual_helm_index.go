@@ -16,14 +16,19 @@ var errEmptyHelmIndexFingerprint = errors.New("virtual helm index: empty fingerp
 const helmVirtual = `(v.package_type = '` + string(models.PackageHelm) + `')`
 
 // VirtualHelmIndex is a helm virtual's shared index record. Hash is empty
-// until the first build publishes; Missing names the members it was built
-// without; BuildFailures counts failed builds since the last publish.
+// until the first build publishes; Included names the members it was built
+// from and Age is how long ago, by the database clock. BuildFailures counts
+// failed builds of AttemptFingerprint since the last publish; Building is
+// true while any replica holds a live lease.
 type VirtualHelmIndex struct {
-	Hash          string
-	Fingerprint   string
-	Missing       []string
-	BuiltAt       time.Time
-	BuildFailures int
+	Hash               string
+	Fingerprint        string
+	Included           []string
+	BuiltAt            time.Time
+	Age                time.Duration
+	BuildFailures      int
+	AttemptFingerprint string
+	Building           bool
 }
 
 // Published reports whether an index has been built to serve.
@@ -34,11 +39,14 @@ func (i *VirtualHelmIndex) Published() bool { return i != nil && i.Hash != "" }
 func (db *DB) VirtualHelmIndex(ctx context.Context, virtualName string) (*VirtualHelmIndex, error) {
 	var idx VirtualHelmIndex
 	var builtAt *time.Time
+	var ageSecs float64
 	err := db.Pool.QueryRow(ctx, `
-		SELECT COALESCE(index_hash, ''), COALESCE(fingerprint, ''), missing_members, built_at, build_failures
+		SELECT COALESCE(index_hash, ''), COALESCE(fingerprint, ''), included_members, built_at,
+		       COALESCE(EXTRACT(EPOCH FROM now() - built_at), 0)::float8, build_failures,
+		       COALESCE(attempt_fingerprint, ''), COALESCE(build_lease_expires > now(), false)
 		  FROM virtual_helm_index
 		 WHERE virtual_name = $1
-	`, virtualName).Scan(&idx.Hash, &idx.Fingerprint, &idx.Missing, &builtAt, &idx.BuildFailures)
+	`, virtualName).Scan(&idx.Hash, &idx.Fingerprint, &idx.Included, &builtAt, &ageSecs, &idx.BuildFailures, &idx.AttemptFingerprint, &idx.Building)
 	if errors.Is(err, pgx.ErrNoRows) {
 		return nil, nil
 	}
@@ -48,6 +56,7 @@ func (db *DB) VirtualHelmIndex(ctx context.Context, virtualName string) (*Virtua
 	if builtAt != nil {
 		idx.BuiltAt = *builtAt
 	}
+	idx.Age = time.Duration(ageSecs * float64(time.Second))
 	return &idx, nil
 }
 
@@ -86,10 +95,10 @@ func (db *DB) ClaimVirtualHelmIndexBuild(ctx context.Context, virtualName, finge
 }
 
 // PublishVirtualHelmIndex records hash as the index built from fingerprint
-// without the missing members, keeps the index it replaces as the previous
+// and the included members, keeps the index it replaces as the previous
 // one, clears any backoff and frees the lease. It returns false when owner no
 // longer holds the lease or the virtual is no longer helm.
-func (db *DB) PublishVirtualHelmIndex(ctx context.Context, virtualName, owner, fingerprint, hash string, missing []string) (bool, error) {
+func (db *DB) PublishVirtualHelmIndex(ctx context.Context, virtualName, owner, fingerprint, hash string, included []string) (bool, error) {
 	if fingerprint == "" {
 		return false, errEmptyHelmIndexFingerprint
 	}
@@ -97,12 +106,12 @@ func (db *DB) PublishVirtualHelmIndex(ctx context.Context, virtualName, owner, f
 		UPDATE virtual_helm_index
 		   SET fingerprint = $3,
 		       prev_index_hash = CASE WHEN index_hash IS DISTINCT FROM $4 THEN index_hash ELSE prev_index_hash END,
-		       index_hash = $4, missing_members = $5,
+		       index_hash = $4, included_members = $5,
 		       built_at = now(), build_lease_owner = '', build_lease_expires = NULL,
 		       build_failures = 0, build_retry_at = NULL, attempt_fingerprint = NULL
 		 WHERE virtual_name = $1 AND build_lease_owner = $2
 		   AND EXISTS (SELECT 1 FROM virtuals v WHERE v.name = $1 AND `+helmVirtual+`)
-	`, virtualName, owner, fingerprint, hash, append([]string{}, missing...))
+	`, virtualName, owner, fingerprint, hash, append([]string{}, included...))
 	if err != nil {
 		return false, err
 	}
@@ -111,13 +120,16 @@ func (db *DB) PublishVirtualHelmIndex(ctx context.Context, virtualName, owner, f
 
 // ReleaseVirtualHelmIndexBuild frees a lease whose build of fingerprint
 // failed, keeping the published index, and gates the next claim of that
-// fingerprint with exponential backoff capped at maxBackoff.
+// fingerprint with exponential backoff capped at maxBackoff. A fingerprint
+// other than the last attempt's starts counting afresh.
 func (db *DB) ReleaseVirtualHelmIndexBuild(ctx context.Context, virtualName, owner, fingerprint string, backoff, maxBackoff time.Duration) error {
 	_, err := db.Pool.Exec(ctx, `
 		UPDATE virtual_helm_index
 		   SET build_lease_owner = '', build_lease_expires = NULL,
-		       build_failures = build_failures + 1, attempt_fingerprint = $3,
-		       build_retry_at = now() + make_interval(secs => LEAST($4 * power(2, LEAST(build_failures, 20)), $5))
+		       build_failures = CASE WHEN attempt_fingerprint IS DISTINCT FROM $3 THEN 1 ELSE build_failures + 1 END,
+		       attempt_fingerprint = $3,
+		       build_retry_at = now() + make_interval(secs => LEAST($4 * power(2,
+		           CASE WHEN attempt_fingerprint IS DISTINCT FROM $3 THEN 0 ELSE LEAST(build_failures, 20) END), $5))
 		 WHERE virtual_name = $1 AND build_lease_owner = $2
 	`, virtualName, owner, fingerprint, backoff.Seconds(), maxBackoff.Seconds())
 	return err
@@ -125,11 +137,14 @@ func (db *DB) ReleaseVirtualHelmIndexBuild(ctx context.Context, virtualName, own
 
 // HoldVirtualHelmIndexBuild frees a lease whose build of fingerprint was not
 // published so the current index keeps serving, and gates the next claim of
-// that fingerprint for retry without counting a failure.
+// that fingerprint for retry without counting a failure; failures counted
+// against another fingerprint are dropped.
 func (db *DB) HoldVirtualHelmIndexBuild(ctx context.Context, virtualName, owner, fingerprint string, retry time.Duration) error {
 	_, err := db.Pool.Exec(ctx, `
 		UPDATE virtual_helm_index
-		   SET build_lease_owner = '', build_lease_expires = NULL, attempt_fingerprint = $3,
+		   SET build_lease_owner = '', build_lease_expires = NULL,
+		       build_failures = CASE WHEN attempt_fingerprint IS DISTINCT FROM $3 THEN 0 ELSE build_failures END,
+		       attempt_fingerprint = $3,
 		       build_retry_at = now() + make_interval(secs => $4)
 		 WHERE virtual_name = $1 AND build_lease_owner = $2
 	`, virtualName, owner, fingerprint, retry.Seconds())

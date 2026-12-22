@@ -19,7 +19,8 @@ resource "artifactapi_virtual" "helm" {
   replica keeps the index in memory until it changes.
 - Requests never merge. A virtual with no index yet waits up to 20 seconds for
   the first build, then answers `503` with `Retry-After`; one whose first
-  build failed (no member reachable) answers `502` at once.
+  build failed (no member reachable) answers `502` at once, until its
+  members or a local member's charts change.
 - Uploading or deleting a chart in a local member, and creating or updating a
   virtual, rebuilds the affected virtuals' indexes at once. Each replica also
   checks every helm virtual at startup and every 30 seconds, and claims the
@@ -31,9 +32,13 @@ resource "artifactapi_virtual" "helm" {
   builder's lease expires after 5 minutes, and a failed build keeps the
   current index and backs off from 30 seconds up to 10 minutes. The backoff
   only delays retrying the same state: a member or chart change builds at
-  once.
-- A build missing a member the current index has keeps the current index
-  while it is under an hour old, retrying every minute without counting a
-  failure; past that, or with nothing built yet, the reachable members are
-  published. A member already missing from the current index never holds a
-  build, and a member whose remote was deleted is skipped.
+  once, and its first failure starts the backoff afresh. A change made while
+  another replica is building is retried every 5 seconds until that build
+  ends, so it is never left for the next check.
+- A build missing a member the current index was built from keeps the
+  current index while it is under an hour old, retrying every minute without
+  counting a failure; past that, or with nothing built yet, the reachable
+  members are published. A member the current index does not include, one
+  already missing or one just added while unreachable, never holds a build,
+  so the rest of that edit publishes at once; a member whose remote was
+  deleted is skipped.

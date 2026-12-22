@@ -122,7 +122,7 @@ func (e *Engine) Fetch(ctx context.Context, virt models.Virtual, path string, pr
 	}
 
 	if virt.PackageType == models.PackageHelm && e.helmIndex != nil && isHelmIndexPath(path) {
-		body, err := e.helmIndex.Serve(ctx, virt.Name, proxyBaseURL)
+		body, err := e.helmIndex.Serve(ctx, virt, proxyBaseURL)
 		return body, "text/yaml", err
 	}
 

@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"io"
 	"log/slog"
+	"maps"
 	"path"
 	"slices"
 	"strings"
@@ -48,6 +49,8 @@ const (
 	helmIndexPartialHold     = time.Hour
 	helmIndexHoldRetry       = time.Minute
 	helmIndexBlobReadTimeout = time.Minute
+	// helmIndexBusyRetry re-checks a woken virtual another replica was building, so the wake is not lost.
+	helmIndexBusyRetry = 5 * time.Second
 	// Woken builds get their own workers so a cold request never queues behind the sweep.
 	helmIndexSweepWorkers = 3
 	helmIndexWakeWorkers  = 3
@@ -63,7 +66,7 @@ type HelmIndexStore interface {
 	HelmMetadataFingerprint(ctx context.Context, repo string) (string, error)
 	VirtualHelmIndex(ctx context.Context, name string) (*database.VirtualHelmIndex, error)
 	ClaimVirtualHelmIndexBuild(ctx context.Context, name, fingerprint, owner string, lease, maxAge time.Duration) (bool, error)
-	PublishVirtualHelmIndex(ctx context.Context, name, owner, fingerprint, hash string, missing []string) (bool, error)
+	PublishVirtualHelmIndex(ctx context.Context, name, owner, fingerprint, hash string, included []string) (bool, error)
 	ReleaseVirtualHelmIndexBuild(ctx context.Context, name, owner, fingerprint string, backoff, maxBackoff time.Duration) error
 	HoldVirtualHelmIndexBuild(ctx context.Context, name, owner, fingerprint string, retry time.Duration) error
 	AbandonVirtualHelmIndexBuild(ctx context.Context, name, owner string) error
@@ -84,7 +87,7 @@ type HelmIndex struct {
 	owner   string
 	members func(ctx context.Context, virt models.Virtual) ([]MemberIndex, error)
 
-	maxAge, every, coldWait, pollEvery time.Duration
+	maxAge, every, coldWait, pollEvery, busyRetry time.Duration
 
 	sf         singleflight.Group
 	mu         sync.Mutex
@@ -141,6 +144,7 @@ func newHelmIndex(store HelmIndexStore, blobs IndexBlobs, owner string, members 
 		every:      helmIndexSweepEvery,
 		coldWait:   helmIndexColdWait,
 		pollEvery:  helmIndexPollEvery,
+		busyRetry:  helmIndexBusyRetry,
 		served:     map[string]*servedHelmIndex{},
 		woken:      map[string]bool{},
 		wokenRepos: map[string]bool{},
@@ -206,6 +210,14 @@ func (h *HelmIndex) notify() {
 	}
 }
 
+func (h *HelmIndex) notifyAfter(ctx context.Context, d time.Duration) {
+	time.AfterFunc(d, func() {
+		if ctx.Err() == nil {
+			h.notify()
+		}
+	})
+}
+
 func (h *HelmIndex) drainWoken(ctx context.Context) {
 	h.mu.Lock()
 	woken, repos := h.woken, h.wokenRepos
@@ -217,6 +229,11 @@ func (h *HelmIndex) drainWoken(ctx context.Context) {
 	virts, err := h.store.ListVirtuals(ctx)
 	if err != nil {
 		slog.Error("helm virtual index: list virtuals", "error", err)
+		h.mu.Lock()
+		maps.Copy(h.woken, woken)
+		maps.Copy(h.wokenRepos, repos)
+		h.mu.Unlock()
+		h.notifyAfter(ctx, h.busyRetry)
 		return
 	}
 	for _, v := range virts {
@@ -258,7 +275,12 @@ func (h *HelmIndex) dispatchLocked(ctx context.Context) {
 		h.wg.Add(1)
 		go func() {
 			defer h.wg.Done()
-			h.Refresh(ctx, job.virt)
+			if h.refresh(ctx, job.virt, job.urgent) {
+				h.mu.Lock()
+				h.woken[name] = true
+				h.mu.Unlock()
+				h.notifyAfter(ctx, h.busyRetry)
+			}
 			h.mu.Lock()
 			defer h.mu.Unlock()
 			delete(h.running, name)
@@ -294,42 +316,63 @@ func (h *HelmIndex) sweep(ctx context.Context) {
 // fingerprint summarises what a build of virt would read short of remote
 // upstreams, which helmIndexMaxAge covers: member order, each remote's
 // upstream and each local's charts.
-func (h *HelmIndex) fingerprint(ctx context.Context, virt models.Virtual) string {
+func (h *HelmIndex) fingerprint(ctx context.Context, virt models.Virtual) (string, error) {
 	sum := sha256.New()
 	for _, name := range virt.Members {
-		_, _ = fmt.Fprintf(sum, "%s\x00%s\n", name, h.memberState(ctx, name))
+		state, err := h.memberState(ctx, name)
+		if err != nil {
+			return "", fmt.Errorf("member %q: %w", name, err)
+		}
+		_, _ = fmt.Fprintf(sum, "%s\x00%s\n", name, state)
 	}
-	return hex.EncodeToString(sum.Sum(nil))
+	return hex.EncodeToString(sum.Sum(nil)), nil
 }
 
-// memberState is a member's part of the fingerprint. A member that cannot be
-// read, like a deleted remote, is marked so its return is noticed.
-func (h *HelmIndex) memberState(ctx context.Context, name string) string {
+// memberState is a member's part of the fingerprint. A deleted remote is
+// marked so its return is noticed; any other error is returned.
+func (h *HelmIndex) memberState(ctx context.Context, name string) (string, error) {
 	remote, err := h.store.GetRemote(ctx, name)
+	if errors.Is(err, pgx.ErrNoRows) {
+		return "unavailable", nil
+	}
 	if err != nil {
-		return "unavailable"
+		return "", err
 	}
 	state := remote.BaseURL
 	if remote.RepoType == models.RepoTypeLocal {
 		if state, err = h.store.HelmMetadataFingerprint(ctx, name); err != nil {
-			return "unavailable"
+			return "", err
 		}
 	}
-	return fmt.Sprintf("%s\x00%s\x00%s", remote.RepoType, remote.PackageType, state)
+	return fmt.Sprintf("%s\x00%s\x00%s", remote.RepoType, remote.PackageType, state), nil
 }
 
 // Refresh rebuilds virt's index when its claim finds it stale or old. A
 // replica that loses the claim, or whose virtual is backing off a failed
 // build, does nothing.
 func (h *HelmIndex) Refresh(ctx context.Context, virt models.Virtual) {
-	fp := h.fingerprint(ctx, virt)
+	h.refresh(ctx, virt, false)
+}
+
+// refresh is Refresh; for an urgent job it reports whether the claim lost to
+// another replica's live build, which may predate the change that woke it.
+func (h *HelmIndex) refresh(ctx context.Context, virt models.Virtual, urgent bool) (busy bool) {
+	fp, err := h.fingerprint(ctx, virt)
+	if err != nil {
+		slog.Error("helm virtual index: fingerprint", "virtual", virt.Name, "error", err)
+		return false
+	}
 	claimed, err := h.store.ClaimVirtualHelmIndexBuild(ctx, virt.Name, fp, h.owner, helmIndexLease, h.maxAge)
 	if err != nil {
 		slog.Error("helm virtual index: claim build", "virtual", virt.Name, "error", err)
-		return
+		return false
 	}
 	if !claimed {
-		return
+		if !urgent {
+			return false
+		}
+		cur, err := h.store.VirtualHelmIndex(ctx, virt.Name)
+		return err == nil && cur != nil && cur.Building
 	}
 	start := time.Now()
 	bctx, cancel := context.WithTimeout(ctx, helmIndexBuildTimeout)
@@ -347,25 +390,26 @@ func (h *HelmIndex) Refresh(ctx context.Context, virt models.Virtual) {
 			if err := h.store.AbandonVirtualHelmIndexBuild(relCtx, virt.Name, h.owner); err != nil {
 				slog.Warn("helm virtual index: free lease", "virtual", virt.Name, "error", err)
 			}
-			return
+			return false
 		}
 		slog.Error("helm virtual index: build", "virtual", virt.Name, "error", err)
 		if err := h.store.ReleaseVirtualHelmIndexBuild(relCtx, virt.Name, h.owner, fp, helmIndexRetryBase, helmIndexRetryMax); err != nil {
 			slog.Warn("helm virtual index: release lease", "virtual", virt.Name, "error", err)
 		}
-		return
+		return false
 	}
 	switch outcome {
 	case helmBuildHeld:
 		if err := h.store.HoldVirtualHelmIndexBuild(relCtx, virt.Name, h.owner, fp, helmIndexHoldRetry); err != nil {
 			slog.Warn("helm virtual index: release held lease", "virtual", virt.Name, "error", err)
 		}
-		return
+		return false
 	case helmBuildLeaseLost:
 		slog.Warn("helm virtual index: lease lost before publish", "virtual", virt.Name)
-		return
+		return false
 	}
 	slog.Info("helm virtual index: built", "virtual", virt.Name, "duration_ms", time.Since(start).Milliseconds())
+	return false
 }
 
 type helmBuildOutcome int
@@ -394,8 +438,8 @@ func (h *HelmIndex) build(ctx context.Context, virt models.Virtual, fp string) (
 			return 0, err
 		}
 		// A recent index with a member this build lost beats publishing without it.
-		if cur.Published() && time.Since(cur.BuiltAt) < helmIndexPartialHold &&
-			slices.ContainsFunc(missing, func(m string) bool { return !slices.Contains(cur.Missing, m) }) {
+		if cur.Published() && cur.Age < helmIndexPartialHold &&
+			slices.ContainsFunc(missing, func(m string) bool { return slices.Contains(cur.Included, m) }) {
 			slog.Warn("helm virtual index: members unreachable, keeping current index", "virtual", virt.Name, "missing", missing)
 			return helmBuildHeld, nil
 		}
@@ -408,7 +452,7 @@ func (h *HelmIndex) build(ctx context.Context, virt models.Virtual, fp string) (
 	if err != nil {
 		return 0, err
 	}
-	ok, err := h.store.PublishVirtualHelmIndex(ctx, virt.Name, h.owner, fp, hash, missing)
+	ok, err := h.store.PublishVirtualHelmIndex(ctx, virt.Name, h.owner, fp, hash, includedMembers(members))
 	if err != nil || !ok {
 		return helmBuildLeaseLost, err
 	}
@@ -434,10 +478,20 @@ func (h *HelmIndex) missingMembers(ctx context.Context, virt models.Virtual, got
 	return slices.Compact(missing), nil
 }
 
-// Serve returns name's published index rendered for proxyBaseURL. It never
+func includedMembers(got []MemberIndex) []string {
+	names := make([]string, 0, len(got))
+	for _, m := range got {
+		names = append(names, m.RemoteName)
+	}
+	slices.Sort(names)
+	return slices.Compact(names)
+}
+
+// Serve returns virt's published index rendered for proxyBaseURL. It never
 // builds: with nothing published after coldWait it returns ErrIndexPending.
-func (h *HelmIndex) Serve(ctx context.Context, name, proxyBaseURL string) ([]byte, error) {
-	cur, err := h.await(ctx, name)
+func (h *HelmIndex) Serve(ctx context.Context, virt models.Virtual, proxyBaseURL string) ([]byte, error) {
+	name := virt.Name
+	cur, err := h.await(ctx, virt)
 	if err != nil {
 		return nil, err
 	}
@@ -459,10 +513,12 @@ func (h *HelmIndex) Serve(ctx context.Context, name, proxyBaseURL string) ([]byt
 	return h.render(s, proxyBaseURL), nil
 }
 
-// await reads name's index record, waking the builder and waiting up to
-// coldWait for a first build. A first build that failed is an error at once,
-// so a virtual with no reachable member answers 502 rather than waiting.
-func (h *HelmIndex) await(ctx context.Context, name string) (*database.VirtualHelmIndex, error) {
+// await reads virt's index record, waking the builder and waiting up to
+// coldWait for a first build. A first build that failed for the current
+// member state is an error at once, so a virtual with no reachable member
+// answers 502 rather than waiting.
+func (h *HelmIndex) await(ctx context.Context, virt models.Virtual) (*database.VirtualHelmIndex, error) {
+	name := virt.Name
 	cur, err := h.store.VirtualHelmIndex(ctx, name)
 	if err != nil || cur.Published() {
 		return cur, err
@@ -470,8 +526,10 @@ func (h *HelmIndex) await(ctx context.Context, name string) (*database.VirtualHe
 	h.Wake(name)
 	deadline := time.Now().Add(h.coldWait)
 	for {
-		if cur != nil && cur.BuildFailures > 0 {
-			return nil, fmt.Errorf("virtual %q: index build failing", name)
+		if cur != nil && cur.BuildFailures > 0 && cur.AttemptFingerprint != "" {
+			if fp, err := h.fingerprint(ctx, virt); err == nil && fp == cur.AttemptFingerprint {
+				return nil, fmt.Errorf("virtual %q: index build failing", name)
+			}
 		}
 		if !time.Now().Before(deadline) {
 			return cur, nil

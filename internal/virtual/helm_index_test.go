@@ -18,6 +18,7 @@ import (
 	"github.com/IUCLabs/artifactapi/internal/database"
 	"github.com/IUCLabs/artifactapi/internal/provider"
 	"github.com/IUCLabs/artifactapi/internal/provider/helm"
+	"github.com/IUCLabs/artifactapi/internal/testsupport"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -29,14 +30,17 @@ type fakeHelmStore struct {
 	localFP  map[string]string
 	row      map[string]*fakeHelmRow
 	claims   int
+	attempts int
 	releases int
 	holds    int
+	listErr  error
+	stateErr error
 }
 
 type fakeHelmRow struct {
 	fp, hash, owner string
 	attemptFP       string
-	missing         []string
+	included        []string
 	builtAt         time.Time
 	retryAt         time.Time
 	failures        int
@@ -53,12 +57,18 @@ func newFakeHelmStore(virt models.Virtual, remotes ...*models.Remote) *fakeHelmS
 func (s *fakeHelmStore) ListVirtuals(context.Context) ([]models.Virtual, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.listErr != nil {
+		return nil, s.listErr
+	}
 	return append([]models.Virtual(nil), s.virtuals...), nil
 }
 
 func (s *fakeHelmStore) GetRemote(_ context.Context, name string) (*models.Remote, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	if s.stateErr != nil {
+		return nil, s.stateErr
+	}
 	if r, ok := s.remotes[name]; ok {
 		return r, nil
 	}
@@ -78,12 +88,17 @@ func (s *fakeHelmStore) VirtualHelmIndex(_ context.Context, name string) (*datab
 	if r == nil {
 		return nil, nil
 	}
-	return &database.VirtualHelmIndex{Hash: r.hash, Fingerprint: r.fp, Missing: r.missing, BuiltAt: r.builtAt, BuildFailures: r.failures}, nil
+	idx := &database.VirtualHelmIndex{Hash: r.hash, Fingerprint: r.fp, Included: r.included, BuiltAt: r.builtAt, BuildFailures: r.failures, AttemptFingerprint: r.attemptFP, Building: r.owner != ""}
+	if !r.builtAt.IsZero() {
+		idx.Age = time.Since(r.builtAt)
+	}
+	return idx, nil
 }
 
 func (s *fakeHelmStore) ClaimVirtualHelmIndexBuild(_ context.Context, name, fp, owner string, _, maxAge time.Duration) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+	s.attempts++
 	r := s.row[name]
 	if r == nil {
 		r = &fakeHelmRow{}
@@ -96,14 +111,14 @@ func (s *fakeHelmStore) ClaimVirtualHelmIndexBuild(_ context.Context, name, fp, 
 	return true, nil
 }
 
-func (s *fakeHelmStore) PublishVirtualHelmIndex(_ context.Context, name, owner, fp, hash string, missing []string) (bool, error) {
+func (s *fakeHelmStore) PublishVirtualHelmIndex(_ context.Context, name, owner, fp, hash string, included []string) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	r := s.row[name]
 	if r == nil || r.owner != owner {
 		return false, nil
 	}
-	r.fp, r.hash, r.owner, r.builtAt, r.retryAt, r.failures, r.attemptFP, r.missing = fp, hash, "", time.Now(), time.Time{}, 0, "", missing
+	r.fp, r.hash, r.owner, r.builtAt, r.retryAt, r.failures, r.attemptFP, r.included = fp, hash, "", time.Now(), time.Time{}, 0, "", included
 	return true, nil
 }
 
@@ -111,6 +126,9 @@ func (s *fakeHelmStore) ReleaseVirtualHelmIndexBuild(_ context.Context, name, ow
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r := s.row[name]; r != nil && r.owner == owner {
+		if r.attemptFP != fp {
+			r.failures = 0
+		}
 		r.owner, r.retryAt, r.attemptFP = "", time.Now().Add(backoff), fp
 		r.failures++
 		s.releases++
@@ -122,6 +140,9 @@ func (s *fakeHelmStore) HoldVirtualHelmIndexBuild(_ context.Context, name, owner
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if r := s.row[name]; r != nil && r.owner == owner {
+		if r.attemptFP != fp {
+			r.failures = 0
+		}
 		r.owner, r.retryAt, r.attemptFP = "", time.Now().Add(retry), fp
 		s.holds++
 	}
@@ -250,7 +271,7 @@ func TestHelmIndexRenderMatchesDirectMerge(t *testing.T) {
 	f := newHelmFixture()
 	f.h.Refresh(context.Background(), f.virt)
 	for _, base := range []string{"https://aa.example", "http://aa.example:8443", "http://[::1]:8080", "https://aa.example/"} {
-		got, err := f.h.Serve(context.Background(), "hv", base)
+		got, err := f.h.Serve(context.Background(), f.virt, base)
 		if err != nil {
 			t.Fatalf("%s: %v", base, err)
 		}
@@ -283,7 +304,7 @@ func TestHelmIndexServeNeverBuilds(t *testing.T) {
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
-			if _, err := f.h.Serve(context.Background(), "hv", "https://aa.example"); err != nil {
+			if _, err := f.h.Serve(context.Background(), f.virt, "https://aa.example"); err != nil {
 				t.Error(err)
 			}
 		}()
@@ -315,7 +336,7 @@ func TestHelmIndexRefreshRebuildsOnlyWhenStale(t *testing.T) {
 	if f.builds.Load() != 2 {
 		t.Fatalf("local upload not rebuilt: builds = %d", f.builds.Load())
 	}
-	body, err := f.h.Serve(ctx, "hv", "https://aa.example")
+	body, err := f.h.Serve(ctx, f.virt, "https://aa.example")
 	if err != nil || !bytes.Contains(body, []byte("internal-0.2.0.tgz")) {
 		t.Fatalf("served index missing new chart: err=%v", err)
 	}
@@ -345,8 +366,8 @@ func TestHelmIndexPartialMembers(t *testing.T) {
 	only := helmTestMembers()[1:]
 	f.members.Store(&only)
 	f.h.Refresh(ctx, f.virt)
-	if r := f.store.row["hv"]; r.hash == "" || strings.Join(r.missing, ",") != "rem" {
-		t.Fatalf("first build with one member down: hash=%q missing=%v", r.hash, r.missing)
+	if r := f.store.row["hv"]; r.hash == "" || strings.Join(r.included, ",") != "loc" {
+		t.Fatalf("first build with one member down: hash=%q included=%v", r.hash, r.included)
 	}
 
 	full := helmTestMembers()
@@ -354,8 +375,8 @@ func TestHelmIndexPartialMembers(t *testing.T) {
 	f.store.localFP["loc"] = "v2"
 	f.h.Refresh(ctx, f.virt)
 	good := f.store.row["hv"].hash
-	if len(f.store.row["hv"].missing) != 0 {
-		t.Fatalf("full build recorded missing %v", f.store.row["hv"].missing)
+	if got := strings.Join(f.store.row["hv"].included, ","); got != "loc,rem" {
+		t.Fatalf("full build included %q", got)
 	}
 
 	f.members.Store(&only)
@@ -396,15 +417,15 @@ func TestHelmIndexPersistentlyMissingMember(t *testing.T) {
 	f.store.row["hv"].retryAt = time.Time{}
 	f.store.mu.Unlock()
 	f.h.Refresh(ctx, f.virt)
-	if r := f.store.row["hv"]; strings.Join(r.missing, ",") != "rem" || time.Since(r.builtAt) > time.Minute {
-		t.Fatalf("aged hold not published: missing=%v builtAt=%v", r.missing, r.builtAt)
+	if r := f.store.row["hv"]; strings.Join(r.included, ",") != "loc" || time.Since(r.builtAt) > time.Minute {
+		t.Fatalf("aged hold not published: included=%v builtAt=%v", r.included, r.builtAt)
 	}
 
 	m := []MemberIndex{{RemoteName: "loc", RepoType: models.RepoTypeLocal, Body: []byte(strings.ReplaceAll(localIndex, "0.1.0", "0.3.0"))}}
 	f.members.Store(&m)
 	f.store.localFP["loc"] = "v3"
 	f.h.Refresh(ctx, f.virt)
-	body, err := f.h.Serve(ctx, "hv", "https://aa.example")
+	body, err := f.h.Serve(ctx, f.virt, "https://aa.example")
 	if err != nil || !bytes.Contains(body, []byte("internal-0.3.0.tgz")) {
 		t.Fatalf("upload with an already-missing member not published: err=%v", err)
 	}
@@ -432,7 +453,7 @@ func TestHelmIndexFingerprintChangeWhileMemberMissing(t *testing.T) {
 	f.members.Store(&full)
 	f.store.localFP["loc"] = "v3"
 	f.h.Refresh(ctx, f.virt)
-	body, err := f.h.Serve(ctx, "hv", "https://aa.example")
+	body, err := f.h.Serve(ctx, f.virt, "https://aa.example")
 	if err != nil || !bytes.Contains(body, []byte("internal-0.2.0.tgz")) || !bytes.Contains(body, []byte("nginx-1.0.0.tgz")) {
 		t.Fatalf("change after a hold not published: err=%v", err)
 	}
@@ -468,14 +489,14 @@ func TestHelmIndexDeletedMemberSkipped(t *testing.T) {
 	f.members.Store(&only)
 	first := f.store.row["hv"].hash
 	f.h.Refresh(ctx, f.virt)
-	if r := f.store.row["hv"]; r.hash == first || len(r.missing) != 0 || f.store.holds != 0 {
-		t.Fatalf("deleted member held the index: changed=%v missing=%v holds=%d", r.hash != first, r.missing, f.store.holds)
+	if r := f.store.row["hv"]; r.hash == first || strings.Join(r.included, ",") != "loc" || f.store.holds != 0 {
+		t.Fatalf("deleted member held the index: changed=%v included=%v holds=%d", r.hash != first, r.included, f.store.holds)
 	}
 }
 
 func TestHelmIndexColdServe(t *testing.T) {
 	f := newHelmFixture()
-	if _, err := f.h.Serve(context.Background(), "hv", "https://aa.example"); !errors.Is(err, ErrIndexPending) {
+	if _, err := f.h.Serve(context.Background(), f.virt, "https://aa.example"); !errors.Is(err, ErrIndexPending) {
 		t.Fatalf("cold serve without a builder: err = %v, want ErrIndexPending", err)
 	}
 	if f.builds.Load() != 0 {
@@ -491,7 +512,7 @@ func TestHelmIndexColdServe(t *testing.T) {
 		defer close(done)
 		f.h.Run(ctx)
 	}()
-	body, err := f.h.Serve(context.Background(), "hv", "https://aa.example")
+	body, err := f.h.Serve(context.Background(), f.virt, "https://aa.example")
 	if err != nil || !bytes.Contains(body, []byte("https://aa.example/api/v1/local/loc/internal-0.1.0.tgz")) {
 		t.Fatalf("cold serve with a builder: err=%v body=%s", err, body)
 	}
@@ -508,7 +529,7 @@ func TestHelmIndexColdServeAfterFailedBuild(t *testing.T) {
 	f.h.Refresh(context.Background(), f.virt)
 	f.h.coldWait = time.Minute
 	start := time.Now()
-	_, err := f.h.Serve(context.Background(), "hv", "https://aa.example")
+	_, err := f.h.Serve(context.Background(), f.virt, "https://aa.example")
 	if err == nil || errors.Is(err, ErrIndexPending) {
 		t.Fatalf("err = %v, want a build failure", err)
 	}
@@ -521,7 +542,7 @@ func TestHelmIndexServeBlobFailure(t *testing.T) {
 	f := newHelmFixture()
 	ctx := context.Background()
 	f.h.Refresh(ctx, f.virt)
-	first, err := f.h.Serve(ctx, "hv", "https://aa.example")
+	first, err := f.h.Serve(ctx, f.virt, "https://aa.example")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -532,7 +553,7 @@ func TestHelmIndexServeBlobFailure(t *testing.T) {
 	m[1].Body = []byte(strings.ReplaceAll(localIndex, "0.1.0", "0.2.0"))
 	f.members.Store(&m)
 	f.h.Refresh(ctx, f.virt)
-	got, err := f.h.Serve(ctx, "hv", "https://aa.example")
+	got, err := f.h.Serve(ctx, f.virt, "https://aa.example")
 	if err != nil || !bytes.Equal(got, first) {
 		t.Fatalf("unreadable new index did not fall back to the cached one: err=%v", err)
 	}
@@ -543,7 +564,7 @@ func TestHelmIndexServeBlobFailure(t *testing.T) {
 	cold := newHelmFixture()
 	cold.h.Refresh(ctx, cold.virt)
 	cold.blobs.fail.Store(true)
-	if _, err := cold.h.Serve(ctx, "hv", "https://aa.example"); !errors.Is(err, ErrIndexPending) {
+	if _, err := cold.h.Serve(ctx, cold.virt, "https://aa.example"); !errors.Is(err, ErrIndexPending) {
 		t.Fatalf("unreadable index with nothing cached: err = %v, want ErrIndexPending", err)
 	}
 }
@@ -553,7 +574,7 @@ func TestHelmIndexRenderBoundsHosts(t *testing.T) {
 	ctx := context.Background()
 	f.h.Refresh(ctx, f.virt)
 	for i := range maxHelmIndexBases + 3 {
-		if _, err := f.h.Serve(ctx, "hv", "https://h"+string(rune('a'+i))+".example"); err != nil {
+		if _, err := f.h.Serve(ctx, f.virt, "https://h"+string(rune('a'+i))+".example"); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -622,7 +643,7 @@ func TestHelmIndexChartChangeServedWithoutSweep(t *testing.T) {
 	f.h.every = time.Hour
 	f.h.coldWait = 5 * time.Second
 	runHelmIndex(t, f.h)
-	if _, err := f.h.Serve(context.Background(), "hv", "https://aa.example"); err != nil {
+	if _, err := f.h.Serve(context.Background(), f.virt, "https://aa.example"); err != nil {
 		t.Fatal(err)
 	}
 
@@ -640,7 +661,7 @@ func TestHelmIndexChartChangeServedWithoutSweep(t *testing.T) {
 		t.Fatal(err)
 	}
 	waitFor(t, "chart change in the served index", func() bool {
-		body, err := f.h.Serve(context.Background(), "hv", "https://aa.example")
+		body, err := f.h.Serve(context.Background(), f.virt, "https://aa.example")
 		return err == nil && bytes.Contains(body, []byte("internal-0.2.0.tgz"))
 	})
 }
@@ -651,7 +672,7 @@ func TestHelmIndexWakeRebuildsEditedVirtual(t *testing.T) {
 	f.h.every = time.Hour
 	f.h.coldWait = 5 * time.Second
 	runHelmIndex(t, f.h)
-	if _, err := f.h.Serve(context.Background(), "hv", "https://aa.example"); err != nil {
+	if _, err := f.h.Serve(context.Background(), f.virt, "https://aa.example"); err != nil {
 		t.Fatal(err)
 	}
 	f.store.mu.Lock()
@@ -661,7 +682,7 @@ func TestHelmIndexWakeRebuildsEditedVirtual(t *testing.T) {
 	f.members.Store(&only)
 	f.h.Wake("hv")
 	waitFor(t, "member edit in the served index", func() bool {
-		body, err := f.h.Serve(context.Background(), "hv", "https://aa.example")
+		body, err := f.h.Serve(context.Background(), f.virt, "https://aa.example")
 		return err == nil && !bytes.Contains(body, []byte("nginx"))
 	})
 }
@@ -701,7 +722,7 @@ func TestHelmIndexSlowVirtualsDoNotBlockColdServe(t *testing.T) {
 	store.virtuals = append(store.virtuals, models.Virtual{Name: "hv", PackageType: models.PackageHelm, Members: []string{"rem", "loc"}})
 	store.mu.Unlock()
 	start := time.Now()
-	if _, err := h.Serve(context.Background(), "hv", "https://aa.example"); err != nil {
+	if _, err := h.Serve(context.Background(), models.Virtual{Name: "hv", PackageType: models.PackageHelm, Members: []string{"rem", "loc"}}, "https://aa.example"); err != nil {
 		t.Fatalf("cold serve behind slow builds: %v", err)
 	}
 	if d := time.Since(start); d > 2*time.Second {
@@ -751,5 +772,149 @@ func TestHelmIndexRenderOnlyRewritesChartPrefix(t *testing.T) {
 	}
 	if !strings.Contains(got, "see "+helmIndexBase+"/docs") {
 		t.Fatalf("upstream text rewritten: %s", got)
+	}
+}
+
+// A member added while unreachable is not in the published index, so it never
+// holds the build: the edit, including a removed member, publishes at once.
+func TestHelmIndexAddedUnreachableMemberPublishes(t *testing.T) {
+	f := newHelmFixture()
+	ctx := context.Background()
+	f.h.Refresh(ctx, f.virt)
+	first := f.store.row["hv"].hash
+	f.store.remotes["new"] = &models.Remote{Name: "new", RepoType: models.RepoTypeRemote, PackageType: models.PackageHelm, BaseURL: "https://down.example.com"}
+	f.virt.Members = []string{"loc", "new"}
+	f.store.virtuals[0] = f.virt
+	only := helmTestMembers()[1:]
+	f.members.Store(&only)
+	f.h.Refresh(ctx, f.virt)
+	r := f.store.row["hv"]
+	if f.store.holds != 0 || r.hash == first || strings.Join(r.included, ",") != "loc" {
+		t.Fatalf("added unreachable member: holds=%d changed=%v included=%v", f.store.holds, r.hash != first, r.included)
+	}
+	body, err := f.h.Serve(ctx, f.virt, "https://aa.example")
+	if err != nil || bytes.Contains(body, []byte("nginx")) {
+		t.Fatalf("removed member still served: err=%v", err)
+	}
+}
+
+// A woken refresh that loses its claim to another replica's live build tries
+// again shortly instead of waiting for a sweep.
+func TestHelmIndexWakeRetriesAfterBusyClaim(t *testing.T) {
+	f := newHelmFixture()
+	f.h.every, f.h.busyRetry = time.Hour, 10*time.Millisecond
+	f.store.row["hv"] = &fakeHelmRow{owner: "other"}
+	runHelmIndex(t, f.h)
+	f.h.Wake("hv")
+	waitFor(t, "busy claim retried", func() bool {
+		f.store.mu.Lock()
+		defer f.store.mu.Unlock()
+		return f.store.attempts >= 4
+	})
+	f.store.mu.Lock()
+	f.store.row["hv"].owner = ""
+	f.store.mu.Unlock()
+	waitFor(t, "woken build after the other replica's lease", func() bool {
+		f.store.mu.Lock()
+		defer f.store.mu.Unlock()
+		return f.store.row["hv"].hash != ""
+	})
+}
+
+// A wake drained while the virtuals cannot be listed is kept and retried.
+func TestHelmIndexWakeSurvivesListError(t *testing.T) {
+	f := newHelmFixture()
+	f.h.every, f.h.busyRetry = time.Hour, 10*time.Millisecond
+	f.store.listErr = errors.New("db down")
+	runHelmIndex(t, f.h)
+	f.h.Wake("hv")
+	time.Sleep(50 * time.Millisecond)
+	f.store.mu.Lock()
+	f.store.listErr = nil
+	f.store.mu.Unlock()
+	waitFor(t, "wake built after the list error", func() bool { return f.builds.Load() > 0 })
+}
+
+// A transient error reading a member's state skips the refresh rather than
+// treating the member as gone and rebuilding.
+func TestHelmIndexMemberStateErrorSkipsRefresh(t *testing.T) {
+	f := newHelmFixture()
+	ctx := context.Background()
+	f.h.Refresh(ctx, f.virt)
+	fp := f.store.row["hv"].fp
+	f.store.stateErr = errors.New("connection reset")
+	f.store.row["hv"].builtAt = time.Now().Add(-time.Hour)
+	f.h.Refresh(ctx, f.virt)
+	if f.store.claims != 1 || f.builds.Load() != 1 || f.store.row["hv"].fp != fp {
+		t.Fatalf("state error rebuilt: claims=%d builds=%d", f.store.claims, f.builds.Load())
+	}
+}
+
+// A failed first build only fails requests fast while the member state is
+// the one that failed; after a change the request waits for the new build.
+func TestHelmIndexColdServeAfterFailedBuildOfOldState(t *testing.T) {
+	f := newHelmFixture()
+	none := []MemberIndex{}
+	f.members.Store(&none)
+	f.h.Refresh(context.Background(), f.virt)
+	f.store.localFP["loc"] = "v2"
+	if _, err := f.h.Serve(context.Background(), f.virt, "https://aa.example"); !errors.Is(err, ErrIndexPending) {
+		t.Fatalf("err = %v, want ErrIndexPending while the new state builds", err)
+	}
+}
+
+// Against the real SQL: adding an unreachable member to a published virtual
+// publishes at once, with no hold, and drops a member removed in that edit.
+func TestHelmIndexAddedUnreachableMemberPublishesDB(t *testing.T) {
+	ctx := context.Background()
+	dsn, terminate, err := testsupport.StartPostgres(ctx)
+	if err != nil {
+		t.Skip("Docker unavailable")
+	}
+	defer terminate()
+	db, err := database.New(dsn)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	for _, r := range []*models.Remote{
+		{Name: "rem", RepoType: models.RepoTypeRemote, PackageType: models.PackageHelm, BaseURL: "https://charts-a.example.com", MutableTTL: 3600},
+		{Name: "loc", RepoType: models.RepoTypeLocal, PackageType: models.PackageHelm},
+		{Name: "new", RepoType: models.RepoTypeRemote, PackageType: models.PackageHelm, BaseURL: "https://down.example.com", MutableTTL: 3600},
+	} {
+		if err := db.CreateRemote(ctx, r); err != nil {
+			t.Fatal(err)
+		}
+	}
+	virt := models.Virtual{Name: "hv", PackageType: models.PackageHelm, Members: []string{"rem", "loc"}}
+	if err := db.CreateVirtual(ctx, &virt); err != nil {
+		t.Fatal(err)
+	}
+	var members atomic.Pointer[[]MemberIndex]
+	all := helmTestMembers()
+	members.Store(&all)
+	h := newHelmIndex(db, &fakeIndexBlobs{}, "me", func(context.Context, models.Virtual) ([]MemberIndex, error) {
+		return *members.Load(), nil
+	})
+	h.Refresh(ctx, virt)
+	first, err := db.VirtualHelmIndex(ctx, "hv")
+	if err != nil || !first.Published() || strings.Join(first.Included, ",") != "loc,rem" {
+		t.Fatalf("first build: %+v err %v", first, err)
+	}
+
+	virt.Members = []string{"loc", "new"}
+	if err := db.UpdateVirtual(ctx, &virt); err != nil {
+		t.Fatal(err)
+	}
+	only := helmTestMembers()[1:]
+	members.Store(&only)
+	h.Refresh(ctx, virt)
+	cur, err := db.VirtualHelmIndex(ctx, "hv")
+	if err != nil || cur.Hash == first.Hash || cur.AttemptFingerprint != "" || strings.Join(cur.Included, ",") != "loc" {
+		t.Fatalf("edit adding an unreachable member was held: %+v err %v", cur, err)
+	}
+	body, err := h.Serve(ctx, virt, "https://aa.example")
+	if err != nil || bytes.Contains(body, []byte("nginx")) {
+		t.Fatalf("removed member still served: err=%v", err)
 	}
 }

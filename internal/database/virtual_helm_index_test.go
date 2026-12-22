@@ -254,7 +254,7 @@ func TestVirtualHelmIndexLeaseTakeover(t *testing.T) {
 
 // TestVirtualHelmIndexBackoff checks failures back off exponentially up to
 // the cap, gate only the failed fingerprint, and a hold delays without
-// counting a failure; publish records the missing members and clears both.
+// counting a failure; publish records the included members and clears both.
 func TestVirtualHelmIndexBackoff(t *testing.T) {
 	requireDB(t)
 	name := "vhi-backoff-" + time.Now().Format("150405.000000")
@@ -284,8 +284,8 @@ func TestVirtualHelmIndexBackoff(t *testing.T) {
 	if err := testDB.HoldVirtualHelmIndexBuild(ctx(), name, "a", "fp2", time.Minute); err != nil {
 		t.Fatal(err)
 	}
-	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || cur.BuildFailures != 4 {
-		t.Fatalf("hold counted a failure: %+v err %v", cur, err)
+	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || cur.BuildFailures != 0 || cur.AttemptFingerprint != "fp2" {
+		t.Fatalf("hold of a new fingerprint kept the old failures: %+v err %v", cur, err)
 	}
 	if got := helmRetryIn(t, name); got < 55*time.Second {
 		t.Fatalf("hold retry in %v, want about a minute", got)
@@ -298,12 +298,71 @@ func TestVirtualHelmIndexBackoff(t *testing.T) {
 		t.Fatalf("publish: ok=%v err=%v", ok, err)
 	}
 	cur, err := testDB.VirtualHelmIndex(ctx(), name)
-	if err != nil || cur.BuildFailures != 0 || strings.Join(cur.Missing, ",") != "m1,m2" || helmRetryIn(t, name) != 0 {
+	if err != nil || cur.BuildFailures != 0 || strings.Join(cur.Included, ",") != "m1,m2" || helmRetryIn(t, name) != 0 {
 		t.Fatalf("after publish: %+v err %v", cur, err)
 	}
 	mustClaimHelm(t, name, "fp3", "a", time.Minute, time.Hour, true)
 	mustPublishHelm(t, name, "a", "fp3", h)
-	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || len(cur.Missing) != 0 || cur.Missing == nil {
-		t.Fatalf("full publish kept missing: %+v err %v", cur, err)
+	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || len(cur.Included) != 0 || cur.Included == nil {
+		t.Fatalf("publish without members kept included: %+v err %v", cur, err)
+	}
+}
+
+// TestVirtualHelmIndexFailuresPerAttempt checks a failure of a new fingerprint
+// starts the count and backoff afresh instead of inheriting the old ones.
+func TestVirtualHelmIndexFailuresPerAttempt(t *testing.T) {
+	requireDB(t)
+	name := "vhi-attempt-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageHelm)
+	const base, maxBackoff = 10 * time.Second, time.Hour
+	fail := func(fp string) {
+		t.Helper()
+		if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtual_helm_index SET build_retry_at = NULL WHERE virtual_name = $1`, name); err != nil {
+			t.Fatal(err)
+		}
+		mustClaimHelm(t, name, fp, "a", time.Minute, time.Hour, true)
+		if err := testDB.ReleaseVirtualHelmIndexBuild(ctx(), name, "a", fp, base, maxBackoff); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fail("fp1")
+	fail("fp1")
+	fail("fp1")
+	fail("fp2")
+	cur, err := testDB.VirtualHelmIndex(ctx(), name)
+	if err != nil || cur.BuildFailures != 1 || cur.AttemptFingerprint != "fp2" {
+		t.Fatalf("after a new fingerprint failed: %+v err %v, want one failure of fp2", cur, err)
+	}
+	if got := helmRetryIn(t, name); got > base || got < base-5*time.Second {
+		t.Fatalf("retry in %v, want about %v", got, base)
+	}
+}
+
+// TestVirtualHelmIndexRecordState checks the record reports the database's
+// age of the index and whether a live lease is held.
+func TestVirtualHelmIndexRecordState(t *testing.T) {
+	requireDB(t)
+	name := "vhi-state-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageHelm)
+	mustClaimHelm(t, name, "fp1", "a", time.Minute, time.Hour, true)
+	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || !cur.Building || cur.Age != 0 {
+		t.Fatalf("claimed: %+v err %v, want building with no age", cur, err)
+	}
+	if ok, err := testDB.PublishVirtualHelmIndex(ctx(), name, "a", "fp1", seedBlob(t, name), []string{"m1", "m2"}); err != nil || !ok {
+		t.Fatalf("publish: ok=%v err=%v", ok, err)
+	}
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtual_helm_index SET built_at = now() - interval '90 minutes' WHERE virtual_name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
+	cur, err := testDB.VirtualHelmIndex(ctx(), name)
+	if err != nil || cur.Building || cur.Age < 89*time.Minute || cur.Age > 91*time.Minute {
+		t.Fatalf("published: %+v err %v, want idle and about 90m old", cur, err)
+	}
+	mustClaimHelm(t, name, "fp2", "b", time.Minute, time.Hour, true)
+	if _, err := testDB.Pool.Exec(ctx(), `UPDATE virtual_helm_index SET build_lease_expires = now() - interval '1 second' WHERE virtual_name = $1`, name); err != nil {
+		t.Fatal(err)
+	}
+	if cur, err := testDB.VirtualHelmIndex(ctx(), name); err != nil || cur.Building {
+		t.Fatalf("expired lease reported building: %+v err %v", cur, err)
 	}
 }

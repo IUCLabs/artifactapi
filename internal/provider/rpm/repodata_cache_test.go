@@ -377,3 +377,18 @@ func TestMetadataBuildReadsGenerationBeforeRows(t *testing.T) {
 		t.Fatal("rows read before the generation: the late package is missing")
 	}
 }
+
+func TestOnPublishUnregisterClearsOnlyItsOwn(t *testing.T) {
+	var got []string
+	unregisterOld := OnPublish(func(repo string) { got = append(got, "old:"+repo) })
+	unregisterNew := OnPublish(func(repo string) { got = append(got, "new:"+repo) })
+	t.Cleanup(unregisterNew)
+
+	unregisterOld()
+	notifyPublished("a")
+	unregisterNew()
+	notifyPublished("b")
+	if strings.Join(got, ",") != "new:a" {
+		t.Fatalf("notified %v, want only the live registration before it unregistered", got)
+	}
+}

@@ -45,7 +45,7 @@ type RPMRepodataStore interface {
 	GetVirtual(ctx context.Context, name string) (*models.Virtual, error)
 	RPMRepodata(ctx context.Context, remoteName string) (*provider.RPMRepodataIndex, error)
 	VirtualRPMRepodata(ctx context.Context, virtualName string) (*provider.RPMRepodataIndex, error)
-	ClaimVirtualRPMRepodataBuild(ctx context.Context, virtualName, fingerprint, owner string, lease time.Duration) (bool, error)
+	ClaimVirtualRPMRepodataBuild(ctx context.Context, virtualName, fingerprint, published, owner string, lease time.Duration) (bool, error)
 	PublishVirtualRPMRepodata(ctx context.Context, virtualName, owner string, idx provider.RPMRepodataIndex) (bool, error)
 	ReleaseVirtualRPMRepodataBuild(ctx context.Context, virtualName, owner string, backoff, maxBackoff time.Duration) error
 	AbandonVirtualRPMRepodataBuild(ctx context.Context, virtualName, owner string) error
@@ -53,7 +53,12 @@ type RPMRepodataStore interface {
 }
 
 // virtualSets adapts a store's virtual_rpm_repodata rows to rpm.RepodataSets.
-type virtualSets struct{ s RPMRepodataStore }
+// Its claim holds only while the stored set is still published, the one
+// refresh judged.
+type virtualSets struct {
+	s         RPMRepodataStore
+	published string
+}
 
 var _ rpm.RepodataSets = virtualSets{}
 
@@ -62,7 +67,7 @@ func (v virtualSets) RPMRepodata(ctx context.Context, name string) (*provider.RP
 }
 
 func (v virtualSets) ClaimRPMRepodataBuild(ctx context.Context, name, fingerprint, owner string, lease time.Duration) (bool, error) {
-	return v.s.ClaimVirtualRPMRepodataBuild(ctx, name, fingerprint, owner, lease)
+	return v.s.ClaimVirtualRPMRepodataBuild(ctx, name, fingerprint, v.published, owner, lease)
 }
 
 func (v virtualSets) PublishRPMRepodata(ctx context.Context, name, owner string, idx provider.RPMRepodataIndex) (bool, error) {
@@ -80,6 +85,9 @@ func (v virtualSets) AbandonRPMRepodataBuild(ctx context.Context, name, owner st
 func (v virtualSets) InvalidateRPMRepodata(ctx context.Context, name, hash string) (bool, error) {
 	return v.s.InvalidateVirtualRPMRepodata(ctx, name, hash)
 }
+
+// onPublish is swapped by tests to observe Run's registration.
+var onPublish = rpm.OnPublish
 
 // RPMRepodata keeps every rpm virtual's merged repodata in the shared cache.
 // Each replica runs one; requests only ever read the published set.
@@ -99,6 +107,7 @@ type RPMRepodata struct {
 	running map[string]bool
 	again   map[string]bool
 	slots   chan struct{}
+	stopped bool
 	wg      sync.WaitGroup
 }
 
@@ -128,9 +137,12 @@ func NewRPMRepodata(e *Engine, store RPMRepodataStore, blobs rpm.RepodataBlobs) 
 // wakes the virtuals over any member whose shared repodata publishes here.
 func (b *RPMRepodata) Run(ctx context.Context) {
 	slog.Info("rpm virtual repodata builder started", "every", b.every)
-	rpm.OnPublish(func(repo string) { b.MemberPublished(ctx, repo) })
+	unregister := onPublish(func(repo string) { b.MemberPublished(ctx, repo) })
 	defer func() {
-		rpm.OnPublish(nil)
+		unregister()
+		b.mu.Lock()
+		b.stopped = true
+		b.mu.Unlock()
 		b.wg.Wait()
 	}()
 	b.sweep(ctx)
@@ -176,7 +188,13 @@ func (b *RPMRepodata) Wake(name string) {
 // MemberPublished wakes every rpm virtual listing repo, in the background so
 // the member's builder never waits on it.
 func (b *RPMRepodata) MemberPublished(ctx context.Context, repo string) {
-	go func() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	// Run's wg.Wait has begun once stopped, so no new goroutine may join it.
+	if b.stopped {
+		return
+	}
+	b.wg.Go(func() {
 		lctx, cancel := context.WithTimeout(ctx, rpmServeTimeout)
 		defer cancel()
 		virts, err := b.store.ListVirtuals(lctx)
@@ -189,7 +207,7 @@ func (b *RPMRepodata) MemberPublished(ctx context.Context, repo string) {
 				b.Wake(v.Name)
 			}
 		}
-	}()
+	})
 }
 
 func (b *RPMRepodata) nextDue() (time.Time, bool) {
@@ -225,6 +243,9 @@ func (b *RPMRepodata) drainDue(ctx context.Context) {
 			return
 		}
 		v, err := b.store.GetVirtual(ctx, name)
+		if errors.Is(err, pgx.ErrNoRows) {
+			continue
+		}
 		if err != nil {
 			slog.Warn("rpm virtual repodata: get virtual", "virtual", name, "error", err)
 			continue
@@ -298,14 +319,18 @@ func (b *RPMRepodata) refresh(ctx context.Context, v models.Virtual) {
 		return
 	}
 	fp := snap.fingerprint()
-	if cur != nil && cur.Fingerprint == fp {
+	if cur != nil && !cur.Invalidated && cur.Fingerprint == fp {
 		return
 	}
 	if lost := snap.lostSince(cur); len(lost) > 0 {
 		slog.Warn("rpm virtual repodata: keeping last merged set while members are not ready", "virtual", v.Name, "members", lost)
 		return
 	}
-	b.cache.Refresh(ctx, virtualSets{b.store}, v.Name,
+	var published string
+	if cur != nil {
+		published = cur.Fingerprint
+	}
+	b.cache.Refresh(ctx, virtualSets{b.store, published}, v.Name,
 		func(context.Context, string) (string, error) { return fp, nil },
 		func(ctx context.Context, _, _ string) (rpm.RepodataFiles, error) { return b.build(ctx, v, snap) })
 }
@@ -338,25 +363,26 @@ func (s rpmSnapshot) fingerprint() string {
 	return b.String()
 }
 
-// lostSince returns the members not ready now that fed published.
+// lostSince returns the members not ready now that fed published. A
+// fingerprint it cannot read counts every member as having fed it.
 func (s rpmSnapshot) lostSince(published *provider.RPMRepodataIndex) []string {
 	if published == nil {
 		return nil
 	}
-	fed := fedMembers(published.Fingerprint)
+	fed, known := fedMembers(published.Fingerprint)
 	var lost []string
 	for _, m := range s {
-		if !m.ready() && fed[m.name] {
+		if !m.ready() && (!known || fed[m.name]) {
 			lost = append(lost, m.name)
 		}
 	}
 	return lost
 }
 
-func fedMembers(fp string) map[string]bool {
+func fedMembers(fp string) (map[string]bool, bool) {
 	lines := strings.Split(strings.TrimSuffix(fp, "\n"), "\n")
 	if lines[0] != rpmFingerprintVersion {
-		return nil
+		return nil, false
 	}
 	fed := map[string]bool{}
 	for _, l := range lines[1:] {
@@ -364,7 +390,7 @@ func fedMembers(fp string) map[string]bool {
 			fed[name] = true
 		}
 	}
-	return fed
+	return fed, true
 }
 
 // sharedMember mirrors the database's sharedRepodataRemote.
@@ -525,7 +551,7 @@ func (b *RPMRepodata) serve(w http.ResponseWriter, r *http.Request, name, tail s
 	// Detached so a client disconnect never cancels the DB read into a 500.
 	sctx, cancel := context.WithTimeout(context.WithoutCancel(r.Context()), rpmServeTimeout)
 	defer cancel()
-	b.cache.Serve(w, r.WithContext(sctx), r.Context(), virtualSets{b.store}, name, tail, b.coldWait, rpm.RepodataHooks{
+	b.cache.Serve(w, r.WithContext(sctx), r.Context(), virtualSets{s: b.store}, name, tail, b.coldWait, rpm.RepodataHooks{
 		AfterRead: func(unpublished bool) {
 			if unpublished {
 				b.Wake(name)

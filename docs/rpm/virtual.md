@@ -41,8 +41,9 @@ as [local rpm](local.md#repodata) and the github_rpm
   build lease, merges and publishes. Up to 4 virtuals refresh at once per
   replica, so one slow build never holds up the rest.
 - When a local rpm repo or `cache_repodata` github_rpm member publishes a new
-  set, every rpm virtual listing it is woken at once rather than at the next
-  check.
+  set, the replica that published it rebuilds every rpm virtual listing it
+  about 1.5 seconds later rather than at the next check. Other replicas pick
+  the change up at their next check.
 - A member whose remote no longer exists is left out, as if removed from
   `members`.
 - A build reads shared members' files from the blob store and other members'
@@ -53,13 +54,15 @@ as [local rpm](local.md#repodata) and the github_rpm
   5 minutes.
 - A member that is not ready (cold, erroring or slow) never shrinks the
   virtual: while a member that fed the published set is not ready, the set is
-  kept as is, even if other members change. Remove a member that stays
-  broken from `members` to let the virtual update again.
+  kept as is, even if other members change or a missing blob forced a
+  rebuild. Remove a member that stays broken from `members` to let the
+  virtual update again.
 - On a cold start the first set is built from the members that are ready, so
   a virtual serves as soon as any member does. A member that becomes ready
   later changes the fingerprint and is merged in on the next check. A virtual
   with no ready member publishes nothing.
-- A change to any other member shows within about 30 seconds.
+- A change to any other member shows within about 30 seconds, plus that
+  member's `mutable_ttl`, since its `repomd.xml` is read through its own route.
 - `repomd.xml` is always the current set's. A data file is served only when the
   checksum in its name belongs to the current set or the one it replaced; any
   other checksum is `404`.

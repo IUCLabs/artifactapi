@@ -633,12 +633,12 @@ func TestLocalRepodataColdWaitEndsWithClient(t *testing.T) {
 func TestLocalRepodataPublishNotifies(t *testing.T) {
 	var mu sync.Mutex
 	var got []string
-	OnPublish(func(repo string) {
+	unregister := OnPublish(func(repo string) {
 		mu.Lock()
 		defer mu.Unlock()
 		got = append(got, repo)
 	})
-	t.Cleanup(func() { OnPublish(nil) })
+	t.Cleanup(unregister)
 	store := newLocalStore(localRepo)
 	addLocalPkg(t, store, localRepo, "alpha")
 	builder, _ := localPod(store, newMemBlobs())

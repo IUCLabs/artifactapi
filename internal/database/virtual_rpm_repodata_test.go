@@ -21,9 +21,16 @@ func seedVirtual(t *testing.T, name string, pt models.PackageType) *models.Virtu
 	return v
 }
 
+// mustClaimVirtual claims as a refresh does, against the set it just read.
 func mustClaimVirtual(t *testing.T, name, fp, owner string, lease time.Duration, want bool) {
 	t.Helper()
-	got, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, fp, owner, lease)
+	var published string
+	if cur, err := testDB.VirtualRPMRepodata(ctx(), name); err != nil {
+		t.Fatal(err)
+	} else if cur != nil {
+		published = cur.Fingerprint
+	}
+	got, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, fp, published, owner, lease)
 	if err != nil {
 		t.Fatalf("claim by %s: %v", owner, err)
 	}
@@ -149,11 +156,48 @@ func TestVirtualRPMRepodataBuildLease(t *testing.T) {
 		t.Fatalf("invalidate by a current hash: ok=%v err=%v", ok, err)
 	}
 	invalidated := want
-	invalidated.Fingerprint = ""
+	invalidated.Invalidated = true
 	mustVirtualSet(t, name, &invalidated)
 	mustClaimVirtual(t, name, "fp2", "g", lease, true)
 	mustPublishVirtual(t, name, "g", set2)
 	mustVirtualSet(t, name, &want)
+}
+
+// TestVirtualRPMRepodataClaimRequiresPublishedRead checks a claim judged
+// against a set that has since been replaced, or against no set, never wins.
+func TestVirtualRPMRepodataClaimRequiresPublishedRead(t *testing.T) {
+	requireDB(t)
+	name := "vrd-cas-" + time.Now().Format("150405.000000")
+	seedVirtual(t, name, models.PackageRPM)
+	claim := func(fp, published string) bool {
+		t.Helper()
+		ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, fp, published, "a", time.Minute)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ok {
+			if err := testDB.AbandonVirtualRPMRepodataBuild(ctx(), name, "a"); err != nil {
+				t.Fatal(err)
+			}
+		}
+		return ok
+	}
+	if claim("fp1", "fp0") {
+		t.Fatal("claimed an unbuilt virtual judged against a published set")
+	}
+	mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
+	mustPublishVirtual(t, name, "a", virtualSet(t, name+"-1", "fp1"))
+	mustClaimVirtual(t, name, "fp2", "a", time.Minute, true)
+	mustPublishVirtual(t, name, "a", virtualSet(t, name+"-2", "fp2"))
+	if claim("fp3", "fp1") {
+		t.Fatal("claimed over a set published after the one it judged")
+	}
+	if claim("fp3", "") {
+		t.Fatal("claimed a published virtual judged as unbuilt")
+	}
+	if !claim("fp3", "fp2") {
+		t.Fatal("claim against the current set failed")
+	}
 }
 
 // TestVirtualRPMRepodataBackoffOnlyGatesFailedFingerprint checks a failed
@@ -308,7 +352,7 @@ func TestVirtualRPMRepodataClaimRacesTypeChange(t *testing.T) {
 			}
 			claimed := make(chan result, 1)
 			go func() {
-				ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, "fp2", "b", time.Minute)
+				ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, "fp2", "", "b", time.Minute)
 				claimed <- result{ok, err}
 			}()
 			waitLockWaiters(t, 2)
@@ -352,7 +396,7 @@ func TestVirtualRPMRepodataClaimRejectsEmptyFingerprint(t *testing.T) {
 	requireDB(t)
 	name := "vrd-claimnofp-" + time.Now().Format("150405.000000")
 	seedVirtual(t, name, models.PackageRPM)
-	if ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, "", "a", time.Minute); err == nil || ok {
+	if ok, err := testDB.ClaimVirtualRPMRepodataBuild(ctx(), name, "", "", "a", time.Minute); err == nil || ok {
 		t.Fatalf("claim with an empty fingerprint: ok=%v err=%v, want an error", ok, err)
 	}
 	mustClaimVirtual(t, name, "fp1", "a", time.Minute, true)
@@ -492,7 +536,7 @@ func TestVirtualRPMRepodataMigration(t *testing.T) {
 	if !strings.Contains(fk, "REFERENCES virtuals(name) ON DELETE CASCADE") {
 		t.Fatalf("foreign key = %q", fk)
 	}
-	if ok, err := claimVirtualRPMRepodataBuild(c, tx, name, "fp", "a", time.Minute); err != nil || !ok {
+	if ok, err := claimVirtualRPMRepodataBuild(c, tx, name, "fp", "", "a", time.Minute); err != nil || !ok {
 		t.Fatalf("claim after 0022 = %v, err %v; want true", ok, err)
 	}
 }

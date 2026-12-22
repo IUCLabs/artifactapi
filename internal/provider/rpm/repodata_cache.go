@@ -152,13 +152,12 @@ func NewRepodataCache(blobs RepodataBlobs, owner string) *RepodataCache {
 var onPublish atomic.Pointer[func(repo string)]
 
 // OnPublish registers f to learn of each local or github_rpm repo whose shared
-// repodata this process published, replacing any earlier f; nil clears it.
-func OnPublish(f func(repo string)) {
-	if f == nil {
-		onPublish.Store(nil)
-		return
-	}
-	onPublish.Store(&f)
+// repodata this process published, replacing any earlier f. Its unregister
+// clears f only while f is still the one registered.
+func OnPublish(f func(repo string)) (unregister func()) {
+	p := &f
+	onPublish.Store(p)
+	return func() { onPublish.CompareAndSwap(p, nil) }
 }
 
 func notifyPublished(repo string) {

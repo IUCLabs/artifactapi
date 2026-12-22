@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"regexp"
@@ -23,7 +24,8 @@ import (
 )
 
 // vrStore is an in-memory RPMRepodataStore whose claim, like the SQL, is due
-// only when the fingerprint moved and no lease is held.
+// only when the set read is still published, its fingerprint moved or was
+// invalidated, and no lease is held.
 type vrStore struct {
 	mu        sync.Mutex
 	virtuals  map[string]models.Virtual
@@ -58,7 +60,7 @@ func (s *vrStore) GetVirtual(_ context.Context, name string) (*models.Virtual, e
 	defer s.mu.Unlock()
 	v, ok := s.virtuals[name]
 	if !ok {
-		return nil, errors.New("no such virtual")
+		return nil, pgx.ErrNoRows
 	}
 	return &v, nil
 }
@@ -83,10 +85,15 @@ func (s *vrStore) VirtualRPMRepodata(_ context.Context, name string) (*provider.
 	return nil, nil
 }
 
-func (s *vrStore) ClaimVirtualRPMRepodataBuild(_ context.Context, name, fp, owner string, _ time.Duration) (bool, error) {
+func (s *vrStore) ClaimVirtualRPMRepodataBuild(_ context.Context, name, fp, published, owner string, _ time.Duration) (bool, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	if s.lease[name] != "" || (s.set[name] != nil && s.set[name].Fingerprint == fp) {
+	cur := s.set[name]
+	var stored string
+	if cur != nil {
+		stored = cur.Fingerprint
+	}
+	if s.lease[name] != "" || stored != published || (cur != nil && !cur.Invalidated && cur.Fingerprint == fp) {
 		return false, nil
 	}
 	s.claims++
@@ -132,7 +139,7 @@ func (s *vrStore) InvalidateVirtualRPMRepodata(_ context.Context, name, hash str
 	s.mu.Lock()
 	defer s.mu.Unlock()
 	if p := s.set[name]; p != nil && (hash == p.Repomd || hash == p.Primary || hash == p.Filelists || hash == p.Other) {
-		p.Fingerprint = ""
+		p.Invalidated = true
 		return true, nil
 	}
 	return false, nil
@@ -515,7 +522,9 @@ func TestVirtualRPMRepodataLostSince(t *testing.T) {
 	}{
 		{"unbuilt", nil, nil},
 		{"fed", &provider.RPMRepodataIndex{Fingerprint: fed}, []string{"b"}},
-		{"invalidated", &provider.RPMRepodataIndex{}, nil},
+		{"invalidated", &provider.RPMRepodataIndex{Fingerprint: fed, Invalidated: true}, []string{"b"}},
+		{"empty", &provider.RPMRepodataIndex{}, []string{"b", "c"}},
+		{"older version", &provider.RPMRepodataIndex{Fingerprint: "v0\ns0 a\n"}, []string{"b", "c"}},
 		{"cold start", &provider.RPMRepodataIndex{Fingerprint: rpmSnapshot{{name: "a", state: "s0"}, {name: "b"}}.fingerprint()}, nil},
 	} {
 		if got := snap.lostSince(tc.pub); strings.Join(got, ",") != strings.Join(tc.want, ",") {
@@ -524,7 +533,25 @@ func TestVirtualRPMRepodataLostSince(t *testing.T) {
 	}
 }
 
+// TestVirtualRPMRepodataMemberPublishWakesWithoutSweep drives a member publish
+// through the hook Run registers, and checks Run unregisters it on stop.
 func TestVirtualRPMRepodataMemberPublishWakesWithoutSweep(t *testing.T) {
+	var mu sync.Mutex
+	var hook func(string)
+	var unregistered bool
+	orig := onPublish
+	onPublish = func(f func(string)) func() {
+		mu.Lock()
+		defer mu.Unlock()
+		hook = f
+		return func() {
+			mu.Lock()
+			defer mu.Unlock()
+			unregistered = true
+		}
+	}
+	t.Cleanup(func() { onPublish = orig })
+
 	store := newVRStore(rpmVirtual("v", "a", "l"))
 	p := newVRPod(t, store)
 	p.b.every, p.b.debounce = time.Hour, time.Millisecond
@@ -534,12 +561,156 @@ func TestVirtualRPMRepodataMemberPublishWakesWithoutSweep(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan struct{})
 	go func() { defer close(done); p.b.Run(ctx) }()
-	defer func() { cancel(); <-done }()
 
 	awaitVirtualPrimary(t, p, "l/Packages/bar-1.rpm")
 	p.publishLocal("l", pkgXML("bar", "2"))
-	p.b.MemberPublished(ctx, "l")
+	mu.Lock()
+	published := hook
+	mu.Unlock()
+	if published == nil {
+		t.Fatal("Run registered no publish hook")
+	}
+	published("l")
 	awaitVirtualPrimary(t, p, "l/Packages/bar-2.rpm")
+
+	cancel()
+	<-done
+	mu.Lock()
+	defer mu.Unlock()
+	if !unregistered {
+		t.Fatal("Run left its publish hook registered after stopping")
+	}
+}
+
+func TestVirtualRPMRepodataMemberPublishedIsWaitedFor(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "l"))
+	p := newVRPod(t, store)
+	p.b.debounce = time.Hour
+	p.b.MemberPublished(context.Background(), "l")
+	p.b.wait()
+	if _, ok := p.b.nextDue(); !ok {
+		t.Fatal("wait returned before the member publish woke its virtual")
+	}
+}
+
+func TestVirtualRPMRepodataMemberPublishedAfterStopIsDropped(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "l"))
+	p := newVRPod(t, store)
+	p.b.every, p.b.debounce = time.Hour, time.Hour
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan struct{})
+	go func() { defer close(done); p.b.Run(ctx) }()
+	cancel()
+	<-done
+
+	p.b.MemberPublished(context.Background(), "l")
+	p.b.wait()
+	if _, ok := p.b.nextDue(); ok {
+		t.Fatal("a member publish after Run stopped still woke a virtual")
+	}
+}
+
+// TestVirtualRPMRepodataInvalidatedKeepsFedMembers checks invalidation keeps
+// the record of who fed the set: with a feeding member down the set is kept,
+// and it rebuilds once that member is back.
+func TestVirtualRPMRepodataInvalidatedKeepsFedMembers(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "b"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.proxied("b", pkgXML("bar", "1"))
+	p.sweep()
+	before, _ := store.VirtualRPMRepodata(context.Background(), "v")
+
+	if ok, _ := store.InvalidateVirtualRPMRepodata(context.Background(), "v", before.Primary); !ok {
+		t.Fatal("invalidate by the current primary failed")
+	}
+	p.setDown("a", true)
+	p.sweep()
+	after, _ := store.VirtualRPMRepodata(context.Background(), "v")
+	if claims, publishes, _ := store.counts(); claims != 1 || publishes != 1 || after.Primary != before.Primary || after.Fingerprint != before.Fingerprint {
+		t.Fatalf("claims=%d publishes=%d; set changed while a member that fed it is down", claims, publishes)
+	}
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm", "b/Packages/bar-1.rpm")
+
+	p.setDown("a", false)
+	p.sweep()
+	rebuilt, _ := store.VirtualRPMRepodata(context.Background(), "v")
+	if claims, _, _ := store.counts(); claims != 2 || rebuilt.Invalidated {
+		t.Fatalf("claims=%d invalidated=%v, want the invalidated set rebuilt once all members are ready", claims, rebuilt.Invalidated)
+	}
+}
+
+// TestVirtualRPMRepodataUnreadableFingerprintKeepsSet checks a set published
+// under another fingerprint version is not shrunk while any member is down.
+func TestVirtualRPMRepodataUnreadableFingerprintKeepsSet(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a", "b"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.proxied("b", pkgXML("bar", "1"))
+	p.sweep()
+	store.mu.Lock()
+	store.set["v"].Fingerprint = "v0\nold a\nold b\n"
+	store.mu.Unlock()
+
+	p.setDown("a", true)
+	p.sweep()
+	if claims, _, _ := store.counts(); claims != 1 {
+		t.Fatalf("claims=%d, want the set kept while a member is down", claims)
+	}
+	p.setDown("a", false)
+	p.sweep()
+	if claims, _, _ := store.counts(); claims != 2 {
+		t.Fatalf("claims=%d, want a rebuild under the current version once all members are ready", claims)
+	}
+}
+
+// raceStore publishes another replica's set right after refresh reads the
+// published one, before its claim.
+type raceStore struct {
+	*vrStore
+	once sync.Once
+}
+
+func (s *raceStore) VirtualRPMRepodata(ctx context.Context, name string) (*provider.RPMRepodataIndex, error) {
+	cur, err := s.vrStore.VirtualRPMRepodata(ctx, name)
+	s.once.Do(func() {
+		s.mu.Lock()
+		defer s.mu.Unlock()
+		s.set[name] = &provider.RPMRepodataIndex{Fingerprint: "newer", Repomd: "sha256:newer"}
+	})
+	return cur, err
+}
+
+func TestVirtualRPMRepodataClaimRequiresSetItJudged(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.b.store = &raceStore{vrStore: store}
+
+	p.sweep()
+	if claims, _, _ := store.counts(); claims != 0 {
+		t.Fatalf("claims=%d, want none over a set published after refresh read", claims)
+	}
+	if got, _ := store.VirtualRPMRepodata(context.Background(), "v"); got.Fingerprint != "newer" {
+		t.Fatalf("fingerprint = %q, want the newer set kept", got.Fingerprint)
+	}
+}
+
+func TestVirtualRPMRepodataDeletedVirtualWakeIsSilent(t *testing.T) {
+	var logs bytes.Buffer
+	orig := slog.Default()
+	slog.SetDefault(slog.New(slog.NewTextHandler(&logs, nil)))
+	t.Cleanup(func() { slog.SetDefault(orig) })
+	store := newVRStore()
+	p := newVRPod(t, store)
+	p.b.debounce = 0
+	p.b.Wake("gone")
+	p.b.drainDue(context.Background())
+	p.b.wait()
+	if claims, _, _ := store.counts(); claims != 0 || logs.Len() != 0 {
+		t.Fatalf("claims=%d logs=%q for a deleted virtual's wake", claims, logs.String())
+	}
 }
 
 func awaitVirtualPrimary(t *testing.T, p *vrPod, href string) {

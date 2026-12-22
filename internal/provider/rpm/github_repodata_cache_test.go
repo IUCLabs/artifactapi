@@ -878,8 +878,8 @@ func TestCacheEmptyUsesFingerprint(t *testing.T) {
 
 func TestSharedRepodataPublishNotifies(t *testing.T) {
 	var got []string
-	OnPublish(func(repo string) { got = append(got, repo) })
-	t.Cleanup(func() { OnPublish(nil) })
+	unregister := OnPublish(func(repo string) { got = append(got, repo) })
+	t.Cleanup(unregister)
 	store, blobs, remote := newSharedFixture(t)
 	r := newReplica(store, blobs)
 	r.s.refreshRepodata(context.Background(), remote)

@@ -14,6 +14,7 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -84,30 +85,15 @@ func TestMain(m *testing.M) {
 	}
 	testSrv = srv
 	bgCtx, bgCancel := context.WithCancel(ctx)
-	bgDone := make(chan struct{})
-	helmDone := make(chan struct{})
-	go func() {
-		srv.rpmLocal.Run(bgCtx)
-		close(bgDone)
-	}()
-	go func() {
-		srv.helmIndex.Run(bgCtx)
-		close(helmDone)
-	}()
-	virtDone := make(chan struct{})
-	go func() {
-		srv.rpmVirtual.Run(bgCtx)
-		close(virtDone)
-	}()
+	var bgWG sync.WaitGroup
+	startLoops(bgCtx, &bgWG, srv.builders()...)
 	testTS = httptest.NewServer(srv.router)
 	upstream = httptest.NewServer(http.HandlerFunc(mockUpstream))
 
 	code := m.Run()
 
 	bgCancel()
-	<-bgDone
-	<-helmDone
-	<-virtDone
+	bgWG.Wait()
 	testTS.Close()
 	upstream.Close()
 	termMinio()

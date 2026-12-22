@@ -407,21 +407,27 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	}()
 	go s.gc.Run(ctx)
 	go s.syncer.Run(ctx)
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		s.rpmLocal.Run(ctx)
-	}()
-	wg.Add(1)
-	go func() {
-		defer wg.Done()
-		s.helmIndex.Run(ctx)
-		s.rpmVirtual.Run(ctx)
-	}()
+	startLoops(ctx, &wg, s.builders()...)
 	go s.debSyncer.Run(ctx)
 	go s.alpineSyncer.Run(ctx)
 	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
 	return wg.Wait, nil
+}
+
+// builders are the repodata and index loops; each blocks until ctx ends.
+func (s *Server) builders() []func(context.Context) {
+	return []func(context.Context){s.rpmLocal.Run, s.helmIndex.Run, s.rpmVirtual.Run}
+}
+
+// startLoops runs each loop in its own goroutine tracked by wg.
+func startLoops(ctx context.Context, wg *sync.WaitGroup, loops ...func(context.Context)) {
+	for _, run := range loops {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			run(ctx)
+		}()
+	}
 }
 
 const metricsRefreshInterval = 15 * time.Minute

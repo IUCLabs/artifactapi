@@ -47,6 +47,7 @@ type RPMRepodataStore interface {
 	GetVirtual(ctx context.Context, name string) (*models.Virtual, error)
 	RPMMetadataFingerprint(ctx context.Context, repoName string) (count, generation int64, err error)
 	RPMRepodata(ctx context.Context, remoteName string) (*provider.RPMRepodataIndex, error)
+	InvalidateRPMRepodata(ctx context.Context, remoteName, hash string) (bool, error)
 	VirtualRPMRepodata(ctx context.Context, virtualName string) (*provider.RPMRepodataIndex, error)
 	ClaimVirtualRPMRepodataBuild(ctx context.Context, virtualName, fingerprint, published, owner string, lease time.Duration) (bool, error)
 	PublishVirtualRPMRepodata(ctx context.Context, virtualName, owner string, idx provider.RPMRepodataIndex) (bool, error)
@@ -102,6 +103,8 @@ type RPMRepodata struct {
 	every    time.Duration
 	coldWait time.Duration
 	debounce time.Duration
+	// wakeMember asks a shared member's own builder to rebuild it.
+	wakeMember func(models.Remote)
 
 	mu      sync.Mutex
 	pending map[string]time.Time
@@ -118,18 +121,19 @@ type RPMRepodata struct {
 // e serves rpm virtuals' repodata from the shared cache.
 func NewRPMRepodata(e *Engine, store RPMRepodataStore, blobs rpm.RepodataBlobs) *RPMRepodata {
 	b := &RPMRepodata{
-		engine:   e,
-		store:    store,
-		blobs:    blobs,
-		cache:    rpm.NewRepodataCache(blobs, rpm.LeaseOwner()),
-		every:    rpmRepodataEvery,
-		coldWait: rpmColdWait,
-		debounce: rpmWakeDebounce,
-		pending:  map[string]time.Time{},
-		signal:   make(chan struct{}, 1),
-		running:  map[string]bool{},
-		again:    map[string]bool{},
-		slots:    make(chan struct{}, rpmBuildWorkers),
+		engine:     e,
+		store:      store,
+		blobs:      blobs,
+		cache:      rpm.NewRepodataCache(blobs, rpm.LeaseOwner()),
+		every:      rpmRepodataEvery,
+		coldWait:   rpmColdWait,
+		debounce:   rpmWakeDebounce,
+		wakeMember: rpm.WakeRepodata,
+		pending:    map[string]time.Time{},
+		signal:     make(chan struct{}, 1),
+		running:    map[string]bool{},
+		again:      map[string]bool{},
+		slots:      make(chan struct{}, rpmBuildWorkers),
 	}
 	e.rpmRepodata = b
 	return b
@@ -256,7 +260,7 @@ func (b *RPMRepodata) drainDue(ctx context.Context) {
 			continue
 		}
 		if v.PackageType == models.PackageRPM {
-			b.start(ctx, *v)
+			b.start(ctx, *v, true)
 		}
 	}
 }
@@ -272,17 +276,20 @@ func (b *RPMRepodata) sweep(ctx context.Context) {
 	}
 	for _, v := range virts {
 		if v.PackageType == models.PackageRPM {
-			b.start(ctx, v)
+			b.start(ctx, v, false)
 		}
 	}
 }
 
-// start refreshes v on a worker slot. A virtual already refreshing is woken
-// again once it finishes, so a change seen mid-build is never lost.
-func (b *RPMRepodata) start(ctx context.Context, v models.Virtual) {
+// start refreshes v on a worker slot. A virtual woken while already refreshing
+// is woken again once it finishes, so a change seen mid-build is never lost; a
+// sweep finding it running is left to the next sweep.
+func (b *RPMRepodata) start(ctx context.Context, v models.Virtual, woken bool) {
 	b.mu.Lock()
 	if b.running[v.Name] {
-		b.again[v.Name] = true
+		if woken {
+			b.again[v.Name] = true
+		}
 		b.mu.Unlock()
 		return
 	}
@@ -352,7 +359,9 @@ type rpmMemberSnap struct {
 	remote *models.Remote
 	shared *provider.RPMRepodataIndex
 	repomd []byte
-	state  string
+	// empty marks a synced github_rpm member with no packages.
+	empty bool
+	state string
 }
 
 func (m rpmMemberSnap) ready() bool { return m.state != "" }
@@ -405,7 +414,7 @@ func fedMembers(fp string) (map[string]bool, bool) {
 
 // sharedMember mirrors the database's sharedRepodataRemote.
 func sharedMember(r *models.Remote) bool {
-	return r.CacheRepodata || (r.RepoType == models.RepoTypeLocal && r.PackageType == models.PackageRPM)
+	return (r.PackageType == models.PackageGitHubRPM && r.CacheRepodata) || (r.RepoType == models.RepoTypeLocal && r.PackageType == models.PackageRPM)
 }
 
 func memberState(repomdHash string, bases []string) string {
@@ -424,6 +433,7 @@ func (b *RPMRepodata) snapshot(ctx context.Context, v models.Virtual) rpmSnapsho
 			m, err := b.memberSnap(ctx, name)
 			switch {
 			case errors.Is(err, errMemberGone):
+				slog.Warn("rpm virtual repodata: member remote does not exist, leaving it out", "virtual", v.Name, "member", name)
 				gone[i] = true
 			case err != nil:
 				slog.Warn("rpm virtual repodata: member not ready", "virtual", v.Name, "member", name, "error", err)
@@ -474,9 +484,10 @@ func (b *RPMRepodata) memberSnap(ctx context.Context, name string) (rpmMemberSna
 		if err != nil {
 			return m, err
 		}
-		if count == 0 {
+		if gen == 0 {
 			return m, fmt.Errorf("no metadata synced yet")
 		}
+		m.empty = count == 0
 		m.state = memberState(fmt.Sprintf("rows:%d:%d", count, gen), remote.UpstreamPool())
 		return m, nil
 	}
@@ -509,6 +520,8 @@ func (b *RPMRepodata) build(ctx context.Context, v models.Virtual, snap rpmSnaps
 			var rm *RPMMember
 			var err error
 			switch {
+			case m.empty:
+				rm = &RPMMember{RemoteName: m.name, Bases: m.remote.UpstreamPool(), Data: map[string][]byte{}}
 			case m.shared != nil:
 				rm, err = b.sharedRPMMember(mctx, m)
 			case m.repomd == nil:
@@ -566,6 +579,7 @@ func (b *RPMRepodata) sharedRPMMember(ctx context.Context, m rpmMemberSnap) (*RP
 	}
 	repomd, err := read(m.shared.Repomd)
 	if err != nil {
+		b.memberBlobFailed(ctx, m, m.shared.Repomd, err)
 		return nil, fmt.Errorf("repomd.xml: %w", err)
 	}
 	_, ts, err := parseRepomd(repomd)
@@ -576,6 +590,7 @@ func (b *RPMRepodata) sharedRPMMember(ctx context.Context, m rpmMemberSnap) (*RP
 	for t, hash := range map[string]string{"primary": m.shared.Primary, "filelists": m.shared.Filelists, "other": m.shared.Other} {
 		raw, err := read(hash)
 		if err != nil {
+			b.memberBlobFailed(ctx, m, hash, err)
 			return nil, fmt.Errorf("%s: %w", t, err)
 		}
 		if data[t], err = decompress(t+".xml.gz", raw); err != nil {
@@ -583,6 +598,21 @@ func (b *RPMRepodata) sharedRPMMember(ctx context.Context, m rpmMemberSnap) (*RP
 		}
 	}
 	return &RPMMember{RemoteName: m.name, Bases: m.remote.UpstreamPool(), Timestamp: ts, Data: data}, nil
+}
+
+// memberBlobFailed invalidates a member's set when one of its blobs is gone, so
+// it reads not ready until its own builder, woken here, republishes it; that
+// publish wakes this virtual again.
+func (b *RPMRepodata) memberBlobFailed(ctx context.Context, m rpmMemberSnap, hash string, err error) {
+	if !errors.Is(err, rpm.ErrRepodataBlobMissing) {
+		return
+	}
+	ictx, cancel := context.WithTimeout(context.WithoutCancel(ctx), rpmDBTimeout)
+	defer cancel()
+	if _, ierr := b.store.InvalidateRPMRepodata(ictx, m.name, hash); ierr != nil {
+		slog.Warn("rpm virtual repodata: invalidate member repodata", "member", m.name, "error", ierr)
+	}
+	b.wakeMember(*m.remote)
 }
 
 // serve streams a file of name's published set, never building it.

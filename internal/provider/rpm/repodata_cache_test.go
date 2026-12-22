@@ -5,12 +5,14 @@ import (
 	"errors"
 	"net/http"
 	"net/http/httptest"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
 	"time"
 
 	"github.com/IUCLabs/artifactapi/internal/provider"
+	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
 // fakeSets is a name-keyed RepodataSets whose claim, like a virtual's, is due
@@ -390,5 +392,44 @@ func TestOnPublishUnregisterClearsOnlyItsOwn(t *testing.T) {
 	notifyPublished("b")
 	if strings.Join(got, ",") != "new:a" {
 		t.Fatalf("notified %v, want only the live registration before it unregistered", got)
+	}
+}
+
+func TestWakeRepodataReachesTheMembersBuilder(t *testing.T) {
+	p, err := provider.Get(models.PackageRPM)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rp := p.(*Provider)
+	b := NewLocalRepodata(nil, nil)
+	b.debounce = time.Hour
+	rp.local.Store(b)
+	t.Cleanup(func() { rp.local.Store(nil) })
+
+	s := &Syncer{jobs: make(chan syncJob, 1), active: map[string]bool{}, primes: map[string]bool{}}
+	orig := gitHubProvider.syncer
+	gitHubProvider.syncer = s
+	t.Cleanup(func() { gitHubProvider.syncer = orig })
+
+	WakeRepodata(models.Remote{Name: "l", RepoType: models.RepoTypeLocal, PackageType: models.PackageRPM})
+	WakeRepodata(models.Remote{Name: "u", PackageType: models.PackageGitHubRPM})
+	WakeRepodata(models.Remote{Name: "g", PackageType: models.PackageGitHubRPM, CacheRepodata: true})
+	WakeRepodata(models.Remote{Name: "r", RepoType: models.RepoTypeRemote, PackageType: models.PackageRPM, CacheRepodata: true})
+
+	if got := b.pendingRepos(); !slices.Equal(got, []string{"l"}) {
+		t.Fatalf("local builder woken for %v, want [l]", got)
+	}
+	select {
+	case job := <-s.jobs:
+		if job.remote.Name != "g" || job.prime {
+			t.Fatalf("syncer job %+v, want a plain sync of g", job)
+		}
+	default:
+		t.Fatal("github_rpm syncer not woken")
+	}
+	select {
+	case job := <-s.jobs:
+		t.Fatalf("unexpected syncer job for %q", job.remote.Name)
+	default:
 	}
 }

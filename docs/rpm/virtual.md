@@ -37,8 +37,10 @@ as [local rpm](local.md#repodata) and the github_rpm
   `cache_repodata` github_rpm remote, the `rpm_metadata` row count and
   generation of any other github_rpm remote (both database reads), or the
   `repomd.xml` of a proxied member (fetched through the member's own route, 20
-  second limit). A shared member whose own set is invalidated, or a github_rpm
-  remote not yet synced, is not ready.
+  second limit). A proxied rpm remote is always read through its route, even
+  with `cache_repodata` set. A shared member whose own set is invalidated, or
+  a github_rpm remote that has never synced, is not ready; a synced github_rpm
+  remote with no packages is ready and adds nothing.
   The member list, its order and each member's state make the virtual's
   fingerprint; when it differs from the published set's, one replica claims the
   build lease, merges and publishes. Up to 4 virtuals refresh at once per
@@ -48,13 +50,18 @@ as [local rpm](local.md#repodata) and the github_rpm
   about 1.5 seconds later rather than at the next check. Other replicas pick
   the change up at their next check.
 - A member whose remote no longer exists is left out, as if removed from
-  `members`.
+  `members`, and a warning is logged.
 - A build reads shared members' files from the blob store and other members'
   files through their own routes (in parallel with `parallel_fetch`), each
   member within 3 minutes. A failed build keeps the current set and backs off
   from 30 seconds up to 10 minutes before retrying the same fingerprint; a
   changed fingerprint builds at once. A crashed builder's lease expires after
   5 minutes.
+- When a shared member's file is missing from the blob store, the build
+  invalidates that member's set and wakes its builder on this replica (the
+  local repodata builder, or the github_rpm syncer). The member reads not
+  ready until it republishes, and its publish then rebuilds the virtual, with
+  no request to the member needed.
 - A member that is not ready (cold, erroring or slow) never shrinks the
   virtual: while a member that fed the published set is not ready, the set is
   kept as is, even if other members change or a missing blob forced a

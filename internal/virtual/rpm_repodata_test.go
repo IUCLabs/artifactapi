@@ -20,6 +20,7 @@ import (
 	"github.com/jackc/pgx/v5"
 
 	"github.com/IUCLabs/artifactapi/internal/provider"
+	"github.com/IUCLabs/artifactapi/internal/provider/rpm"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -153,6 +154,17 @@ func (s *vrStore) InvalidateVirtualRPMRepodata(_ context.Context, name, hash str
 	return false, nil
 }
 
+func (s *vrStore) InvalidateRPMRepodata(_ context.Context, name, hash string) (bool, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	m := s.members[name]
+	if m == nil || (hash != m.Repomd && hash != m.Primary && hash != m.Filelists && hash != m.Other) {
+		return false, nil
+	}
+	m.Generation = -1
+	return true, nil
+}
+
 func (s *vrStore) counts() (claims, publishes, released int) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -184,7 +196,7 @@ func (b *memBlobs) Open(_ context.Context, hash string) (io.ReadCloser, int64, e
 	defer b.mu.Unlock()
 	data, ok := b.m[hash]
 	if !ok {
-		return nil, 0, fmt.Errorf("%s: missing", hash)
+		return nil, 0, fmt.Errorf("%s: %w", hash, rpm.ErrRepodataBlobMissing)
 	}
 	return io.NopCloser(bytes.NewReader(data)), int64(len(data)), nil
 }
@@ -246,6 +258,7 @@ func newVRPod(t *testing.T, store *vrStore) *vrPod {
 	}
 	p.b = NewRPMRepodata(p.e, store, p.blobs)
 	p.b.coldWait = 0
+	p.b.wakeMember = func(models.Remote) {}
 	return p
 }
 
@@ -801,10 +814,19 @@ func TestVirtualRPMRepodataWakeDuringRefreshRunsAgain(t *testing.T) {
 		}
 	}
 	p.b.sweep(context.Background())
+	p.b.mu.Lock()
+	swept := p.b.again["v"]
+	p.b.mu.Unlock()
+	if swept {
+		t.Fatal("a sweep finding the refresh running queued another")
+	}
+	p.b.debounce = 0
+	p.b.Wake("v")
+	p.b.drainDue(context.Background())
 	close(release)
 	p.b.wait()
 	if _, ok := p.b.nextDue(); !ok {
-		t.Fatal("a refresh requested mid-run was dropped instead of woken again")
+		t.Fatal("a wake mid-run was dropped instead of woken again")
 	}
 }
 
@@ -910,4 +932,75 @@ func TestVirtualRPMRepodataInvalidatedMemberNotReady(t *testing.T) {
 	if _, _, released := store.counts(); released != 0 {
 		t.Fatalf("released=%d, want no failed build", released)
 	}
+}
+
+// TestVirtualRPMRepodataMissingMemberBlobRebuildsMember has a shared member's
+// published blob vanish, and checks the virtual invalidates the member so its
+// builder republishes, which wakes the virtual, with no request to the member.
+func TestVirtualRPMRepodataMissingMemberBlobRebuildsMember(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "l"))
+	p := newVRPod(t, store)
+	p.b.every, p.b.debounce = time.Hour, time.Millisecond
+	p.local("l")
+	p.publishLocal("l", pkgXML("bar", "1"))
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan struct{})
+	go func() { defer close(done); p.b.Run(ctx) }()
+	defer func() { cancel(); <-done }()
+	awaitVirtualPrimary(t, p, "l/Packages/bar-1.rpm")
+
+	p.b.wakeMember = func(r models.Remote) {
+		store.mu.Lock()
+		invalidated := store.members[r.Name].Generation < 0
+		store.mu.Unlock()
+		if !invalidated {
+			t.Errorf("member %s woken without being invalidated", r.Name)
+			return
+		}
+		go func() {
+			p.publishLocal(r.Name, pkgXML("bar", "2"))
+			p.b.MemberPublished(ctx, r.Name)
+		}()
+	}
+	p.publishLocal("l", pkgXML("bar", "2"))
+	store.mu.Lock()
+	primary := store.members["l"].Primary
+	store.mu.Unlock()
+	p.blobs.mu.Lock()
+	delete(p.blobs.m, primary)
+	p.blobs.mu.Unlock()
+	p.b.MemberPublished(ctx, "l")
+
+	awaitVirtualPrimary(t, p, "l/Packages/bar-2.rpm")
+}
+
+func TestVirtualRPMRepodataEmptySyncedMetadataMemberIsReady(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "g"))
+	p := newVRPod(t, store)
+	p.githubRPM("g", 3)
+	p.sweep()
+	_, primary := p.primary("v")
+	wantLocations(t, primary)
+	if got := p.memberFetches(); got != 0 {
+		t.Fatalf("member fetches = %d, want an empty member merged without fetching", got)
+	}
+
+	store.setVirtual(rpmVirtual("v", "g", "a"))
+	p.proxied("a", pkgXML("foo", "1"))
+	p.sweep()
+	_, primary = p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm")
+}
+
+func TestVirtualRPMRepodataProxiedMemberWithCacheRepodataIsNotShared(t *testing.T) {
+	store := newVRStore(rpmVirtual("v", "a"))
+	p := newVRPod(t, store)
+	p.proxied("a", pkgXML("foo", "1"))
+	p.mu.Lock()
+	p.remotes["a"].CacheRepodata = true
+	p.mu.Unlock()
+	p.sweep()
+	_, primary := p.primary("v")
+	wantLocations(t, primary, "a/Packages/foo-1.rpm")
 }

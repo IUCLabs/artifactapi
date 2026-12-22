@@ -92,7 +92,8 @@ type RepodataBlobs interface {
 	Open(ctx context.Context, hash string) (io.ReadCloser, int64, error)
 }
 
-var errRepodataBlobMissing = errors.New("repodata blob missing")
+// ErrRepodataBlobMissing is wrapped by Open when a blob is gone from the store.
+var ErrRepodataBlobMissing = errors.New("repodata blob missing")
 
 type blobRecorder interface {
 	UpsertRecentBlob(ctx context.Context, contentHash, s3Key string, sizeBytes int64, contentType string) error
@@ -128,7 +129,7 @@ func (b *s3RepodataBlobs) Open(ctx context.Context, hash string) (io.ReadCloser,
 	rc, info, err := b.s3.RequestPath().Download(ctx, storage.BlobKey(strings.TrimPrefix(hash, "sha256:")))
 	if err != nil {
 		if storage.IsNoSuchKey(err) {
-			return nil, 0, fmt.Errorf("%s: %w", hash, errRepodataBlobMissing)
+			return nil, 0, fmt.Errorf("%s: %w", hash, ErrRepodataBlobMissing)
 		}
 		return nil, 0, err
 	}
@@ -163,6 +164,23 @@ func OnPublish(f func(repo string)) (unregister func()) {
 func notifyPublished(repo string) {
 	if f := onPublish.Load(); f != nil {
 		(*f)(repo)
+	}
+}
+
+// WakeRepodata asks this process's builder of remote's shared repodata to
+// rebuild it soon. It does nothing when no builder runs here.
+func WakeRepodata(remote models.Remote) {
+	switch {
+	case remote.RepoType == models.RepoTypeLocal && remote.PackageType == models.PackageRPM:
+		if p, err := provider.Get(models.PackageRPM); err == nil {
+			if rp, ok := p.(*Provider); ok {
+				rp.local.Load().Wake(remote.Name)
+			}
+		}
+	case remote.PackageType == models.PackageGitHubRPM && remote.CacheRepodata:
+		if s := gitHubProvider.syncer; s != nil {
+			s.enqueue(remote, false)
+		}
 	}
 }
 
@@ -254,7 +272,7 @@ func (c *RepodataCache) Serve(w http.ResponseWriter, r *http.Request, client con
 	body, size, err := c.blobs.Open(octx, hash)
 	if err != nil {
 		slog.Warn("rpm repodata: open shared repodata", "repo", name, "error", err)
-		if errors.Is(err, errRepodataBlobMissing) {
+		if errors.Is(err, ErrRepodataBlobMissing) {
 			if current, _ := file.pick(cur); hash != current {
 				http.Error(w, "not found", http.StatusNotFound)
 				return

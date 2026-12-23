@@ -87,6 +87,11 @@ type Config struct {
 	OIDCAudiences []string
 	// AuthUploads extends that auth to local repo uploads, deletes and evictions.
 	AuthUploads bool
+
+	// ShutdownDrainDelay keeps serving with /ready failing after SIGTERM so endpoints and proxies drop the pod.
+	ShutdownDrainDelay time.Duration
+	// ShutdownTimeout bounds how long in-flight requests may run once the listener closes.
+	ShutdownTimeout time.Duration
 }
 
 func (c *Config) DatabaseDSN() string {
@@ -180,6 +185,15 @@ func Load() (*Config, error) {
 		return nil, fmt.Errorf("ARTIFACTAPI_OIDC_ISSUER is required when ARTIFACTAPI_AUTH_UPLOADS is set")
 	}
 
+	drainDelay, err := seconds("SHUTDOWN_DRAIN_DELAY", "10s", false)
+	if err != nil {
+		return nil, err
+	}
+	shutdownTimeout, err := seconds("SHUTDOWN_TIMEOUT", "20s", true)
+	if err != nil {
+		return nil, err
+	}
+
 	cfg := &Config{
 		ListenAddr:  getenv("LISTEN_ADDR", ":8000"),
 		MetricsAddr: getenv("METRICS_ADDR", ":9090"),
@@ -228,6 +242,9 @@ func Load() (*Config, error) {
 		OIDCIssuer:    oidcIssuer,
 		OIDCAudiences: oidcAudiences,
 		AuthUploads:   authUploads,
+
+		ShutdownDrainDelay: drainDelay,
+		ShutdownTimeout:    shutdownTimeout,
 	}
 
 	return cfg, nil
@@ -244,6 +261,26 @@ func wholeMillis(key, def string) (time.Duration, error) {
 	d, err := time.ParseDuration(getenv(key, def))
 	if err != nil || d%time.Millisecond != 0 {
 		return 0, fmt.Errorf("invalid %s: must be a duration in whole milliseconds", key)
+	}
+	return d, nil
+}
+
+// seconds parses a Go duration or a bare integer number of seconds.
+func seconds(key, def string, positive bool) (time.Duration, error) {
+	v := strings.TrimSpace(getenv(key, def))
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		n, aerr := strconv.Atoi(v)
+		if aerr != nil {
+			return 0, fmt.Errorf("invalid %s: %q is not a duration (e.g. 30s) or whole seconds", key, v)
+		}
+		d = time.Duration(n) * time.Second
+	}
+	if d < 0 {
+		return 0, fmt.Errorf("invalid %s: %q must not be negative", key, v)
+	}
+	if positive && d == 0 {
+		return 0, fmt.Errorf("invalid %s: must be greater than zero", key)
 	}
 	return d, nil
 }

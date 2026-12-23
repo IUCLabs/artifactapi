@@ -12,7 +12,15 @@ import (
 )
 
 // postShutdownBudget bounds stopping workers and closing connections once the HTTP server has stopped.
-const postShutdownBudget = 5 * time.Second
+const postShutdownBudget = 3 * time.Second
+
+// closeDeadline is closeBy, or a fresh postShutdownBudget from now if Run never set it.
+func closeDeadline(closeBy, now time.Time) time.Time {
+	if closeBy.IsZero() {
+		return now.Add(postShutdownBudget)
+	}
+	return closeBy
+}
 
 // runBefore runs f and reports whether it returned before deadline; f keeps running if not.
 func runBefore(deadline time.Time, f func()) bool {

@@ -33,6 +33,7 @@ services:
       ARTIFACTAPI_OIDC_AUDIENCE: artifactapi
       ARTIFACTAPI_AUTH_UPLOADS: "true"
       SHUTDOWN_DRAIN_DELAY: "0"
+      SHUTDOWN_TIMEOUT: "5"
     # The host port is set via ARTIFACTAPI_PORT (see scripts/docker-e2e.sh),
     # defaulting to 8000; the e2e run uses 8001 to avoid colliding with a
     # locally-running instance.

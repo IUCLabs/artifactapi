@@ -238,13 +238,15 @@ func TestLoadShutdownDurations(t *testing.T) {
 
 func TestLoadInvalidShutdownDurations(t *testing.T) {
 	for name, env := range map[string]map[string]string{
-		"drain garbage":    {"SHUTDOWN_DRAIN_DELAY": "soon"},
-		"drain negative":   {"SHUTDOWN_DRAIN_DELAY": "-1s"},
-		"drain fractional": {"SHUTDOWN_DRAIN_DELAY": "1.5"},
-		"timeout empty":    {"SHUTDOWN_TIMEOUT": ""},
-		"timeout zero":     {"SHUTDOWN_TIMEOUT": "0"},
-		"timeout negative": {"SHUTDOWN_TIMEOUT": "-30"},
-		"timeout overflow": {"SHUTDOWN_TIMEOUT": "9223372037"},
+		"drain garbage":             {"SHUTDOWN_DRAIN_DELAY": "soon"},
+		"drain negative":            {"SHUTDOWN_DRAIN_DELAY": "-1s"},
+		"drain fractional":          {"SHUTDOWN_DRAIN_DELAY": "1.5"},
+		"timeout empty":             {"SHUTDOWN_TIMEOUT": ""},
+		"timeout zero":              {"SHUTDOWN_TIMEOUT": "0"},
+		"timeout negative":          {"SHUTDOWN_TIMEOUT": "-30"},
+		"timeout overflow":          {"SHUTDOWN_TIMEOUT": "9223372037"},
+		"drain negative overflow":   {"SHUTDOWN_DRAIN_DELAY": "-9223372037"},
+		"timeout negative overflow": {"SHUTDOWN_TIMEOUT": "-18446744073"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for k, v := range env {

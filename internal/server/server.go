@@ -367,11 +367,7 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 // Close releases the database pool and Redis client; call it after Run returns.
 // It shares Run's post-shutdown budget, so it may return before they are closed.
 func (s *Server) Close() {
-	by := s.closeBy
-	if by.IsZero() {
-		by = time.Now().Add(postShutdownBudget)
-	}
-	if !runBefore(by, func() {
+	if !runBefore(closeDeadline(s.closeBy, time.Now()), func() {
 		s.db.Close()
 		if err := s.cache.Close(); err != nil {
 			slog.Warn("closing redis", "error", err)

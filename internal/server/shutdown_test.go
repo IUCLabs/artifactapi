@@ -132,6 +132,28 @@ func TestRunBefore(t *testing.T) {
 	}
 }
 
+func TestCloseDeadline(t *testing.T) {
+	now := time.Now()
+	if got := closeDeadline(time.Time{}, now); !got.Equal(now.Add(postShutdownBudget)) {
+		t.Errorf("zero closeBy: got %v, want a fresh budget %v", got, now.Add(postShutdownBudget))
+	}
+
+	expired := now.Add(-time.Second)
+	by := closeDeadline(expired, now)
+	if !by.Equal(expired) {
+		t.Fatalf("set closeBy: got %v, want %v", by, expired)
+	}
+	release := make(chan struct{})
+	defer close(release)
+	start := time.Now()
+	if runBefore(by, func() { <-release }) {
+		t.Error("expired closeBy should not wait for the closers")
+	}
+	if elapsed := time.Since(start); elapsed > 500*time.Millisecond {
+		t.Errorf("expired closeBy waited %v", elapsed)
+	}
+}
+
 func TestShutdownWaitsForInFlightAndRefusesNewConnections(t *testing.T) {
 	entered := make(chan struct{})
 	release := make(chan struct{})

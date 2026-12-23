@@ -272,7 +272,7 @@ func seconds(key, def string, positive bool) (time.Duration, error) {
 	d, err := time.ParseDuration(v)
 	if err != nil {
 		n, aerr := strconv.ParseInt(v, 10, 64)
-		if aerr != nil || n > math.MaxInt64/int64(time.Second) {
+		if aerr != nil || n < 0 || n > math.MaxInt64/int64(time.Second) {
 			return 0, fmt.Errorf("invalid %s: %q is not a duration (e.g. 30s) or whole seconds", key, v)
 		}
 		d = time.Duration(n) * time.Second

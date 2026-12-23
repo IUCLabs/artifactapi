@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"math"
 	"os"
 	"strconv"
 	"strings"
@@ -189,7 +190,7 @@ func Load() (*Config, error) {
 	if err != nil {
 		return nil, err
 	}
-	shutdownTimeout, err := seconds("SHUTDOWN_TIMEOUT", "20s", true)
+	shutdownTimeout, err := seconds("SHUTDOWN_TIMEOUT", "15s", true)
 	if err != nil {
 		return nil, err
 	}
@@ -270,8 +271,8 @@ func seconds(key, def string, positive bool) (time.Duration, error) {
 	v := strings.TrimSpace(getenv(key, def))
 	d, err := time.ParseDuration(v)
 	if err != nil {
-		n, aerr := strconv.Atoi(v)
-		if aerr != nil {
+		n, aerr := strconv.ParseInt(v, 10, 64)
+		if aerr != nil || n > math.MaxInt64/int64(time.Second) {
 			return 0, fmt.Errorf("invalid %s: %q is not a duration (e.g. 30s) or whole seconds", key, v)
 		}
 		d = time.Duration(n) * time.Second

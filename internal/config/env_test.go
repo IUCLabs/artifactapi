@@ -37,7 +37,7 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.VaultHealthTransitProbe || cfg.VaultHealthInterval != time.Minute {
 		t.Errorf("unexpected vault health defaults: probe=%v interval=%v", cfg.VaultHealthTransitProbe, cfg.VaultHealthInterval)
 	}
-	if cfg.ShutdownDrainDelay != 10*time.Second || cfg.ShutdownTimeout != 20*time.Second {
+	if cfg.ShutdownDrainDelay != 10*time.Second || cfg.ShutdownTimeout != 15*time.Second {
 		t.Errorf("unexpected shutdown defaults: drain=%v timeout=%v", cfg.ShutdownDrainDelay, cfg.ShutdownTimeout)
 	}
 	if cfg.RedisURL != "redis://localhost:6379" || cfg.S3Bucket != "artifacts" || cfg.S3Secure {
@@ -244,6 +244,7 @@ func TestLoadInvalidShutdownDurations(t *testing.T) {
 		"timeout empty":    {"SHUTDOWN_TIMEOUT": ""},
 		"timeout zero":     {"SHUTDOWN_TIMEOUT": "0"},
 		"timeout negative": {"SHUTDOWN_TIMEOUT": "-30"},
+		"timeout overflow": {"SHUTDOWN_TIMEOUT": "9223372037"},
 	} {
 		t.Run(name, func(t *testing.T) {
 			for k, v := range env {

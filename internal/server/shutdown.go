@@ -11,6 +11,26 @@ import (
 	"time"
 )
 
+// postShutdownBudget bounds stopping workers and closing connections once the HTTP server has stopped.
+const postShutdownBudget = 5 * time.Second
+
+// runBefore runs f and reports whether it returned before deadline; f keeps running if not.
+func runBefore(deadline time.Time, f func()) bool {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		f()
+	}()
+	t := time.NewTimer(time.Until(deadline))
+	defer t.Stop()
+	select {
+	case <-done:
+		return true
+	case <-t.C:
+		return false
+	}
+}
+
 // drainState is flipped once on shutdown so /ready fails while /health keeps passing.
 type drainState struct{ draining atomic.Bool }
 

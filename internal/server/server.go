@@ -57,6 +57,7 @@ type Server struct {
 	vaultHealth  *keycrypt.Health
 	storage      storageSource
 	drain        *drainState
+	closeBy      time.Time
 }
 
 func New(cfg *config.Config, version string) (*Server, error) {
@@ -354,16 +355,30 @@ func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
 	err = serveUntilDrained(ctx, s.newHTTPServer(), ln, s.drain, s.cfg.ShutdownDrainDelay, s.cfg.ShutdownTimeout)
 	slog.Info("shutdown: stopping background workers")
 	stopBackground()
-	wait()
+	s.closeBy = time.Now().Add(postShutdownBudget)
+	if !runBefore(s.closeBy, wait) {
+		slog.Warn("shutdown: background workers still running, giving up", "budget", postShutdownBudget)
+		return err
+	}
 	slog.Info("shutdown: background workers stopped")
 	return err
 }
 
 // Close releases the database pool and Redis client; call it after Run returns.
+// It shares Run's post-shutdown budget, so it may return before they are closed.
 func (s *Server) Close() {
-	s.db.Close()
-	if err := s.cache.Close(); err != nil {
-		slog.Warn("closing redis", "error", err)
+	by := s.closeBy
+	if by.IsZero() {
+		by = time.Now().Add(postShutdownBudget)
+	}
+	if !runBefore(by, func() {
+		s.db.Close()
+		if err := s.cache.Close(); err != nil {
+			slog.Warn("closing redis", "error", err)
+		}
+	}) {
+		slog.Warn("shutdown: connections still closing, giving up", "budget", postShutdownBudget)
+		return
 	}
 	slog.Info("shutdown: connections closed")
 }

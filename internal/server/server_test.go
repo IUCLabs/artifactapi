@@ -626,8 +626,17 @@ func TestServerEvents(t *testing.T) {
 	// A timeout is expected for a streaming endpoint; the handler still ran.
 }
 
+// resetAfterRun undoes the shutdown state Run leaves on the shared testSrv.
+func resetAfterRun(t *testing.T) {
+	t.Cleanup(func() {
+		testSrv.drain.draining.Store(false)
+		testSrv.closeBy = time.Time{}
+	})
+}
+
 func TestRunOnListener(t *testing.T) {
 	requireStack(t)
+	resetAfterRun(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -662,6 +671,7 @@ func TestRunOnListener(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	requireStack(t)
+	resetAfterRun(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() { errc <- testSrv.Run(ctx) }()

@@ -59,7 +59,7 @@ func (h *drainHarness) waitDone(t *testing.T, within time.Duration) error {
 }
 
 func TestDrainReadinessFailsLivenessPasses(t *testing.T) {
-	h := startDrainHarness(t, nil, 400*time.Millisecond, time.Second)
+	h := startDrainHarness(t, nil, 2*time.Second, time.Second)
 
 	resp, err := h.get(t, "/ready")
 	if err != nil || resp.StatusCode != http.StatusOK {
@@ -91,20 +91,44 @@ func TestDrainReadinessFailsLivenessPasses(t *testing.T) {
 	if err != nil || resp.StatusCode != http.StatusOK {
 		t.Fatalf("health during drain: %v %v", resp, err)
 	}
-	if err := h.waitDone(t, 3*time.Second); err != nil {
+	if err := h.waitDone(t, 5*time.Second); err != nil {
 		t.Fatalf("serveUntilDrained: %v", err)
 	}
 }
 
 func TestDrainKeepsServingUntilDelayElapses(t *testing.T) {
-	h := startDrainHarness(t, nil, 300*time.Millisecond, time.Second)
-	h.cancel()
+	const delay = time.Second
+	h := startDrainHarness(t, nil, delay, time.Second)
 	start := time.Now()
+	h.cancel()
+	time.Sleep(delay / 10)
+	resp, err := h.get(t, "/health")
+	if err != nil || resp.StatusCode != http.StatusOK {
+		t.Fatalf("request during drain delay: %v %v", resp, err)
+	}
+	if time.Since(start) >= delay {
+		t.Fatal("request landed after the drain delay; machine too slow to check")
+	}
 	if err := h.waitDone(t, 3*time.Second); err != nil {
 		t.Fatal(err)
 	}
-	if elapsed := time.Since(start); elapsed < 300*time.Millisecond {
+	if elapsed := time.Since(start); elapsed < delay {
 		t.Errorf("returned after %v, before the drain delay", elapsed)
+	}
+}
+
+func TestRunBefore(t *testing.T) {
+	if !runBefore(time.Now().Add(time.Second), func() {}) {
+		t.Error("fast func should finish before the deadline")
+	}
+	release := make(chan struct{})
+	defer close(release)
+	start := time.Now()
+	if runBefore(time.Now().Add(50*time.Millisecond), func() { <-release }) {
+		t.Error("blocked func should miss the deadline")
+	}
+	if elapsed := time.Since(start); elapsed > 2*time.Second {
+		t.Errorf("runBefore waited %v past its deadline", elapsed)
 	}
 }
 

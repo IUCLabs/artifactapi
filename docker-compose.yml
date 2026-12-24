@@ -17,6 +17,8 @@ services:
       MINIO_SECRET_KEY: minioadmin
       MINIO_BUCKET: artifacts
       MINIO_SECURE: "false"
+      SHUTDOWN_DRAIN_DELAY: "0"
+      SHUTDOWN_TIMEOUT: "5"
     depends_on:
       postgres:
         condition: service_healthy

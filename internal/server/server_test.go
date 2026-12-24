@@ -71,6 +71,7 @@ func TestMain(m *testing.M) {
 		S3HealthInterval:      3 * time.Second,
 		S3HealthTimeout:       1500 * time.Millisecond,
 		VaultHealthInterval:   time.Minute,
+		ShutdownTimeout:       5 * time.Second,
 	}
 
 	var srv *Server
@@ -163,6 +164,9 @@ func TestServerHealthAndRoot(t *testing.T) {
 	requireStack(t)
 	if resp, _ := req(t, "GET", "/health", ""); resp.StatusCode != 200 {
 		t.Errorf("health: %d", resp.StatusCode)
+	}
+	if resp, _ := req(t, "GET", "/ready", ""); resp.StatusCode != 200 {
+		t.Errorf("ready: %d", resp.StatusCode)
 	}
 	if resp := reqNoRedirect(t, "GET", "/"); resp.StatusCode != http.StatusFound || resp.Header.Get("Location") != "/ui/" {
 		t.Errorf("root redirect: %d %q", resp.StatusCode, resp.Header.Get("Location"))
@@ -622,8 +626,17 @@ func TestServerEvents(t *testing.T) {
 	// A timeout is expected for a streaming endpoint; the handler still ran.
 }
 
+// resetAfterRun undoes the shutdown state Run leaves on the shared testSrv.
+func resetAfterRun(t *testing.T) {
+	t.Cleanup(func() {
+		testSrv.drain.draining.Store(false)
+		testSrv.closeBy = time.Time{}
+	})
+}
+
 func TestRunOnListener(t *testing.T) {
 	requireStack(t)
+	resetAfterRun(t)
 	ln, err := net.Listen("tcp", "127.0.0.1:0")
 	if err != nil {
 		t.Fatal(err)
@@ -658,6 +671,7 @@ func TestRunOnListener(t *testing.T) {
 
 func TestRun(t *testing.T) {
 	requireStack(t)
+	resetAfterRun(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	errc := make(chan error, 1)
 	go func() { errc <- testSrv.Run(ctx) }()

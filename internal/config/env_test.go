@@ -15,6 +15,7 @@ func TestLoadDefaults(t *testing.T) {
 		"MINIO_BUCKET", "MINIO_SECURE", "MINIO_REGION",
 		"S3_HEALTH_UP_THRESHOLD", "S3_HEALTH_DOWN_THRESHOLD", "S3_HEALTH_INTERVAL", "S3_HEALTH_TIMEOUT",
 		"VAULT_HEALTH_TRANSIT_PROBE", "VAULT_HEALTH_INTERVAL",
+		"SHUTDOWN_DRAIN_DELAY", "SHUTDOWN_TIMEOUT",
 	} {
 		old, ok := os.LookupEnv(k)
 		_ = os.Unsetenv(k)
@@ -35,6 +36,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 	if cfg.VaultHealthTransitProbe || cfg.VaultHealthInterval != time.Minute {
 		t.Errorf("unexpected vault health defaults: probe=%v interval=%v", cfg.VaultHealthTransitProbe, cfg.VaultHealthInterval)
+	}
+	if cfg.ShutdownDrainDelay != 10*time.Second || cfg.ShutdownTimeout != 15*time.Second {
+		t.Errorf("unexpected shutdown defaults: drain=%v timeout=%v", cfg.ShutdownDrainDelay, cfg.ShutdownTimeout)
 	}
 	if cfg.RedisURL != "redis://localhost:6379" || cfg.S3Bucket != "artifacts" || cfg.S3Secure {
 		t.Errorf("unexpected defaults: %+v", cfg)
@@ -203,6 +207,59 @@ func TestLoadInvalidVaultHealth(t *testing.T) {
 			}
 			if _, err := Load(); err == nil {
 				t.Errorf("%v must be rejected", env)
+			}
+		})
+	}
+}
+
+func TestLoadShutdownDurations(t *testing.T) {
+	for name, tc := range map[string]struct {
+		drain, timeout    string
+		wantDrain, wantTO time.Duration
+	}{
+		"go durations":      {"2500ms", "5m", 2500 * time.Millisecond, 5 * time.Minute},
+		"bare seconds":      {"30", "300", 30 * time.Second, 300 * time.Second},
+		"padded":            {" 15 ", " 1m30s ", 15 * time.Second, 90 * time.Second},
+		"drain may be zero": {"0", "1s", 0, time.Second},
+	} {
+		t.Run(name, func(t *testing.T) {
+			t.Setenv("SHUTDOWN_DRAIN_DELAY", tc.drain)
+			t.Setenv("SHUTDOWN_TIMEOUT", tc.timeout)
+			cfg, err := Load()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if cfg.ShutdownDrainDelay != tc.wantDrain || cfg.ShutdownTimeout != tc.wantTO {
+				t.Errorf("drain=%v timeout=%v, want %v %v", cfg.ShutdownDrainDelay, cfg.ShutdownTimeout, tc.wantDrain, tc.wantTO)
+			}
+		})
+	}
+}
+
+func TestLoadInvalidShutdownDurations(t *testing.T) {
+	for name, env := range map[string]map[string]string{
+		"drain garbage":             {"SHUTDOWN_DRAIN_DELAY": "soon"},
+		"drain negative":            {"SHUTDOWN_DRAIN_DELAY": "-1s"},
+		"drain fractional":          {"SHUTDOWN_DRAIN_DELAY": "1.5"},
+		"timeout empty":             {"SHUTDOWN_TIMEOUT": ""},
+		"timeout zero":              {"SHUTDOWN_TIMEOUT": "0"},
+		"timeout negative":          {"SHUTDOWN_TIMEOUT": "-30"},
+		"timeout overflow":          {"SHUTDOWN_TIMEOUT": "9223372037"},
+		"drain negative overflow":   {"SHUTDOWN_DRAIN_DELAY": "-9223372037"},
+		"timeout negative overflow": {"SHUTDOWN_TIMEOUT": "-18446744073"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			for k, v := range env {
+				t.Setenv(k, v)
+			}
+			_, err := Load()
+			if err == nil {
+				t.Fatalf("%v must be rejected", env)
+			}
+			for k := range env {
+				if !strings.Contains(err.Error(), k) {
+					t.Errorf("error %q should name %s", err, k)
+				}
 			}
 		})
 	}

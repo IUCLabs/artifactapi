@@ -422,6 +422,12 @@ additive and idempotent for the same reason; a test enforces it.
 | `ARTIFACTAPI_OIDC_ISSUER` | | OIDC issuer URL (e.g. Vault `https://vault.example.com/v1/identity/oidc`). When set, `POST /api/v2/remotes`, `POST /api/v2/virtuals`, `PUT`/`DELETE` on `/api/v2/{remotes,virtuals}/{name}` `PUT`/`PATCH`/`DELETE /api/v2/settings` and `PUT`/`DELETE /api/v2/github-apps/{name}` require a token verified against the issuer's JWKS. Unset = no auth. See [docs/common/auth.md](docs/common/auth.md) |
 | `ARTIFACTAPI_OIDC_AUDIENCE` | | Comma-separated allowed `aud` values (e.g. the Vault OIDC role's client_id). Required when `ARTIFACTAPI_OIDC_ISSUER` is set |
 | `ARTIFACTAPI_AUTH_UPLOADS` | `false` | Also require a token for every local repo write: file uploads/deletes, object evictions, `/api/v1/local` publishes and `/v2` push. Requires `ARTIFACTAPI_OIDC_ISSUER` |
+| `SHUTDOWN_DRAIN_DELAY` | `10s` | After `SIGTERM`/`SIGINT`, keep serving with `/ready` returning 503 for this long so endpoints and proxies stop routing here. Go duration or whole seconds; `0` skips the drain. See [Graceful shutdown](#graceful-shutdown) |
+| `SHUTDOWN_TIMEOUT` | `15s` | Then close the listener and wait up to this long for in-flight requests (e.g. long downloads) before cutting them. Go duration or whole seconds, greater than zero |
+
+### Graceful shutdown
+
+`GET /health` is liveness and always returns 200 while the process runs. `GET /ready` is readiness: 200 normally, 503 once shutdown starts. On the first `SIGTERM` or `SIGINT` the server flips `/ready` to 503, answers with `Connection: close`, and keeps serving for `SHUTDOWN_DRAIN_DELAY`. It then stops accepting connections and waits up to `SHUTDOWN_TIMEOUT` for in-flight requests, cutting any still open, before stopping the metrics listener and background workers and closing the database and Redis connections, which together get at most 3s. A second signal exits immediately. On Kubernetes point the readiness probe at `/ready` and set `terminationGracePeriodSeconds` to at least `SHUTDOWN_DRAIN_DELAY` + `SHUTDOWN_TIMEOUT` + 3s, or the kubelet's `SIGKILL` cuts the drain short; the defaults (28s) fit the default 30s grace period.
 
 ## Development
 

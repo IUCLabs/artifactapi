@@ -56,6 +56,8 @@ type Server struct {
 	alpineSyncer *alpine.Syncer
 	vaultHealth  *keycrypt.Health
 	storage      storageSource
+	drain        *drainState
+	closeBy      time.Time
 }
 
 func New(cfg *config.Config, version string) (*Server, error) {
@@ -173,6 +175,7 @@ func New(cfg *config.Config, version string) (*Server, error) {
 		debSyncer:    debSyncer,
 		alpineSyncer: alpineSyncer,
 		storage:      db.NewStorageLeader(),
+		drain:        &drainState{},
 	}
 
 	if h := keycrypt.NewHealth(keys, vaultHealthOptions(cfg), keycrypt.DefaultHealthTimeout); h != nil {
@@ -209,6 +212,7 @@ func loadGitHubApps(db *database.DB, cfg *config.Config) (*githubauth.Apps, keyc
 func (s *Server) routes() chi.Router {
 	r := chi.NewRouter()
 
+	r.Use(s.drain.closeWhenDraining)
 	r.Use(middleware.RequestID)
 	r.Use(metrics.Middleware)
 	// The ingress appends the peer it saw to X-Forwarded-For; entries left of it are client-supplied.
@@ -219,6 +223,7 @@ func (s *Server) routes() chi.Router {
 	r.Use(cors)
 
 	r.Get("/health", s.handleHealth)
+	r.Get("/ready", s.drain.handleReady)
 	r.Get("/", s.handleRoot)
 	r.Get("/version", s.handleVersion)
 
@@ -325,62 +330,57 @@ func (s *Server) newHTTPServer() *http.Server {
 	}
 }
 
+// Run listens on cfg.ListenAddr and serves until ctx ends, then drains (see RunOnListener).
 func (s *Server) Run(ctx context.Context) error {
-	ctx, cancel := context.WithCancel(ctx)
-	wait, err := s.startBackground(ctx)
+	ln, err := net.Listen("tcp", s.cfg.ListenAddr)
 	if err != nil {
-		cancel()
 		return err
 	}
-	defer wait()
-	defer cancel()
-
-	httpServer := s.newHTTPServer()
-
-	go func() {
-		<-ctx.Done()
-		slog.Info("shutting down server")
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
-	}()
-
-	slog.Info("starting server", "addr", s.cfg.ListenAddr)
-	if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return err
-	}
-	return nil
+	return s.RunOnListener(ctx, ln)
 }
 
+// RunOnListener serves on ln until ctx ends, then fails readiness, drains for
+// ShutdownDrainDelay, waits up to ShutdownTimeout for in-flight requests, and
+// only then stops the metrics listener and background workers.
 func (s *Server) RunOnListener(ctx context.Context, ln net.Listener) error {
-	ctx, cancel := context.WithCancel(ctx)
-	wait, err := s.startBackground(ctx)
+	bgCtx, stopBackground := context.WithCancel(context.WithoutCancel(ctx))
+	defer stopBackground()
+	wait, err := s.startBackground(bgCtx)
 	if err != nil {
-		cancel()
+		_ = ln.Close()
 		return err
 	}
-	defer wait()
-	defer cancel()
-
-	httpServer := s.newHTTPServer()
-
-	go func() {
-		<-ctx.Done()
-		shutdownCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		_ = httpServer.Shutdown(shutdownCtx)
-	}()
 
 	slog.Info("starting server", "addr", ln.Addr().String())
-	if err := httpServer.Serve(ln); err != nil && !errors.Is(err, http.ErrServerClosed) {
+	err = serveUntilDrained(ctx, s.newHTTPServer(), ln, s.drain, s.cfg.ShutdownDrainDelay, s.cfg.ShutdownTimeout)
+	slog.Info("shutdown: stopping background workers")
+	stopBackground()
+	s.closeBy = time.Now().Add(postShutdownBudget)
+	if !runBefore(s.closeBy, wait) {
+		slog.Warn("shutdown: background workers still running, giving up", "budget", postShutdownBudget)
 		return err
 	}
-	return nil
+	slog.Info("shutdown: background workers stopped")
+	return err
+}
+
+// Close releases the database pool and Redis client; call it after Run returns.
+// It shares Run's post-shutdown budget, so it may return before they are closed.
+func (s *Server) Close() {
+	if !runBefore(closeDeadline(s.closeBy, time.Now()), func() {
+		s.db.Close()
+		if err := s.cache.Close(); err != nil {
+			slog.Warn("closing redis", "error", err)
+		}
+	}) {
+		slog.Warn("shutdown: connections still closing, giving up", "budget", postShutdownBudget)
+		return
+	}
+	slog.Info("shutdown: connections closed")
 }
 
 // startBackground starts the metrics listener and background loops; the
-// returned func waits for the metrics server, refresh loop, local rpm
-// repodata builder and helm virtual index builder to stop.
+// returned func waits for all of them to stop.
 func (s *Server) startBackground(ctx context.Context) (func(), error) {
 	if err := metrics.RegisterPool(s.db.Pool.Stat); err != nil {
 		return nil, fmt.Errorf("db pool collector: %w", err)
@@ -405,12 +405,10 @@ func (s *Server) startBackground(ctx context.Context) (func(), error) {
 		defer wg.Done()
 		runMetricsRefresh(ctx, s.storage, s.refreshMetrics)
 	}()
-	go s.gc.Run(ctx)
-	go s.syncer.Run(ctx)
 	startLoops(ctx, &wg, s.builders()...)
-	go s.debSyncer.Run(ctx)
-	go s.alpineSyncer.Run(ctx)
-	go proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
+	startLoops(ctx, &wg, s.gc.Run, s.syncer.Run, s.debSyncer.Run, s.alpineSyncer.Run, func(ctx context.Context) {
+		proxy.RunStoreProbe(ctx, s.probeConfig(), s.db.GetSettings, s.store.Probe, s.cache)
+	})
 	return wg.Wait, nil
 }
 

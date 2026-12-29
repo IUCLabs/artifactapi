@@ -112,6 +112,7 @@ func TestRemoteValidateGitHubApp(t *testing.T) {
 		remote(PackageGitHubDeb, "https://api.github.com/repos/a/b"),
 		remote(PackageGitHubAlpine, "https://api.github.com/repos/a/b"),
 		remote(PackageGeneric, "https://github.com"),
+		remote(PackageGeneric, "https://raw.githubusercontent.com"),
 		remote(PackageVCS, "https://github.com"),
 		{PackageType: PackageRPM},
 	} {
@@ -127,11 +128,31 @@ func TestRemoteValidateGitHubApp(t *testing.T) {
 		"rpm":                remote(PackageRPM, "https://mirror.example.com"),
 		"generic non-github": remote(PackageGeneric, "https://example.com"),
 		"vcs gitea":          remote(PackageVCS, "https://gitea.example.com"),
+		"vcs raw":            remote(PackageVCS, "https://raw.githubusercontent.com"),
 		"local":              local,
 		"with password":      withCreds,
 	} {
 		if err := r.ValidateGitHubApp(); err == nil {
 			t.Errorf("%s: want error", name)
 		}
+	}
+}
+
+func TestIsGitHubAppHost(t *testing.T) {
+	for in, want := range map[string]bool{
+		"https://raw.githubusercontent.com":                   true,
+		"https://RAW.githubusercontent.com/owner/repo/HEAD/f": true,
+		"https://api.github.com":                              true,
+		"https://github.com":                                  true,
+		"https://objects.githubusercontent.com":               false,
+		"https://raw.githubusercontent.com.example.com":       false,
+		"https://example.com/raw.githubusercontent.com":       false,
+	} {
+		if got := IsGitHubAppHost(in); got != want {
+			t.Errorf("IsGitHubAppHost(%q) = %v, want %v", in, got, want)
+		}
+	}
+	if IsGitHubHost("https://raw.githubusercontent.com") {
+		t.Error("raw.githubusercontent.com must not be an IsGitHubHost host (process-wide credential)")
 	}
 }

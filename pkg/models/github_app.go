@@ -153,6 +153,17 @@ func IsGitHubHost(rawURL string) bool {
 	return false
 }
 
+// IsGitHubAppHost reports whether rawURL targets a host that accepts a GitHub
+// App installation token: the IsGitHubHost hosts plus raw.githubusercontent.com,
+// which serves private repository files to an authenticated request.
+func IsGitHubAppHost(rawURL string) bool {
+	if IsGitHubHost(rawURL) {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	return err == nil && strings.EqualFold(u.Hostname(), "raw.githubusercontent.com")
+}
+
 // UsesGitHub reports whether the remote makes GitHub requests that a GitHub
 // credential authenticates.
 func (r *Remote) UsesGitHub() bool {
@@ -162,7 +173,9 @@ func (r *Remote) UsesGitHub() bool {
 	switch r.PackageType {
 	case PackageGitHubRPM, PackageGitHubDeb, PackageGitHubAlpine:
 		return true
-	case PackageGeneric, PackageVCS:
+	case PackageGeneric:
+		return IsGitHubAppHost(r.BaseURL)
+	case PackageVCS:
 		return IsGitHubHost(r.BaseURL)
 	}
 	return false

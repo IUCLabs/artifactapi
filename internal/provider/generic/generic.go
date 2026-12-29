@@ -60,11 +60,13 @@ func (p *Provider) UpstreamURL(remote models.Remote, reqPath string) string {
 // AuthHeaders authenticates outbound requests. A remote github_app wins (and
 // errors on a non-GitHub host rather than falling through), then a per-remote username/password (Basic auth), then the
 // process-wide GitHub credential for GitHub hosts so private downloads work.
+// raw.githubusercontent.com takes only an explicit github_app, never the
+// process-wide credential.
 func (p *Provider) AuthHeaders(ctx context.Context, remote models.Remote) (http.Header, error) {
 	h := http.Header{}
 	github := IsGitHubHost(remote.BaseURL)
 	if remote.GitHubApp != "" {
-		if !github {
+		if !models.IsGitHubAppHost(remote.BaseURL) {
 			return nil, fmt.Errorf("remote %q: github_app %q set on non-GitHub base_url", remote.Name, remote.GitHubApp)
 		}
 		tok, err := githubauth.AppToken(ctx, githubauth.AppRegistry(), remote.GitHubApp)

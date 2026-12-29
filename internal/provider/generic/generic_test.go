@@ -131,3 +131,29 @@ func TestProvider_AuthHeaders_GitHubAppWins(t *testing.T) {
 		t.Fatalf("github_app on a non-GitHub host must fail, got Authorization %q", h.Get("Authorization"))
 	}
 }
+
+func TestProvider_AuthHeaders_RawGitHubUsesApp(t *testing.T) {
+	githubauthtest.InstallApp(t, "ci", "ghs_app")
+	githubauth.SetServer(staticCred("ghs_server"))
+	t.Cleanup(func() { githubauth.SetServer(nil) })
+
+	p := &generic.Provider{}
+	h, err := p.AuthHeaders(context.Background(), models.Remote{BaseURL: "https://raw.githubusercontent.com", GitHubApp: "ci"})
+	if err != nil || h.Get("Authorization") != "Bearer ghs_app" {
+		t.Fatalf("Authorization = %q, %v; want Bearer ghs_app", h.Get("Authorization"), err)
+	}
+}
+
+func TestProvider_AuthHeaders_RawGitHubNoServerCredential(t *testing.T) {
+	githubauth.SetServer(staticCred("ghs_server"))
+	t.Cleanup(func() { githubauth.SetServer(nil) })
+
+	p := &generic.Provider{}
+	h, err := p.AuthHeaders(context.Background(), models.Remote{BaseURL: "https://raw.githubusercontent.com"})
+	if err != nil {
+		t.Fatalf("auth headers: %v", err)
+	}
+	if got := h.Get("Authorization"); got != "" {
+		t.Fatalf("raw.githubusercontent.com without github_app must stay anonymous, got %q", got)
+	}
+}

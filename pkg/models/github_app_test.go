@@ -129,6 +129,7 @@ func TestRemoteValidateGitHubApp(t *testing.T) {
 		"generic non-github": remote(PackageGeneric, "https://example.com"),
 		"vcs gitea":          remote(PackageVCS, "https://gitea.example.com"),
 		"vcs raw":            remote(PackageVCS, "https://raw.githubusercontent.com"),
+		"generic raw http":   remote(PackageGeneric, "http://raw.githubusercontent.com"),
 		"local":              local,
 		"with password":      withCreds,
 	} {
@@ -147,6 +148,10 @@ func TestIsGitHubAppHost(t *testing.T) {
 		"https://objects.githubusercontent.com":               false,
 		"https://raw.githubusercontent.com.example.com":       false,
 		"https://example.com/raw.githubusercontent.com":       false,
+		"https://raw.githubusercontent.com@evil.example":      false,
+		"https://xraw.githubusercontent.com":                  false,
+		"https://raw.githubusercontent.com:443":               true,
+		"http://raw.githubusercontent.com":                    false,
 	} {
 		if got := IsGitHubAppHost(in); got != want {
 			t.Errorf("IsGitHubAppHost(%q) = %v, want %v", in, got, want)

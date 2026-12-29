@@ -19,6 +19,7 @@ import (
 
 	"github.com/testcontainers/testcontainers-go"
 
+	"github.com/IUCLabs/artifactapi/e2e/upstreamstub"
 	"github.com/IUCLabs/artifactapi/pkg/models"
 )
 
@@ -488,13 +489,17 @@ ls /tmp/modules/stdlib/metadata.json
 }
 
 func testAnsibleGalaxy(t *testing.T) {
-	r := withRemote(t, "cl-galaxy", models.PackageAnsible, "https://galaxy.ansible.com")
+	col, err := upstreamstub.BuildCollection("e2e", "stub", "1.0.0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	r := withRemote(t, "cl-galaxy", models.PackageAnsible, upstreamstub.StartGalaxy(t, col))
 	withRemote(t, "cl-galaxy-pypi", models.PackagePyPI, "https://files.pythonhosted.org")
 	missThenHit(t, clientRun{image: imgPython, script: `
 pip install --no-cache-dir --retries 5 -q --index-url "$AA/api/v1/remote/cl-galaxy-pypi/simple/" --trusted-host "${AA_HOST%:*}" ansible-core==2.19.4
-ansible-galaxy collection install ansible.posix:==2.1.0 -p /tmp/collections -s "$AA/api/v1/remote/cl-galaxy/api/"
-ls /tmp/collections/ansible_collections/ansible/posix/MANIFEST.json
-`}, cached{r, re(`^api/v3/plugin/ansible/content/published/collections/artifacts/ansible-posix-2\.1\.0\.tar\.gz$`)})
+ansible-galaxy collection install e2e.stub:==1.0.0 -p /tmp/collections -s "$AA/api/v1/remote/cl-galaxy/api/"
+ls /tmp/collections/ansible_collections/e2e/stub/MANIFEST.json /tmp/collections/ansible_collections/e2e/stub/meta/runtime.yml
+`}, cached{r, re(`^api/v3/plugin/ansible/content/published/collections/artifacts/e2e-stub-1\.0\.0\.tar\.gz$`)})
 }
 
 func testTerraform(t *testing.T) {

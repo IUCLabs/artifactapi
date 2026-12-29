@@ -153,6 +153,18 @@ func IsGitHubHost(rawURL string) bool {
 	return false
 }
 
+// IsGitHubAppHost reports whether rawURL targets a host that accepts a GitHub
+// App installation token: the IsGitHubHost hosts plus raw.githubusercontent.com,
+// which serves private repository files to an authenticated request and is
+// only accepted over https so the installation token never travels in cleartext.
+func IsGitHubAppHost(rawURL string) bool {
+	if IsGitHubHost(rawURL) {
+		return true
+	}
+	u, err := url.Parse(rawURL)
+	return err == nil && strings.EqualFold(u.Scheme, "https") && strings.EqualFold(u.Hostname(), "raw.githubusercontent.com")
+}
+
 // UsesGitHub reports whether the remote makes GitHub requests that a GitHub
 // credential authenticates.
 func (r *Remote) UsesGitHub() bool {
@@ -162,7 +174,9 @@ func (r *Remote) UsesGitHub() bool {
 	switch r.PackageType {
 	case PackageGitHubRPM, PackageGitHubDeb, PackageGitHubAlpine:
 		return true
-	case PackageGeneric, PackageVCS:
+	case PackageGeneric:
+		return IsGitHubAppHost(r.BaseURL)
+	case PackageVCS:
 		return IsGitHubHost(r.BaseURL)
 	}
 	return false
@@ -178,7 +192,7 @@ func (r *Remote) ValidateGitHubApp() error {
 		return errors.New("github_app cannot be combined with a remote username/password")
 	}
 	if !r.UsesGitHub() {
-		return fmt.Errorf("github_app is only valid on remotes that call GitHub (github_rpm, github_deb, github_alpine, or generic/vcs with a GitHub base_url), not %s %q", r.RepoType, r.PackageType)
+		return fmt.Errorf("github_app is only valid on remotes that call GitHub (github_rpm, github_deb, github_alpine, generic/vcs with a github.com base_url, or generic with an https://raw.githubusercontent.com base_url), not %s %q", r.RepoType, r.PackageType)
 	}
 	return nil
 }

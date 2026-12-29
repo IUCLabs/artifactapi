@@ -113,7 +113,10 @@ GITHUB_APP_PRIVATE_KEY_PATH=/etc/artifactapi/github-app.pem
 
 GitHub Apps can also be stored via `/api/v2/github-apps/{name}` and referenced
 by name from a remote's `github_app` field (`github_rpm`, `github_deb`,
-`github_alpine`, and `generic`/`vcs` remotes with a GitHub `base_url`). The
+`github_alpine`, `generic`/`vcs` remotes with a github.com `base_url`, and
+`generic` remotes with an `https://raw.githubusercontent.com` `base_url`, which
+then read private repository files with the App's installation token; the
+server credential is never sent to raw.githubusercontent.com). The
 private key is write-only; responses carry `private_key_fingerprint` instead.
 Each replica revalidates a cached app's `updated_at` every 5s, so an update or
 delete applies on every replica within 5s without a restart; an app still
